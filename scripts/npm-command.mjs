@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export function execNpmSync(args, options = {}) {
 	if (process.platform !== "win32") return execFileSync("npm", args, options);
-	const npmCli = process.env.npm_execpath;
-	if (!npmCli) throw new Error("Cannot locate npm on Windows. Run this command through its npm script.");
-	if (!existsSync(npmCli)) throw new Error(`Cannot locate the npm CLI: ${npmCli}`);
+	const npmCli = process.env.npm_execpath || join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+	if (!existsSync(npmCli)) throw new Error(`Cannot locate the npm CLI at ${npmCli}. Run this command through npm.`);
 	return execFileSync(process.execPath, [npmCli, ...args], options);
 }
