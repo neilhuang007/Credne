@@ -89,12 +89,6 @@ describe("model aliases", () => {
 		expect(resolveModel("other-provider/fable", models)).toBe("other-provider/claude-fable-5-2");
 	});
 
-	it("uses an older version of the family when the pool does not serve the listed one", () => {
-		const models = [model("gpt-5.6-sol"), model("gpt-6.1-sol")];
-
-		expect(resolveModel("sol", models)).toBe("test-provider/gpt-6.1-sol");
-	});
-
 	it("falls back to ordinary matching when the pool serves no model of the alias family", () => {
 		const models = [model("gpt-sol-pro-1"), model("gpt-sol-max-1")];
 

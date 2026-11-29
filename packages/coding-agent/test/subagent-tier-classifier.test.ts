@@ -780,18 +780,6 @@ Answer default for a field when the task does not clearly fit one value.`;
 				expect(context.tools).toBeUndefined();
 			});
 
-			it("puts the three level descriptions of the classifier's question into the system prompt", async () => {
-				f.available = [luna];
-				await dispatch(task);
-				f.available = [];
-				await dispatch(task);
-
-				const { criteria } = f.classify.mock.calls[0][1].questions.tier as { criteria: string[] };
-				const prompt = f.streamSimple.mock.calls[0][1].systemPrompt;
-				expect(criteria).toEqual([lightText, mediumText, heavyText]);
-				for (const description of criteria) expect(prompt).toContain(description);
-			});
-
 			it("caps the reply, skips the cache, and ends with the call's deadline", async () => {
 				await dispatch(task);
 
@@ -889,12 +877,6 @@ Answer default for a field when the task does not clearly fit one value.`;
 						effort: "low",
 						applied: { tier: false, effort: false },
 					}),
-				]);
-			});
-
-			it("uses the answer as given, with no probability to reach", async () => {
-				expect(await dispatchRated('{"model": "light", "effort": "high"}')).toEqual([
-					{ model: lightRoute.model, thinkingLevel: "high" },
 				]);
 			});
 

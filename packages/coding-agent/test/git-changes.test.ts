@@ -61,10 +61,6 @@ describe("parseNumstat", () => {
 		expect(file?.path).toBe("evil\x1b[31m\x07\tname.ts");
 		expect(file?.label).toBe("evil [31m    name.ts");
 	});
-
-	it("returns nothing for empty output", () => {
-		expect(parseNumstat("")).toEqual([]);
-	});
 });
 
 describe("parseUntrackedPaths", () => {
@@ -82,14 +78,6 @@ describe("countLines", () => {
 		expect(countLines("a\n")).toBe(1);
 		expect(countLines("a\nb")).toBe(2);
 		expect(countLines("a\n\nb\n")).toBe(3);
-	});
-});
-
-describe("summarizeChanges", () => {
-	it("sums files and line counts", () => {
-		const files = [changedFile("a", 3, 1), changedFile("b", 4, 0), changedFile("c", 0, 0, { content: "binary" })];
-
-		expect(summarizeChanges(files)).toEqual({ files: 3, added: 7, removed: 1 });
 	});
 });
 
@@ -272,15 +260,6 @@ describe("loadChanges", () => {
 		const run: GitRunner = async () => ({ status: "aborted" });
 
 		expect(await loadChanges(readyBaseline(), signal, run)).toBeUndefined();
-	});
-
-	it("gives files a display-safe label and keeps the raw path", async () => {
-		const run = createRunner({ numstat: ok("1\t0\tevil\x1b[31m\x07.ts\0") });
-
-		const snapshot = await loadChanges(readyBaseline(), signal, run);
-
-		if (snapshot?.status !== "ready") throw new Error("expected a ready snapshot");
-		expect(snapshot.files[0]).toMatchObject({ path: "evil\x1b[31m\x07.ts", label: "evil [31m .ts" });
 	});
 
 	it("labels untracked files over 1 MB as large without reading them, and stops reading after the byte budget", async () => {

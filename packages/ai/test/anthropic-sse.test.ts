@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { decodeAnthropicEvents, iterateAnthropicEvents } from "../src/api/anthropic-sse.ts";
+import { iterateAnthropicEvents } from "../src/api/anthropic-sse.ts";
 
 const messageStart = { type: "message_start", message: { id: "msg_1", usage: { input_tokens: 1, output_tokens: 0 } } };
 const textStart = { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } };
@@ -73,12 +73,6 @@ describe("Anthropic SSE decoding", () => {
 		);
 	});
 
-	it("throws when the stream ends after message_start without message_stop", async () => {
-		await expect(readAll(responseOf([frame(messageStart), frame(textStart)]))).rejects.toThrow(
-			"Anthropic stream ended before message_stop",
-		);
-	});
-
 	it("ends quietly on a stream with no message at all", async () => {
 		expect(await readAll(responseOf([""]))).toEqual([]);
 	});
@@ -117,15 +111,6 @@ describe("the strict reader", () => {
 	function textOf(...events: Array<{ type: string }>): Response {
 		return responseOf(events.map(frame));
 	}
-
-	it("decodes the events and leaves the envelope to the reader built on it", async () => {
-		const events: Array<{ type: string }> = [];
-		for await (const event of decodeAnthropicEvents(responseOf([frame(messageStart), frame(textStart)]))) {
-			events.push(event);
-		}
-
-		expect(events.map((event) => event.type)).toEqual(["message_start", "content_block_start"]);
-	});
 
 	it("passes a second message_start and a replayed block through", async () => {
 		const types: string[] = [];

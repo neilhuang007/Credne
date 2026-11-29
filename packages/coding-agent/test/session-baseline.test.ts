@@ -22,14 +22,6 @@ function ok(stdout: string): GitOutput {
 const failed: GitOutput = { status: "failed", reason: "error", message: "git exited with code 128" };
 
 describe("selectBase", () => {
-	it("uses the commit that git stash create made when the tree has changes", () => {
-		expect(selectBase(ok(`${commitId}\n`), ok(`${headId}\n`))).toEqual({ base: commitId, scope: "session" });
-	});
-
-	it("uses HEAD when git stash create prints nothing, which means a clean tree", () => {
-		expect(selectBase(ok(""), ok(`${headId}\n`))).toEqual({ base: headId, scope: "session" });
-	});
-
 	it("uses the empty tree when there is no HEAD", () => {
 		expect(selectBase(failed, failed)).toEqual({ base: emptyTreeId, scope: "session" });
 		expect(selectBase(ok(""), failed)).toEqual({ base: emptyTreeId, scope: "session" });

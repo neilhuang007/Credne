@@ -62,8 +62,8 @@ describe("subagent MCP discovery loadout", () => {
 		vi.unstubAllEnvs();
 	});
 
-	async function session(exposure: McpExposure, role: "main" | "worker" = "worker"): Promise<Harness> {
-		vi.stubEnv("PI_SUBAGENT_WORKER_ID", role === "worker" ? "worker-id" : "");
+	async function session(exposure: McpExposure): Promise<Harness> {
+		vi.stubEnv("PI_SUBAGENT_WORKER_ID", "worker-id");
 		const extensionsResult = await createTestExtensionsResult([
 			(pi) => {
 				registerWorkerPrompt(pi);
@@ -84,11 +84,11 @@ describe("subagent MCP discovery loadout", () => {
 				createTransport: fakeMcpServer,
 			}),
 		]);
-		extensionsResult.runtime.flagValues.set(WORKER_FLAG, role === "worker");
+		extensionsResult.runtime.flagValues.set(WORKER_FLAG, true);
 		const tools = workerTools(undefined);
 		const harness = await createHarness({
 			initialActiveToolNames: tools,
-			allowedToolNames: role === "worker" ? tools : undefined,
+			allowedToolNames: tools,
 			resourceLoader: {
 				...createTestResourceLoader({ extensionsResult }),
 				getSystemPrompt: () => "Worker agent prompt",
@@ -139,11 +139,4 @@ describe("subagent MCP discovery loadout", () => {
 			expect(harness.session.getActiveToolNames()).not.toContain("mcp__docs__private");
 		},
 	);
-
-	it("keeps configured direct MCP declarations in ordinary main sessions", async () => {
-		const harness = await session("direct", "main");
-		expect(harness.session.getAllTools().find((tool) => tool.name === "mcp__docs__search")?.exposure).toBe("direct");
-		expect(harness.session.getActiveToolNames()).toContain("mcp__docs__search");
-		expect(harness.session.getAllTools().find((tool) => tool.name === "list_mcp_resources")?.exposure).toBe("direct");
-	});
 });

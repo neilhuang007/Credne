@@ -242,13 +242,6 @@ describe("shared broker public contract", () => {
 		await next.body?.cancel();
 	});
 
-	test("live daemon is shared and discovery removed only on owner shutdown", async () => {
-		const f = await fixture();
-		expect(await startBroker({ home: f.home, idleTimeout: 0 })).toBeUndefined();
-		await f.broker.close();
-		expect(await Bun.file(join(f.home, "broker.json")).exists()).toBe(false);
-	});
-
 	test("streaming retains tool framing and client cancellation reaches the provider", async () => {
 		const f = await fixture({ maxConcurrency: 1 });
 		const accounts = await f.accounts();

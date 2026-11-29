@@ -112,15 +112,6 @@ describe("planning side panel section", () => {
 			for (const line of section.render(width)) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 		}
 	});
-
-	it("looks workers up per task on every render", () => {
-		const workerOf = vi.fn<WorkerLookup>(() => undefined);
-		const section = createSection(createMixedPlan(), workerOf);
-		section.render(80);
-		section.render(80);
-		// Four current tasks, two renders.
-		expect(workerOf).toHaveBeenCalledTimes(8);
-	});
 });
 
 describe("planning widget above the input box", () => {

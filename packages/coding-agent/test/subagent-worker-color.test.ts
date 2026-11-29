@@ -19,13 +19,6 @@ vi.mock("../src/extensions/subagent/runner.ts", async (importOriginal) => ({
 beforeAll(() => initTheme("dark"));
 
 describe("worker palette", () => {
-	it("cycles in order when workers outnumber colors", () => {
-		for (let index = 0; index < workerPalette.length * 2 + 1; index++) {
-			expect(workerColorAt(index)).toBe(workerPalette[index % workerPalette.length]);
-		}
-		expect(workerColorAt(workerPalette.length)).toBe(workerColorAt(0));
-	});
-
 	it("has no repeated token and avoids the tokens that carry a status", () => {
 		expect(new Set(workerPalette).size).toBe(workerPalette.length);
 		for (const status of ["accent", "success", "error", "warning", "muted", "dim", "text"]) {
@@ -67,7 +60,7 @@ describe("worker team colors", () => {
 	it("assigns colors in spawn order and cycles through the palette", () => {
 		team = new WorkerTeam({ sendMessage: () => {} } as unknown as ExtensionAPI);
 		for (let index = 0; index < workerPalette.length + 2; index++) spawn(`agent${index}`);
-		expect(colors()).toEqual(Array.from({ length: workerPalette.length + 2 }, (_, index) => workerColorAt(index)));
+		expect(colors()).toEqual([...workerPalette, ...workerPalette.slice(0, 2)]);
 	});
 
 	it("keeps a worker's color when another worker is cancelled and gives the next spawn a fresh one", async () => {

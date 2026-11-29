@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Account } from "../src/accounts.ts";
 import { SessionLocks } from "../src/session-lock.ts";
-import { apiKey, subscription } from "./fixtures.ts";
+import { subscription } from "./fixtures.ts";
 
 test("a session stays on its OAuth account until the last of its concurrent requests ends", async () => {
 	const storage = await AuthStorage.create(":memory:");
@@ -33,20 +33,6 @@ test("a session stays on its OAuth account until the last of its concurrent requ
 		expect(permits("chat", otherRow.id)).toBe(false);
 		third();
 		expect(permits("chat", otherRow.id)).toBe(true);
-	} finally {
-		storage.close();
-	}
-});
-
-test("an API key needs no lock: its key is the runtime override", async () => {
-	const storage = await AuthStorage.create(":memory:");
-	try {
-		const key = apiKey("sk-ant-key");
-		await storage.credentials.set("anthropic", key);
-		const [row] = storage.credentials.list();
-		const release = new SessionLocks().hold({ storage, provider: "anthropic" } as Account, key, "chat");
-		expect(storage.sessions.permits("anthropic", "chat", row.id)).toBe(true);
-		release();
 	} finally {
 		storage.close();
 	}

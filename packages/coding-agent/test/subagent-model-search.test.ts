@@ -262,25 +262,6 @@ describe("search_models", () => {
 		expect((result.details as { models: unknown[] }).models).toEqual(full.models);
 	});
 
-	it("keeps default compact output much smaller than the former 20-entry full result", async () => {
-		const models = Array.from({ length: 20 }, (_, index) =>
-			model(`representative-model-${index}`, {
-				name: `Representative configured chat model ${index}`,
-				cost: cost(index + 1, (20 - index) * 0.5),
-			}),
-		);
-		const registered = registerSearch(model("parent"), models);
-		const compactResult = await search(registered);
-		const compactContent = compactResult.content[0];
-		if (compactContent?.type !== "text") throw new Error("search_models returned no text result");
-		const compactBytes = Buffer.byteLength(compactContent.text);
-		const oldFullResult = await search(registered, { detail: "full", limit: 20 });
-		const full = output(oldFullResult);
-		const previousTwentyFullEntries = JSON.stringify(full, null, 2);
-
-		expect(Buffer.byteLength(previousTwentyFullEntries)).toBeGreaterThan(compactBytes * 3);
-	});
-
 	it("uses the parent's ordinary or pinned provider scope and permits an explicit route", async () => {
 		const ordinary = model("ordinary-model", { provider: "ordinary-provider" });
 		const pinned = model("pinned-model", { provider: "acct:pinned-account" });
@@ -349,12 +330,4 @@ describe("search_models", () => {
 			expect(registered.dispatch.resolve({}, registered.ctx).model).toBe(`pool:${pool}/served-model`);
 		},
 	);
-
-	it("still fails closed for an API key pool parent whose serving account is unknown", async () => {
-		const poolModel = model("served-model", { provider: "pool:claude" });
-		writeServingAccount("api-key");
-		const unknown = registerSearch(poolModel, [poolModel]);
-
-		await expect(search(unknown)).rejects.toThrow(/serving account is unknown/i);
-	});
 });

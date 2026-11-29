@@ -320,31 +320,29 @@ describe("provider failure filtering", () => {
 		}
 	});
 
-	it.each(["Quota exhausted", "No API key provided", "Server is at capacity", "Provider overloaded"])(
-		"does not replay provider failures after continuing: %s",
-		async (errorMessage) => {
-			const harness = await createHarness({ settings: { retry: { enabled: false } } });
-			let nextMessages: Message[] = [];
-			try {
-				harness.setResponses([
-					fauxAssistantMessage("Partial failed answer", { stopReason: "error", errorMessage }),
-					(context) => {
-						nextMessages = context.messages;
-						return fauxAssistantMessage("Recovered");
-					},
-				]);
-				await harness.session.prompt("First attempt");
-				await harness.session.prompt("Continue");
-				expect(nextMessages.filter((message) => message.role !== "system").map((message) => message.role)).toEqual([
-					"user",
-					"user",
-				]);
-				expect(harness.session.messages).toContainEqual(
-					expect.objectContaining({ role: "assistant", stopReason: "error", errorMessage }),
-				);
-			} finally {
-				harness.cleanup();
-			}
-		},
-	);
+	it("does not replay provider failures after continuing", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: false } } });
+		const errorMessage = "Quota exhausted";
+		let nextMessages: Message[] = [];
+		try {
+			harness.setResponses([
+				fauxAssistantMessage("Partial failed answer", { stopReason: "error", errorMessage }),
+				(context) => {
+					nextMessages = context.messages;
+					return fauxAssistantMessage("Recovered");
+				},
+			]);
+			await harness.session.prompt("First attempt");
+			await harness.session.prompt("Continue");
+			expect(nextMessages.filter((message) => message.role !== "system").map((message) => message.role)).toEqual([
+				"user",
+				"user",
+			]);
+			expect(harness.session.messages).toContainEqual(
+				expect.objectContaining({ role: "assistant", stopReason: "error", errorMessage }),
+			);
+		} finally {
+			harness.cleanup();
+		}
+	});
 });

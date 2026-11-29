@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Container } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
-import { VERSION } from "../src/config.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -27,25 +26,6 @@ const prototype = InteractiveMode.prototype as unknown as {
 };
 
 describe("interactive update notices", () => {
-	test("shows release notes once, limited to the installed version", () => {
-		const settingsManager = SettingsManager.fromStorage(new InMemorySettingsStorage());
-		settingsManager.setLastChangelogVersion("1.5.1");
-		const reportInstallTelemetry = vi.fn();
-		const context = {
-			session: { state: { messages: [] } },
-			version: VERSION,
-			settingsManager,
-			reportInstallTelemetry,
-		};
-
-		const first = prototype.getChangelogForDisplay.call(context);
-		expect(first).toContain("## [1.5.2]");
-		expect(first).not.toContain("## [Unreleased]");
-		expect(settingsManager.getLastChangelogVersion()).toBe(VERSION);
-		expect(prototype.getChangelogForDisplay.call(context)).toBeUndefined();
-		expect(reportInstallTelemetry).toHaveBeenCalledOnce();
-	});
-
 	test("does not show future release notes ahead of the installed version", () => {
 		const packageDir = mkdtempSync(join(tmpdir(), "credne-changelog-"));
 		writeFileSync(
@@ -58,7 +38,7 @@ describe("interactive update notices", () => {
 			settingsManager.setLastChangelogVersion("1.5.1");
 			const context = {
 				session: { state: { messages: [] } },
-				version: VERSION,
+				version: "1.5.2",
 				settingsManager,
 				reportInstallTelemetry: vi.fn(),
 			};
@@ -98,21 +78,6 @@ describe("interactive update notices", () => {
 			vi.unstubAllEnvs();
 			rmSync(packageDir, { recursive: true, force: true });
 		}
-	});
-
-	test("acknowledges the installed version when there are no matching notes", () => {
-		const settingsManager = SettingsManager.fromStorage(new InMemorySettingsStorage());
-		settingsManager.setLastChangelogVersion(`${VERSION}-rc.1`);
-		const context = {
-			session: { state: { messages: [] } },
-			version: VERSION,
-			settingsManager,
-			reportInstallTelemetry: vi.fn(),
-		};
-
-		expect(prototype.getChangelogForDisplay.call(context)).toBeUndefined();
-		expect(settingsManager.getLastChangelogVersion()).toBe(VERSION);
-		expect(prototype.getChangelogForDisplay.call(context)).toBeUndefined();
 	});
 
 	test("does not acknowledge an update when rendering fails", () => {

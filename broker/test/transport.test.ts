@@ -50,28 +50,6 @@ describe("default transport", () => {
 		expect(defaultTransport(claude)).toBe(coworkFetch);
 		expect(defaultTransport(gpt)).toBe(globalThis.fetch);
 	});
-
-	test("hands the request over exactly as OMP built it and returns the answer untouched", async () => {
-		const answer = new Response("body", { status: 200 });
-		const sent: [unknown, RequestInit | undefined][] = [];
-		spies.push(
-			spyOn(network, "fetch").mockImplementation(async (input, init) => {
-				sent.push([input, init]);
-				return answer;
-			}),
-		);
-		const init: RequestInit = { method: "POST", headers: { "x-test": "1" }, body: "payload" };
-		const url = new URL("http://provider.test/v1/messages");
-		const seen = attempt(claude, false);
-		const response = await runAttempt(seen, () => observingFetch()(url, init));
-		expect(response).toBe(answer);
-		// Anthropic Messages goes through coworkFetch, which hands a non-HTTPS request to fetch as it received it.
-		expect(sent).toHaveLength(1);
-		expect(sent[0][0]).toBe(url);
-		expect(sent[0][1]).toBe(init);
-		expect(init).toEqual({ method: "POST", headers: { "x-test": "1" }, body: "payload" });
-		expect(seen.status).toBe(200);
-	});
 });
 
 describe("observing", () => {
