@@ -31,6 +31,8 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "name", description: "Set session display name" },
 	{ name: "session", description: "Show session info and stats" },
 	{ name: "diff", description: "Toggle the side panel with changed files and their diffs" },
+	{ name: "dictate", description: "Dictate into the prompt with a local speech model" },
+	{ name: "translate", description: "Show or set the dictation output language", argumentHint: "[language | cancel]" },
 	{ name: "changelog", description: "Show changelog entries" },
 	{ name: "hotkeys", description: "Show all keyboard shortcuts" },
 	{ name: "fork", description: "Create a new fork from a previous user message" },

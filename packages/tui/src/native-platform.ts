@@ -19,6 +19,7 @@ export interface NativeClipboard {
 
 type NativePlatformHelper = NativeClipboard & {
 	enableVirtualTerminalInput?: () => boolean;
+	beginSpacePress?: () => (() => boolean | undefined) | undefined;
 	isModifierPressed?: (name: ModifierKey) => boolean;
 };
 

@@ -114,6 +114,9 @@ export interface Terminal {
 	// Whether Kitty keyboard protocol is active
 	get kittyProtocolActive(): boolean;
 
+	/** After a local Space input, sample that press: true held, false released, undefined focus lost. */
+	beginSpacePress?(): (() => boolean | undefined) | undefined;
+
 	// Cursor positioning (relative to current position)
 	moveBy(lines: number): void; // Move cursor up (negative) or down (positive) by N lines
 
@@ -162,6 +165,7 @@ export function resolveEscapeTimeoutMs(env: NodeJS.ProcessEnv = process.env): nu
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
+	private focusEpoch = 0;
 	private wasRaw = false;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
@@ -200,6 +204,15 @@ export class ProcessTerminal implements Terminal {
 		return this._kittyProtocolActive;
 	}
 
+	beginSpacePress(): (() => boolean | undefined) | undefined {
+		if (process.platform !== "win32" || !process.stdin.isTTY || process.env.SSH_CONNECTION || process.env.SSH_TTY) {
+			return undefined;
+		}
+		const read = getNativePlatformHelper()?.beginSpacePress?.();
+		const epoch = this.focusEpoch;
+		return read && (() => (this.focusEpoch === epoch ? read() : undefined));
+	}
+
 	get modifyOtherKeysActive(): boolean {
 		return this._modifyOtherKeysActive;
 	}
@@ -218,6 +231,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
 		process.stdout.write("\x1b[?2004h");
+		if (process.platform === "win32") process.stdout.write("\x1b[?1004h");
 
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
@@ -403,6 +417,7 @@ export class ProcessTerminal implements Terminal {
 
 	private forwardInputSequence(sequence: string): void {
 		if (!this.inputHandler) return;
+		if (sequence === "\x1b[O") this.focusEpoch++;
 		const shouldDetectNativeShiftEnter =
 			isNativeShiftEnterCandidate(sequence) && (isAppleTerminalSession() || process.platform === "win32");
 		const input = normalizeNativeShiftEnterInput(
@@ -491,6 +506,8 @@ export class ProcessTerminal implements Terminal {
 
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
+		this.focusEpoch++;
+		if (process.platform === "win32") process.stdout.write("\x1b[?1004l");
 
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
@@ -536,6 +553,7 @@ export class ProcessTerminal implements Terminal {
 		let sequence = before;
 		if (this.progressInterval) sequence += TERMINAL_PROGRESS_CLEAR_SEQUENCE;
 		sequence += "\x1b[?2004l";
+		if (process.platform === "win32") sequence += "\x1b[?1004l";
 		if (this.keyboardProtocolPushed || this._kittyProtocolActive) sequence += "\x1b[<u";
 		if (this._modifyOtherKeysActive) sequence += "\x1b[>4;0m";
 		sequence += after;

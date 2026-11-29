@@ -279,6 +279,10 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle named session filter"
     },
+    "app.editor.dictate": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Dictate text into the draft"
+    },
     "app.editor.external": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Open external editor"

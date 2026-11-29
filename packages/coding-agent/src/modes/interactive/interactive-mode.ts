@@ -40,6 +40,7 @@ import {
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
+	isKeyRelease,
 	Markdown,
 	matchesKey,
 	Spacer,
@@ -84,6 +85,14 @@ import {
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
 import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
+import {
+	type DictationTarget,
+	defaultDictationTarget,
+	describeDictationTarget,
+	getDictationSetup,
+	listDictationTargets,
+	resolveDictationTarget,
+} from "../../core/dictation-target.ts";
 import type {
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -132,6 +141,14 @@ import {
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
+import {
+	describeSpeechSetup,
+	getSpeechConfiguration,
+	isSpeechSetupOffline,
+	type SpeechSetup,
+} from "../../core/speech-configuration.ts";
+import { disposeSpeechInput, warmSpeechInput } from "../../core/speech-input.ts";
+import { installSpeechAssets, type SpeechInstallProgress } from "../../core/speech-installer.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
@@ -164,6 +181,7 @@ import { CompactionSummaryMessageComponent } from "./components/compaction-summa
 import { CustomEditor } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
+import type { DictationResult } from "./components/dictation.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
 import { playArmin3d, playPiLogo3d } from "./components/easter-egg-3d.lazy.ts";
@@ -193,6 +211,7 @@ import {
 	type TranscriptReservation,
 } from "./components/side-panel-layout.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
+import { SpeechSetupProgress } from "./components/speech-setup-progress.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -239,8 +258,20 @@ interface Expandable {
 	setExpanded(expanded: boolean): void;
 }
 
-interface ActiveEditor extends EditorComponent {
+type SpeechUse = { kind: "translation" } | { kind: "dictation"; hold?: AbortSignal };
+
+interface DictationControls {
+	startDictation(onDone: (result: DictationResult) => void, targetMode: DictationTarget): void;
+	finishDictation(): void;
+	cancelDictation(): void;
+}
+
+interface ActiveEditor extends EditorComponent, Partial<DictationControls> {
 	getCursor?(): { line: number; col: number };
+}
+
+function supportsDictation(editor: ActiveEditor): editor is ActiveEditor & DictationControls {
+	return !!(editor.startDictation && editor.finishDictation && editor.cancelDictation);
 }
 
 interface WorkingStatusEditor extends EditorComponent {
@@ -403,6 +434,10 @@ const RADIUS_LOGIN_INTRO = "Radius is a service crafted for Pi by the builders o
 
 const AUTH_TYPE_ORDER = { oauth: 0, api_key: 1 } satisfies Record<AuthSelectorProvider["authType"], number>;
 
+function isTranslateCommand(text: string): boolean {
+	return /^\/translate(?=\s|$)/.test(text);
+}
+
 function hasModelProviderQualifier(text: string, provider: string): boolean {
 	const query = text.trimStart().toLowerCase();
 	return query.startsWith(provider.toLowerCase()) && query.slice(provider.length).trimStart().startsWith("/");
@@ -506,6 +541,14 @@ export class InteractiveMode {
 	private statusContainer: Container;
 	private defaultEditor: CustomEditor;
 	private editor: ActiveEditor;
+	private dictationTarget = defaultDictationTarget();
+	private dictationTargetChoices?: ReturnType<typeof listDictationTargets>["choices"];
+	private cancelDictation?: () => void;
+	private cancelSpacePress?: () => void;
+	private speechSetup?: AbortController;
+	private speechProgress?: SpeechSetupProgress;
+	private cancelSpeechProbe?: () => void;
+	private speechInstallations?: Set<Promise<void>>;
 	private promptHistory: PromptHistory;
 	private warningGroup: WarningGroupComponent | undefined;
 	private editorComponentFactory: EditorFactory | undefined;
@@ -866,6 +909,23 @@ export class InteractiveMode {
 			};
 		}
 
+		const translateCommand = slashCommands.find((command) => command.name === "translate");
+		if (translateCommand) {
+			translateCommand.getArgumentCompletions = (prefix) => {
+				this.dictationTargetChoices ??= listDictationTargets().choices;
+				return createFuzzyAutocompleteItems(
+					this.dictationTargetChoices,
+					prefix.trim(),
+					({ argument, target }) => `${argument} ${describeDictationTarget(target)}`,
+					({ argument, target, setup }) => ({
+						value: argument,
+						label: argument,
+						description: `${describeDictationTarget(target)}${setup ? " (setup required)" : ""}`,
+					}),
+				);
+			};
+		}
+
 		// Convert prompt templates to SlashCommand format for autocomplete
 		const templateCommands: SlashCommand[] = this.session.promptTemplates.map((cmd) => ({
 			name: cmd.name,
@@ -1162,8 +1222,10 @@ export class InteractiveMode {
 					),
 					hint("app.model.select", "to select model"),
 					hint("app.tools.expand", "to expand tools"),
+					hint("app.subagents.background", "to run subagents in the background"),
 					hint("app.thinking.toggle", "to expand thinking"),
 					hint("app.editor.external", "for external editor"),
+					hint("app.editor.dictate", "to dictate"),
 					rawKeyHint("/", "for commands"),
 					rawKeyHint("!", "to run bash"),
 					rawKeyHint("!!", "to run bash (no context)"),
@@ -1179,6 +1241,7 @@ export class InteractiveMode {
 					rawKeyHint("/", "commands"),
 					rawKeyHint("!", "bash"),
 					hint("app.tools.expand", "more"),
+					hint("app.subagents.background", "background subagents"),
 				].join(theme.fg("muted", " · "));
 			const compactOnboarding = () =>
 				theme.fg(
@@ -1247,8 +1310,9 @@ export class InteractiveMode {
 		// Initialize available provider count for footer display
 		await this.updateAvailableProviderCount();
 
-		// Flush the completed startup state before loading the remaining syntax grammars.
+		// Paint the completed startup state before loading local speech assets or remaining syntax grammars.
 		this.ui.renderNow();
+		if (this.isInitialized && !this.isShuttingDown && !this.shutdownRequested) warmSpeechInput();
 		void loadAllHighlightLanguages().then(() => {
 			if (!this.isInitialized) return;
 			this.ui.invalidate();
@@ -2240,6 +2304,7 @@ export class InteractiveMode {
 			},
 			shutdownHandler: () => {
 				this.shutdownRequested = true;
+				this.cancelSpeechSetup();
 				if (this.session.isIdle) {
 					void this.shutdown();
 				}
@@ -2493,6 +2558,7 @@ export class InteractiveMode {
 			hasPendingMessages: () => this.session.pendingMessageCount > 0,
 			shutdown: () => {
 				this.shutdownRequested = true;
+				this.cancelSpeechSetup();
 			},
 			getContextUsage: () => this.session.getContextUsage(),
 			compact: (options) => {
@@ -2682,6 +2748,8 @@ export class InteractiveMode {
 	}
 
 	private resetExtensionUI(): void {
+		if (this.speechSetup) this.cancelSpeechSetup();
+		if (this.cancelSpacePress || this.cancelDictation) this.discardDictation();
 		this.modelSelectionLifetime?.abort();
 		this.modelSelectionLifetime = undefined;
 		if (this.extensionDialogs.length > 0) {
@@ -2728,6 +2796,7 @@ export class InteractiveMode {
 	private renderWidgets(): void {
 		if (!this.widgetContainerAbove || !this.widgetContainerBelow) return;
 		this.renderWidgetContainer(this.widgetContainerAbove, this.extensionWidgetsAbove, true, true);
+		if (this.speechProgress) this.widgetContainerAbove.addChild(this.speechProgress.dock);
 		this.renderWidgetContainer(this.widgetContainerBelow, this.extensionWidgetsBelow, false, false);
 		this.ui.requestRender();
 	}
@@ -2787,6 +2856,7 @@ export class InteractiveMode {
 	 * The detached chat container keeps receiving session output, so switching back shows everything.
 	 */
 	private setExtensionMainView(view: ExtensionMainView | undefined): void {
+		if ((view || this.mainView) && (this.cancelSpacePress || this.cancelDictation)) this.discardDictation();
 		this.mainView?.component.dispose?.();
 		this.mainView = undefined;
 		this.documentContainer.clear();
@@ -2968,19 +3038,29 @@ export class InteractiveMode {
 	}
 
 	/** Remove an extension dialog. If it was visible, show the previous dialog or the editor. */
-	private removeExtensionDialog(component: ExtensionDialogComponent): void {
+	private removeExtensionDialog(
+		component: ExtensionDialogComponent,
+		focus: "restore" | "preserve-other-focus" = "restore",
+	): void {
 		const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
 		if (index === -1) return;
 		this.extensionDialogs.splice(index, 1);
-		if (index === this.extensionDialogs.length) this.showTopExtensionDialog();
+		if (focus === "preserve-other-focus") {
+			this.renderer.replaceOverlayPreFocus(component, this.extensionDialogs.at(-1)?.component ?? this.editor);
+			// A selector outside the dialog stack may already have replaced the slot.
+			if (this.editorContainer.children[0] !== component) return;
+		}
+		if (index === this.extensionDialogs.length) {
+			this.showTopExtensionDialog(focus === "restore" || this.renderer.getFocusedComponent() === component);
+		}
 	}
 
-	private showTopExtensionDialog(): void {
+	private showTopExtensionDialog(restoreFocus = true): void {
 		const top = this.extensionDialogs.at(-1);
 		const component = top?.component ?? this.editor;
 		this.editorContainer.clear();
 		this.editorContainer.addChild(component);
-		this.ui.setFocus(component);
+		if (restoreFocus) this.ui.setFocus(component);
 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
 		this.ui.requestRender();
 	}
@@ -3026,9 +3106,10 @@ export class InteractiveMode {
 	private async showExtensionConfirm(
 		title: string,
 		message: string,
-		opts?: ExtensionUIDialogOptions,
+		opts?: ExtensionUIDialogOptions & { defaultChoice?: "no" },
 	): Promise<boolean> {
-		const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], opts, {
+		const choices = opts?.defaultChoice === "no" ? ["No", "Yes"] : ["Yes", "No"];
+		const result = await this.showExtensionSelector(`${title}\n${message}`, choices, opts, {
 			kind: "permission",
 			message: title,
 		});
@@ -3108,6 +3189,7 @@ export class InteractiveMode {
 	 * Pass undefined to restore the default editor.
 	 */
 	private setCustomEditorComponent(factory: EditorFactory | undefined): void {
+		if (this.cancelSpacePress || this.cancelDictation) this.discardDictation();
 		this.editorComponentFactory = factory;
 
 		// Save text from current editor before switching
@@ -3382,6 +3464,14 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
 		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
 		this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
+		this.cancelSpacePress = () => this.defaultEditor.cancelSpacePress();
+		const onEditorBlur = this.defaultEditor.onBlur.bind(this.defaultEditor);
+		this.defaultEditor.onBlur = () => {
+			this.cancelSpeechProbe?.();
+			onEditorBlur();
+		};
+		this.refreshDictationSpaceHold();
+		this.defaultEditor.onAction("app.editor.dictate", () => void this.handleDictateCommand());
 		this.defaultEditor.onAction(
 			"app.message.copy",
 			() => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
@@ -3403,8 +3493,10 @@ export class InteractiveMode {
 			// Typing signals an imminent turn; refresh the API connection now so the handshake overlaps composition
 			// instead of delaying the send. Throttled, and a no-op mid-turn.
 			if (text) this.session.prewarmModelConnection();
+			const draft = text.trimStart();
+			if (this.dictationTargetChoices && !isTranslateCommand(draft)) this.dictationTargetChoices = undefined;
 			const wasBashMode = this.isBashMode;
-			this.isBashMode = text.trimStart().startsWith("!");
+			this.isBashMode = draft.startsWith("!");
 			if (wasBashMode !== this.isBashMode) {
 				this.updateEditorBorderColor();
 			}
@@ -3482,6 +3574,10 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			if (isTranslateCommand(text)) {
+				await this.handleTranslateSubmission(text);
+				return;
+			}
 			this.promptHistory.record(text);
 			this.editor.addToHistory?.(text);
 
@@ -3570,6 +3666,12 @@ export class InteractiveMode {
 			if (text === "/hotkeys") {
 				this.handleHotkeysCommand();
 				this.editor.setText("");
+				return;
+			}
+			if (text === "/dictate") {
+				// The built-in editor already cleared the command; some custom editors leave it in place.
+				if (this.editor.getText().trim() === text) this.editor.setText("");
+				await this.handleDictateCommand();
 				return;
 			}
 			if (text === "/fork") {
@@ -4475,6 +4577,10 @@ export class InteractiveMode {
 			return messages;
 		});
 		this.renderSessionItems(items, messageMeta, options);
+		// Compaction and tree navigation can rebuild the chat while a download is running.
+		if (this.speechProgress && !this.chatContainer.children.includes(this.speechProgress.chat)) {
+			this.chatContainer.addChild(this.speechProgress.chat);
+		}
 	}
 
 	private addCacheWarmingUsage(entry: UsageEntry): void {
@@ -4671,6 +4777,8 @@ export class InteractiveMode {
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
+		if (this.speechSetup) this.cancelSpeechSetup();
+		if (this.cancelSpacePress || this.cancelDictation) this.discardDictation();
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
@@ -4687,6 +4795,7 @@ export class InteractiveMode {
 			this.themeController.disableAutoSync();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
+			if (this.speechInstallations?.size) await this.waitForSpeechInstallations();
 			process.exit(0);
 		}
 
@@ -4700,6 +4809,7 @@ export class InteractiveMode {
 
 		this.stop();
 		await this.runtimeHost.dispose();
+		if (this.speechInstallations?.size) await this.waitForSpeechInstallations();
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		if (resumeCommand) {
@@ -4709,8 +4819,26 @@ export class InteractiveMode {
 		process.exit(0);
 	}
 
+	private async waitForSpeechInstallations(): Promise<void> {
+		const pending = this.speechInstallations;
+		if (!pending?.size) return;
+		let timer: NodeJS.Timeout | undefined;
+		try {
+			// Give cancelled downloads time to close files and remove staging without blocking shutdown indefinitely.
+			await Promise.race([
+				Promise.allSettled(pending),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, 5000);
+				}),
+			]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
 	private emergencyTerminalExit(): never {
 		this.isShuttingDown = true;
+		disposeSpeechInput();
 		this.unregisterSignalHandlers();
 		killTrackedDetachedChildren();
 		// The terminal is gone. Do not run normal shutdown because TUI and
@@ -4738,6 +4866,9 @@ export class InteractiveMode {
 			process.exit(1);
 		}
 		this.isShuttingDown = true;
+		try {
+			disposeSpeechInput();
+		} catch {}
 		try {
 			this.unregisterSignalHandlers();
 		} catch {}
@@ -4820,6 +4951,7 @@ export class InteractiveMode {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
 		}
+		this.cancelSpeechProbe?.();
 
 		// Keep the event loop alive while suspended. Without this, stopping the TUI
 		// can leave Node with no ref'ed handles, causing the process to exit on fg
@@ -4862,6 +4994,14 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
+		if (isTranslateCommand(text)) {
+			await this.handleTranslateSubmission(text);
+			return;
+		}
+		if (text === "/dictate") {
+			await this.defaultEditor.onSubmit?.(text);
+			return;
+		}
 		if (this.mainView && !text.startsWith("/")) {
 			this.editor.setText("");
 			this.editor.onSubmit?.(text);
@@ -5004,7 +5144,386 @@ export class InteractiveMode {
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
+	private async handleTranslateSubmission(text: string): Promise<void> {
+		if (this.isShuttingDown || this.shutdownRequested) return;
+		// A pack can be added or removed while editing; only completion uses the snapshot.
+		this.dictationTargetChoices = undefined;
+		this.promptHistory.record(text);
+		this.editor.addToHistory?.(text);
+		if ((this.editor.getExpandedText?.() ?? this.editor.getText()).trim() === text) this.editor.setText("");
+
+		const argument = text.slice("/translate".length).trim();
+		if (!argument) {
+			const { choices, issues } = listDictationTargets();
+			const ready = choices.filter(({ setup }) => !setup);
+			const setupCount = choices.length - ready.length;
+			this.showStatus(
+				[
+					`Dictation target: ${describeDictationTarget(this.dictationTarget)}`,
+					"Use /translate cancel for original transcription, /translate english (or en), or /translate <language name or code>.",
+					`Available: ${ready.map(({ argument, target }) => `${argument} — ${describeDictationTarget(target)}`).join(", ")}.`,
+					...(setupCount ? [`${setupCount} more targets require setup; see /translate completions.`] : []),
+					...issues,
+				].join("\n"),
+			);
+			return;
+		}
+
+		this.cancelSpeechSetup();
+		this.discardDictation();
+		if (argument.toLowerCase() === "cancel") {
+			this.selectDictationTarget({ kind: "original" });
+			return;
+		}
+		await this.prepareSpeech(argument, { kind: "translation" });
+	}
+
+	private selectDictationTarget(target: DictationTarget): void {
+		this.dictationTarget = target;
+		const { whisper, vosk } = getSpeechConfiguration();
+		const hint =
+			target.kind === "original" && vosk && !whisper ? " (Vosk; /translate english for multilingual speech)" : "";
+		this.showStatus(`Dictation target: ${describeDictationTarget(target)}${hint}`);
+	}
+
+	private refreshDictationSpaceHold(): void {
+		const { whisper, vosk } = getSpeechConfiguration();
+		this.defaultEditor.onSpaceHold = whisper || vosk ? (end) => void this.handleDictateCommand(end) : undefined;
+	}
+
+	private cancelSpeechSetup(): void {
+		const setup = this.speechSetup;
+		this.speechSetup = undefined;
+		setup?.abort();
+	}
+
+	private async prepareSpeech(argument: string, use: SpeechUse): Promise<void> {
+		const { session, editor, mainView, renderer } = this;
+		const hold = use.kind === "dictation" ? use.hold : undefined;
+		const draft = use.kind === "dictation" ? (editor.getExpandedText?.() ?? editor.getText()) : undefined;
+		const cursor = use.kind === "dictation" ? editor.getCursor?.() : undefined;
+		const line = cursor?.line;
+		const col = cursor?.col;
+		const hasOrigin = () => {
+			if (
+				this.session !== session ||
+				this.editor !== editor ||
+				this.mainView !== mainView ||
+				this.renderer !== renderer ||
+				renderer.getFocusedComponent() !== editor ||
+				this.editorContainer.children[0] !== editor ||
+				hold?.aborted
+			)
+				return false;
+			if (use.kind === "translation") return true;
+			const current = editor.getCursor?.();
+			return (
+				current?.line === line && current?.col === col && (editor.getExpandedText?.() ?? editor.getText()) === draft
+			);
+		};
+		const controller = new AbortController();
+		const { signal } = controller;
+		this.speechSetup = controller;
+		const active = () => this.speechSetup === controller && !signal.aborted;
+		const cancelProbe = () => {
+			if (active()) this.cancelSpeechSetup();
+		};
+		this.cancelSpeechProbe = cancelProbe;
+		hold?.addEventListener("abort", cancelProbe, { once: true });
+
+		const unchanged = use.kind === "translation" ? " Dictation target unchanged." : "";
+		const interruptKey = this.getAppKeyDisplay("app.interrupt");
+		const cancelHint = interruptKey ? `${interruptKey} to cancel` : "/translate cancel to stop";
+		const retryHint =
+			use.kind === "translation" ? "Repeat the /translate command to retry." : "Run /dictate to retry.";
+		let checking: ThemedText | undefined;
+		const checkingStatus = setTimeout(() => {
+			if (!hold && active() && hasOrigin()) {
+				checking = new ThemedText(() => theme.fg("dim", `Checking local speech… (${cancelHint})`), 1, 0);
+				this.chatContainer.addChild(checking);
+				this.ui.requestRender();
+			}
+		}, 150).unref();
+		const removeCancelListener = this.addExtensionTerminalInputListener((data) => {
+			if (!active()) return;
+			if (
+				this.renderer.getFocusedComponent() === this.editor &&
+				!isKeyRelease(data) &&
+				this.keybindings.matches(data, "app.interrupt")
+			) {
+				if (!this.speechProgress) this.showStatus(`Speech setup cancelled.${unchanged} ${retryHint}`);
+				this.cancelSpeechSetup();
+				return { consume: true };
+			}
+			// The terminal can report focus loss without moving focus to another component.
+			if (this.cancelSpeechProbe === cancelProbe && data === "\x1b[O") cancelProbe();
+			return undefined;
+		});
+		const stopChecking = () => {
+			clearTimeout(checkingStatus);
+			if (checking) {
+				this.chatContainer.removeChild(checking);
+				checking = undefined;
+				this.ui.requestRender();
+			}
+			hold?.removeEventListener("abort", cancelProbe);
+			if (this.cancelSpeechProbe === cancelProbe) this.cancelSpeechProbe = undefined;
+		};
+		signal.addEventListener("abort", stopChecking, { once: true });
+		try {
+			const request = await getDictationSetup(argument, signal);
+			if (!active() || !hasOrigin()) return;
+			stopChecking();
+			if (request) {
+				if (!hold) await this.setupSpeech(request, argument, { cancelHint, retryHint, unchanged }, signal);
+				return; // Setup never starts recording. Require a fresh user gesture.
+			}
+
+			const result = resolveDictationTarget(argument);
+			if (result.kind === "unavailable") {
+				if (use.kind === "translation") this.showError(`${result.message}${unchanged}`);
+				else if (!hold) this.showWarning(`Dictation: ${result.message}`);
+				return;
+			}
+			if (use.kind === "translation") this.selectDictationTarget(result.target);
+			else {
+				const { whisper, vosk } = getSpeechConfiguration();
+				if (whisper || vosk) return this.recordDictation(result.target, hold);
+				if (!hold) this.showWarning("Dictation needs a local speech backend. Use /translate to see setup options.");
+			}
+		} catch (error) {
+			if (active() && (this.cancelSpeechProbe !== cancelProbe || hasOrigin()) && !hold) {
+				const message = `Speech setup failed: ${error instanceof Error ? error.message : String(error)}${unchanged}`;
+				this.showError(`${message} ${retryHint}`);
+			}
+		} finally {
+			stopChecking();
+			signal.removeEventListener("abort", stopChecking);
+			removeCancelListener();
+			if (this.speechSetup === controller) this.speechSetup = undefined;
+		}
+	}
+
+	private async setupSpeech(
+		request: SpeechSetup,
+		argument: string,
+		hints: { cancelHint: string; retryHint: string; unchanged: string },
+		signal: AbortSignal,
+	): Promise<void> {
+		const { cancelHint, retryHint, unchanged } = hints;
+		if (isSpeechSetupOffline()) {
+			this.showWarning(
+				`Speech setup needs a network connection and is disabled in offline mode.${unchanged} ${retryHint}`,
+			);
+			return;
+		}
+
+		// A repeated submit key must not accept a download just because it opened the prompt.
+		const agreed = await this.showExtensionConfirm("Download local speech assets?", describeSpeechSetup(request), {
+			signal,
+			defaultChoice: "no",
+		});
+		signal.throwIfAborted();
+		if (!agreed) {
+			this.showStatus(`Speech setup cancelled.${unchanged} ${retryHint}`);
+			return;
+		}
+
+		const progress = new SpeechSetupProgress(cancelHint, this.outputPad);
+		this.speechProgress = progress;
+		this.chatContainer.addChild(progress.chat);
+		progress.update({ message: "Preparing local speech assets…" });
+		this.renderWidgets();
+		const removeDock = () => {
+			if (this.speechProgress !== progress) return;
+			this.speechProgress = undefined;
+			this.renderWidgets();
+		};
+		// A new request or shutdown need not wait for a cancelled installer to unwind.
+		const onAbort = () => {
+			progress.finish(`Speech setup interrupted.${unchanged}`, retryHint, "warning");
+			removeDock();
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		const onProgress = (event: SpeechInstallProgress) => {
+			if (this.speechProgress !== progress) return;
+			progress.update(event);
+			this.ui.requestRender();
+		};
+		try {
+			await this.installAndVerifySpeech(request, argument, onProgress, signal);
+			signal.throwIfAborted();
+			const result = resolveDictationTarget(argument);
+			if (result.kind === "unavailable") throw new Error(result.message);
+			this.dictationTarget = result.target;
+			this.dictationTargetChoices = undefined;
+			this.refreshDictationSpaceHold();
+			const key = this.getAppKeyDisplay("app.editor.dictate");
+			progress.finish(
+				`Speech assets installed. Dictation target: ${describeDictationTarget(result.target)}.`,
+				`${key ? `Press ${key} or run` : "Run"} /dictate to start recording.`,
+				"success",
+			);
+			warmSpeechInput();
+		} catch (error) {
+			if (!signal.aborted) {
+				progress.finish(
+					`Speech setup failed: ${error instanceof Error ? error.message : String(error)}${unchanged}`,
+					retryHint,
+					"error",
+				);
+			}
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+			removeDock();
+		}
+	}
+
+	private async installAndVerifySpeech(
+		request: SpeechSetup,
+		argument: string,
+		onProgress: (event: SpeechInstallProgress) => void,
+		signal: AbortSignal,
+	): Promise<void> {
+		this.speechInstallations ??= new Set();
+		const installs = this.speechInstallations;
+		const installation = installSpeechAssets(request, onProgress, signal);
+		installs.add(installation);
+		try {
+			await installation;
+		} finally {
+			installs.delete(installation);
+		}
+		signal.throwIfAborted();
+		onProgress({ message: "Checking installed speech assets…" });
+		const remaining = await getDictationSetup(argument, signal);
+		signal.throwIfAborted();
+		if (remaining) throw new Error("Installed speech assets could not be found.");
+	}
+
+	private discardDictation(): void {
+		this.cancelSpacePress?.();
+		this.cancelDictation?.();
+	}
+
+	private async handleDictateCommand(hold?: AbortSignal): Promise<void> {
+		if (
+			!this.isInitialized ||
+			this.isShuttingDown ||
+			this.shutdownRequested ||
+			this.cancelDictation ||
+			hold?.aborted ||
+			this.renderer.getFocusedComponent() !== this.editor ||
+			this.editorContainer.children[0] !== this.editor
+		) {
+			return;
+		}
+
+		if (this.speechSetup) {
+			if (!hold) this.showStatus("Speech setup is already in progress.");
+			return;
+		}
+
+		const selection = this.dictationTarget;
+		const argument =
+			selection.kind === "original" ? "cancel" : selection.kind === "language" ? selection.code : "english";
+		await this.prepareSpeech(argument, { kind: "dictation", hold });
+	}
+
+	private async recordDictation(targetMode: DictationTarget, hold?: AbortSignal): Promise<void> {
+		const { session, editor, mainView, renderer } = this;
+		const draft = editor.getText();
+		const expandedDraft = editor.getExpandedText?.();
+		const position = editor.getCursor?.();
+		const cursor = position && { ...position };
+		let temporary: CustomEditor | undefined;
+		let recording: (ActiveEditor & DictationControls) | undefined;
+		const removeTemporary = () => {
+			if (!temporary) return;
+			const component = temporary;
+			temporary = undefined;
+			this.removeExtensionDialog(component, "preserve-other-focus");
+		};
+		const cancel = () => {
+			if (this.cancelDictation !== cancel) return;
+			// Invalidate even a result already delivered but not yet committed.
+			this.cancelDictation = undefined;
+			recording?.cancelDictation();
+			removeTemporary();
+		};
+		this.cancelDictation = cancel;
+		const endHold = () => (hold?.reason === "release" ? recording?.finishDictation() : cancel());
+		try {
+			if (supportsDictation(editor)) {
+				recording = editor;
+			} else {
+				temporary = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
+					paddingX: this.defaultEditor.getPaddingX(),
+				});
+				recording = temporary;
+				// Cursor offsets refer to the displayed draft, which may contain unexpanded paste markers.
+				temporary.setText(draft, cursor);
+				this.pushExtensionDialog(temporary);
+			}
+			const target = recording;
+			if (
+				this.cancelDictation !== cancel ||
+				this.renderer !== renderer ||
+				renderer.getFocusedComponent() !== target ||
+				hold?.aborted
+			) {
+				return;
+			}
+
+			hold?.addEventListener("abort", endHold, { once: true });
+			// A blur can synchronously deliver cancellation from inside setFocus(). Wait until focus settles.
+			const { text, error } = await new Promise<DictationResult>((resolve) =>
+				target.startDictation(resolve, targetMode),
+			);
+			if (this.renderer !== renderer || renderer.getFocusedComponent() !== target) return;
+			removeTemporary();
+			if (
+				this.cancelDictation !== cancel ||
+				this.session !== session ||
+				this.shutdownRequested ||
+				this.isShuttingDown ||
+				this.renderer !== renderer ||
+				renderer.getFocusedComponent() !== editor
+			) {
+				return;
+			}
+			if (error) this.showWarning(`Dictation: ${error}`);
+			if (!text) return;
+			const currentCursor = editor.getCursor?.();
+			if (
+				this.editor !== editor ||
+				this.mainView !== mainView ||
+				editor.getText() !== draft ||
+				editor.getExpandedText?.() !== expandedDraft ||
+				currentCursor?.line !== cursor?.line ||
+				currentCursor?.col !== cursor?.col
+			) {
+				this.showWarning("Dictation was not inserted because the draft, cursor, or editor changed.");
+				return;
+			}
+
+			if (editor.insertTextAtCursor) editor.insertTextAtCursor(text);
+			else editor.handleInput(`\x1b[200~${text}\x1b[201~`);
+			this.ui.requestRender();
+		} catch (error) {
+			if (this.cancelDictation === cancel) {
+				cancel();
+				this.showWarning(`Dictation failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		} finally {
+			hold?.removeEventListener("abort", endHold);
+			if (this.cancelDictation === cancel) this.cancelDictation = undefined;
+			removeTemporary();
+		}
+	}
+
 	private async handleOpenExternalEditor(): Promise<void> {
+		this.cancelSpeechProbe?.();
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
 		this.ui.stop();
@@ -7343,6 +7862,8 @@ export class InteractiveMode {
 		const cycleModelForward = this.getAppKeyDisplay("app.model.cycleForward");
 		const selectModel = this.getAppKeyDisplay("app.model.select");
 		const expandTools = this.getAppKeyDisplay("app.tools.expand");
+		const backgroundSubagents = this.getAppKeyDisplay("app.subagents.background");
+		const dictate = this.getAppKeyDisplay("app.editor.dictate");
 		const toggleThinking = this.getAppKeyDisplay("app.thinking.toggle");
 		const externalEditor = this.getAppKeyDisplay("app.editor.external");
 		const cycleModelBackward = this.getAppKeyDisplay("app.model.cycleBackward");
@@ -7375,6 +7896,7 @@ export class InteractiveMode {
 | \`${yank}\` | Paste the most-recently-deleted text |
 | \`${yankPop}\` | Cycle through the deleted text after pasting |
 | \`${undo}\` | Undo |
+| \`${dictate}\` | Dictate into the editor (also /dictate; hold Space on local Windows) |
 
 **Other**
 | Key | Action |
@@ -7384,11 +7906,11 @@ export class InteractiveMode {
 | \`${clear}\` | Clear editor (first) / exit (second) |
 | \`${exit}\` | Exit (when editor is empty) |
 | \`${suspend}\` | Suspend to background |
-| \`${this.getAppKeyDisplay("app.subagents.background")}\` | Continue main while foreground workers run in the background |
 | \`${cycleThinkingLevel}\` | Cycle and save thinking level |
 | \`${cycleModelForward}\` / \`${cycleModelBackward}\` | Cycle models |
 | \`${selectModel}\` | Open model selector |
 | \`${expandTools}\` | Toggle tool output expansion |
+| \`${backgroundSubagents}\` | Continue main while foreground workers run in the background |
 | \`${toggleThinking}\` | Toggle thinking block visibility |
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${copyMessage}\` | Copy selection or last assistant message |
@@ -7592,6 +8114,9 @@ export class InteractiveMode {
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		if (this.speechSetup) this.cancelSpeechSetup();
+		if (this.cancelSpacePress || this.cancelDictation) this.discardDictation();
+		disposeSpeechInput();
 		this.modelSelectionLifetime?.abort();
 		this.disposeActiveSelector();
 		if (this.settingsManager.getShowTerminalProgress()) {

@@ -44,12 +44,13 @@ function isPasteMarker(segment: string): boolean {
  * within paste markers into single atomic segments.  This makes cursor
  * movement, deletion, word-wrap, etc. treat paste markers as single units.
  *
- * Only markers whose numeric ID exists in `validIds` are merged.
+ * Only registered markers ending within `markerEnd` are merged.
  */
 function segmentWithMarkers(
 	text: string,
 	baseSegmenter: Intl.Segmenter,
 	validIds: Set<number>,
+	markerEnd = text.length,
 ): Iterable<Intl.SegmentData> {
 	// Fast path: no paste markers in the text or no valid IDs.
 	if (validIds.size === 0 || !text.includes("[paste #")) {
@@ -60,8 +61,9 @@ function segmentWithMarkers(
 	const markers: Array<{ start: number; end: number }> = [];
 	for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
 		const id = Number.parseInt(m[1]!, 10);
-		if (!validIds.has(id)) continue;
-		markers.push({ start: m.index, end: m.index + m[0].length });
+		const end = m.index + m[0].length;
+		if (end > markerEnd || !validIds.has(id)) continue;
+		markers.push({ start: m.index, end });
 	}
 	if (markers.length === 0) {
 		return baseSegmenter.segment(text);
@@ -170,9 +172,9 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 			wrapOppIndex = -1;
 		}
 
-		if (gWidth > maxWidth) {
-			// Single atomic segment wider than maxWidth (e.g. paste marker
-			// in a narrow terminal). Re-wrap it at grapheme granularity.
+		if (gWidth > maxWidth && preSegmented) {
+			// Re-wrap a pre-segmented unit (such as a paste marker) at grapheme
+			// granularity. Avoid recursing on an already indivisible grapheme.
 
 			// The segment remains logically atomic for cursor
 			// movement / editing — the split is purely visual for word-wrap layout.
@@ -233,6 +235,7 @@ interface LayoutLine {
 	text: string;
 	hasCursor: boolean;
 	cursorPos?: number;
+	previewSpan?: { start: number; end: number };
 }
 
 export interface EditorTheme {
@@ -306,7 +309,7 @@ export class Editor implements Component, Focusable {
 
 	/** The open autocomplete menu receives fullscreen viewport keys, such as PageUp/PageDown. */
 	get capturesViewportInput(): boolean {
-		return this.autocompleteState !== null;
+		return this.isShowingAutocomplete();
 	}
 
 	protected tui: TUI;
@@ -394,8 +397,13 @@ export class Editor implements Component, Focusable {
 	}
 
 	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
-	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
-		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+	private segment(text: string, mode: "word" | "grapheme", markerEnd?: number): Iterable<Intl.SegmentData> {
+		return segmentWithMarkers(
+			text,
+			mode === "word" ? wordSegmenter : graphemeSegmenter,
+			this.validPasteIds(),
+			markerEnd,
+		);
 	}
 
 	getPaddingX(): number {
@@ -509,11 +517,23 @@ export class Editor implements Component, Focusable {
 	}
 
 	/** Internal setText that doesn't reset history state - used by navigateHistory */
-	private setTextInternal(text: string, cursorPlacement: "start" | "end" = "end"): void {
+	private setTextInternal(
+		text: string,
+		cursorPlacement: "start" | "end" | { line: number; col: number } = "end",
+	): void {
 		const lines = text.split("\n");
-		this.state.lines = lines.length === 0 ? [""] : lines;
-		this.state.cursorLine = cursorPlacement === "start" ? 0 : this.state.lines.length - 1;
-		this.setCursorCol(cursorPlacement === "start" ? 0 : this.state.lines[this.state.cursorLine]?.length || 0);
+		this.state.lines = lines;
+		if (cursorPlacement === "start") {
+			this.state.cursorLine = 0;
+			this.setCursorCol(0);
+		} else if (cursorPlacement === "end") {
+			this.state.cursorLine = lines.length - 1;
+			this.setCursorCol(lines[this.state.cursorLine]!.length);
+		} else {
+			this.state.cursorLine = Math.max(0, Math.min(lines.length - 1, Math.trunc(cursorPlacement.line) || 0));
+			const line = lines[this.state.cursorLine]!;
+			this.setCursorCol(Math.max(0, Math.min(line.length, Math.trunc(cursorPlacement.col) || 0)));
+		}
 		// Reset scroll - render() will adjust to show cursor
 		this.scrollOffset = 0;
 
@@ -524,6 +544,11 @@ export class Editor implements Component, Focusable {
 
 	invalidate(): void {
 		// No cached state to invalidate currently
+	}
+
+	/** Optional one-line preedit, with plain text and an already-styled one-cell cursor. */
+	protected get inputPreview(): { text: string; style: (text: string) => string; cursor: string } | undefined {
+		return undefined;
 	}
 
 	protected renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -549,7 +574,8 @@ export class Editor implements Component, Focusable {
 		this.lastWidth = layoutWidth;
 
 		// Layout the text
-		const layoutLines = this.layoutText(layoutWidth);
+		const preview = this.inputPreview;
+		const layoutLines = this.layoutText(layoutWidth, contentWidth, preview);
 
 		// Calculate max visible lines: 30% of terminal height, minimum 5 lines
 		const terminalRows = this.tui.terminal.rows;
@@ -559,19 +585,19 @@ export class Editor implements Component, Focusable {
 		let cursorLineIndex = layoutLines.findIndex((line) => line.hasCursor);
 		if (cursorLineIndex === -1) cursorLineIndex = 0;
 
-		// Adjust scroll offset to keep cursor visible
-		if (cursorLineIndex < this.scrollOffset) {
-			this.scrollOffset = cursorLineIndex;
-		} else if (cursorLineIndex >= this.scrollOffset + maxVisibleLines) {
-			this.scrollOffset = cursorLineIndex - maxVisibleLines + 1;
+		// Keep the rendered cursor visible without moving the editor's viewport for a preview.
+		let scrollOffset = this.scrollOffset;
+		if (cursorLineIndex < scrollOffset) {
+			scrollOffset = cursorLineIndex;
+		} else if (cursorLineIndex >= scrollOffset + maxVisibleLines) {
+			scrollOffset = cursorLineIndex - maxVisibleLines + 1;
 		}
 
-		// Clamp scroll offset to valid range
 		const maxScrollOffset = Math.max(0, layoutLines.length - maxVisibleLines);
-		this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, maxScrollOffset));
+		scrollOffset = Math.max(0, Math.min(scrollOffset, maxScrollOffset));
+		if (!preview) this.scrollOffset = scrollOffset;
 
-		// Get visible lines slice
-		const visibleLines = layoutLines.slice(this.scrollOffset, this.scrollOffset + maxVisibleLines);
+		const visibleLines = layoutLines.slice(scrollOffset, scrollOffset + maxVisibleLines);
 		this.renderedVisibleLineCount = visibleLines.length;
 
 		const result: string[] = [];
@@ -579,7 +605,7 @@ export class Editor implements Component, Focusable {
 		const rightPadding = leftPadding;
 
 		// Render top border (with scroll indicator if scrolled down)
-		result.push(this.renderTopBorder(width, this.scrollOffset));
+		result.push(this.renderTopBorder(width, scrollOffset));
 
 		// Render each visible layout line
 		// Emit hardware cursor marker when focused so TUI can position the
@@ -592,8 +618,22 @@ export class Editor implements Component, Focusable {
 			let lineVisibleWidth = visibleWidth(layoutLine.text);
 			let cursorInPadding = false;
 
-			// Add cursor if this line has it
-			if (layoutLine.hasCursor && layoutLine.cursorPos !== undefined) {
+			if (preview) {
+				// An indivisible grapheme can be wider than the entire editor.
+				if (lineVisibleWidth > contentWidth) {
+					displayText = sliceByColumn(displayText, 0, contentWidth, true);
+					lineVisibleWidth = visibleWidth(displayText);
+				}
+				const { cursorPos, previewSpan } = layoutLine;
+				if (cursorPos !== undefined) {
+					displayText = displayText.slice(0, cursorPos) + preview.cursor + displayText.slice(cursorPos + 1);
+				}
+				if (previewSpan) {
+					const { start, end } = previewSpan;
+					const text = displayText.slice(start, end);
+					if (text) displayText = displayText.slice(0, start) + preview.style(text) + displayText.slice(end);
+				}
+			} else if (layoutLine.hasCursor && layoutLine.cursorPos !== undefined) {
 				const before = displayText.slice(0, layoutLine.cursorPos);
 				const after = displayText.slice(layoutLine.cursorPos);
 
@@ -621,7 +661,13 @@ export class Editor implements Component, Focusable {
 				}
 			}
 
-			if (this.placeholder && layoutLine.hasCursor && this.state.lines.length === 1 && !this.state.lines[0]) {
+			if (
+				!preview &&
+				this.placeholder &&
+				layoutLine.hasCursor &&
+				this.state.lines.length === 1 &&
+				!this.state.lines[0]
+			) {
 				const hint = sliceByColumn(this.placeholder, 0, Math.max(0, contentWidth - lineVisibleWidth), true);
 				displayText += hint;
 				lineVisibleWidth += visibleWidth(hint);
@@ -636,12 +682,12 @@ export class Editor implements Component, Focusable {
 		}
 
 		// Render bottom border (with scroll indicator if more content below)
-		const linesBelow = layoutLines.length - (this.scrollOffset + visibleLines.length);
+		const linesBelow = layoutLines.length - (scrollOffset + visibleLines.length);
 		result.push(this.renderBottomBorder(width, linesBelow));
 
 		// Add autocomplete list if active
 		this.renderedAutocompleteHeight = 0;
-		if (this.autocompleteState && this.autocompleteList) {
+		if (!preview && this.autocompleteState && this.autocompleteList) {
 			const autocompleteResult = this.autocompleteList.render(contentWidth);
 			this.renderedAutocompleteHeight = autocompleteResult.length;
 			for (const line of autocompleteResult) {
@@ -655,8 +701,10 @@ export class Editor implements Component, Focusable {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		const preview = this.inputPreview;
 		const autocompleteStartRow = this.renderedVisibleLineCount + 2;
 		if (
+			!preview &&
 			this.autocompleteState &&
 			this.autocompleteList &&
 			event.y >= autocompleteStartRow &&
@@ -680,7 +728,7 @@ export class Editor implements Component, Focusable {
 		// The renderer synthesizes a click when press and release land on the same
 		// cell without movement, which is the gesture that positions the cursor.
 		if (event.type !== "click" || event.button !== "left") return undefined;
-		if (event.y <= 0 || event.y > this.renderedVisibleLineCount) return { handled: true, focus: true };
+		if (preview || event.y <= 0 || event.y > this.renderedVisibleLineCount) return { handled: true, focus: true };
 
 		const visualLines = this.buildVisualLineMap(this.lastWidth);
 		const visualLineIndex = this.scrollOffset + event.y - 1;
@@ -1024,10 +1072,13 @@ export class Editor implements Component, Focusable {
 		}
 	}
 
-	private layoutText(contentWidth: number): LayoutLine[] {
+	private layoutText(layoutWidth: number, contentWidth: number, preview: Editor["inputPreview"]): LayoutLine[] {
 		const layoutLines: LayoutLine[] = [];
 
-		if (this.state.lines.length === 0 || (this.state.lines.length === 1 && this.state.lines[0] === "")) {
+		if (
+			!preview &&
+			(this.state.lines.length === 0 || (this.state.lines.length === 1 && this.state.lines[0] === ""))
+		) {
 			// Empty editor
 			layoutLines.push({
 				text: "",
@@ -1041,9 +1092,14 @@ export class Editor implements Component, Focusable {
 		for (let i = 0; i < this.state.lines.length; i++) {
 			const line = this.state.lines[i] || "";
 			const isCurrentLine = i === this.state.cursorLine;
+			if (preview && isCurrentLine) {
+				for (const previewLine of this.layoutPreview(line, contentWidth, preview)) layoutLines.push(previewLine);
+				continue;
+			}
+
 			const lineVisibleWidth = visibleWidth(line);
 
-			if (lineVisibleWidth <= contentWidth) {
+			if (lineVisibleWidth <= layoutWidth) {
 				// Line fits in one layout line
 				if (isCurrentLine) {
 					layoutLines.push({
@@ -1059,7 +1115,7 @@ export class Editor implements Component, Focusable {
 				}
 			} else {
 				// Line needs wrapping - use word-aware wrapping
-				const chunks = wordWrapLine(line, contentWidth, [...this.segment(line, "grapheme")]);
+				const chunks = wordWrapLine(line, layoutWidth, [...this.segment(line, "grapheme")]);
 
 				for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
 					const chunk = chunks[chunkIndex];
@@ -1112,6 +1168,41 @@ export class Editor implements Component, Focusable {
 		return layoutLines;
 	}
 
+	private layoutPreview(line: string, width: number, preview: NonNullable<Editor["inputPreview"]>): LayoutLine[] {
+		const start = this.state.cursorCol;
+		const prefix = line.slice(0, start) + preview.text;
+		const cursor = prefix.length;
+		const suffix = line.slice(start);
+		// Reserve exactly one cell for the cursor without merging it into a neighboring grapheme.
+		const cursorCell = "|";
+		const text = prefix + cursorCell + suffix;
+		const segments =
+			visibleWidth(text) > width
+				? [
+						// A leading combining mark can join the prefix's final grapheme, but cannot extend a paste marker.
+						...this.segment(prefix, "grapheme", start),
+						{ segment: cursorCell, index: cursor, input: text },
+						...Array.from(this.segment(suffix, "grapheme"), ({ segment, index }) => ({
+							segment,
+							index: cursor + 1 + index,
+							input: text,
+						})),
+					]
+				: undefined;
+
+		return wordWrapLine(text, width, segments).map(({ text, startIndex, endIndex }) => {
+			const hasCursor = startIndex <= cursor && cursor < endIndex;
+			const spanStart = Math.max(startIndex, start);
+			const spanEnd = Math.min(endIndex, cursor);
+			return {
+				text,
+				hasCursor,
+				cursorPos: hasCursor ? cursor - startIndex : undefined,
+				previewSpan: spanStart < spanEnd ? { start: spanStart - startIndex, end: spanEnd - startIndex } : undefined,
+			};
+		});
+	}
+
 	getText(): string {
 		return this.state.lines.join("\n");
 	}
@@ -1141,7 +1232,8 @@ export class Editor implements Component, Focusable {
 		return { line: this.state.cursorLine, col: this.state.cursorCol };
 	}
 
-	setText(text: string): void {
+	/** Replace the text, optionally placing the cursor within the normalized result. */
+	setText(text: string, cursor?: { line: number; col: number }): void {
 		this.cancelAutocomplete();
 		this.lastAction = null;
 		this.exitHistoryBrowsing();
@@ -1152,7 +1244,7 @@ export class Editor implements Component, Focusable {
 		}
 		this.pastes.clear();
 		this.pasteCounter = 0;
-		this.setTextInternal(normalized);
+		this.setTextInternal(normalized, cursor);
 	}
 
 	/**
@@ -2492,7 +2584,7 @@ export class Editor implements Component, Focusable {
 	}
 
 	public isShowingAutocomplete(): boolean {
-		return this.autocompleteState !== null;
+		return this.autocompleteState !== null && !this.inputPreview;
 	}
 
 	private updateAutocomplete(): void {

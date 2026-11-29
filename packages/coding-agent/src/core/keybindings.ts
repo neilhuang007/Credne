@@ -68,6 +68,7 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "ctrl+n",
 		description: "Toggle named session filter",
 	},
+	"app.editor.dictate": { defaultKeys: "f4", description: "Dictate text into the draft" },
 	"app.editor.external": {
 		defaultKeys: "ctrl+g",
 		description: "Open external editor",

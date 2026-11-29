@@ -19,6 +19,19 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/accounts [subcommand]` | Browse accounts and pools, view live quotas and session estimates, or run status/list/switch/default/add/remove/enable/disable/reset ([Multiple Accounts](accounts.md)) |
 | `/models [account]` | Choose a model on a broker account or pool |
 
+## Dictation
+
+| Command | Description |
+|---|---|
+| `/dictate` | Start local dictation or offer first-use setup. After setup, run it again to record |
+| `/translate` | Show the current dictation mode and available targets |
+| `/translate english` or `/translate en` | Translate speech directly into English (the Whisper default); offer to set up Whisper if missing |
+| `/translate spanish` or `/translate es` | Translate dictation into Spanish; offer to set up any missing models |
+| `/translate <target>` | Select a built-in or manually installed target by name or code |
+| `/translate cancel` | Turn off translation for new dictation without discarding the draft |
+
+Setup requires confirmation and does not start recording. `--offline` uses only local assets and never installs them. The translation choice applies only to dictation and lasts until you exit. Press `Escape` to discard the current recording. See [Local dictation](keybindings.md#local-dictation) for prerequisites and manual setup.
+
 ## Sessions and context
 
 | Command | Description |

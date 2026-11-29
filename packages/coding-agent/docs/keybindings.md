@@ -125,10 +125,43 @@ In fullscreen mode, these actions control the transcript and take precedence ove
 | `app.clear` | `ctrl+c` | Clear editor (first) / exit (second) |
 | `app.exit` | `ctrl+d` | Exit (when editor empty) |
 | `app.suspend` | `ctrl+z` (None on Windows) | Suspend to background |
+| `app.editor.dictate` | `f4` | Set up or start local dictation (`/dictate`); while recording, press again or Tab to insert the transcript, or Escape to discard it |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`externalEditor`, `$VISUAL`, `$EDITOR`, Notepad on Windows, or `nano` elsewhere) |
 | `app.clipboard.pasteImage` | `ctrl+v` (`alt+v`, `ctrl+v` on Windows and WSL) | Paste files on macOS, images, or text from clipboard |
 
 On native Windows, `app.suspend` has no default because Windows terminals do not support Unix job control. If you assign it manually, Pi shows a status message instead of suspending. WSL uses the normal `ctrl+z` and `fg` behavior.
+
+### Local dictation
+
+Dictation runs locally on the CPU, with no API key or subscription. Ordinary startup never downloads speech assets or records audio. Dictation does not send audio, editor context, or transcripts to a service, and accepting a recording only edits the draft. The draft goes to your coding model only when you submit it.
+
+#### First use
+
+Press `F4` or enter `/dictate`. If no speech model is configured, Credne offers to set up local dictation. It downloads and installs only if you confirm. A progress bar above the prompt and another in the chat show the current step. Model downloads show bytes and, when the size is known, a percentage; Python setup and verification show the operation instead. Use the displayed cancel key to stop setup. Setup does not start the microphone: when it finishes, press `F4` or enter `/dictate` again to record. An existing Vosk-only setup still works without installing Whisper.
+
+Managed setup requires a locally installed Python 3.10–3.13 with `venv` support and the OS audio library (such as PortAudio on Linux). A microphone is needed only for recording. Credne does not install Python itself or OS packages. It keeps an isolated Python environment and models under `<agent-dir>/speech` without changing the system Python or environment. The multilingual Whisper `small` model is about 0.5 GB; the optional Spanish translation pack is about 83 MiB. Python dependencies take additional space. Later sessions reuse local assets. With `--offline`, dictation can use cached or manually configured assets but never downloads or installs anything.
+
+#### Recording and translation
+
+Credne loads an installed recognition model in the background without opening the microphone, then reuses it between recordings. If you start dictating before the model is ready, wait for the volume indicator before speaking. While you speak, a provisional transcript appears at the cursor and can revise earlier words. The meter follows microphone volume. Press `F4` or `Tab` to insert the finished transcript as one edit, or `Escape` to discard just this recording. On a native Windows desktop with the built-in prompt and a configured model, tap Space to type normally or hold it for at least 0.2 seconds, wait for the volume indicator, speak, and release to insert. Use `F4` or `/dictate` in WSL, over SSH, or when the native helper is unavailable.
+
+Use `/translate` to see the active mode and available targets. The choice applies only to dictation and lasts until you exit:
+
+- `/translate english` or `/translate en` uses Whisper to translate mixed-language speech directly into English, the default with Whisper. If Whisper is missing, the command offers to set it up.
+- `/translate spanish` or `/translate es` offers to set up any missing model and inserts Spanish after you accept a recording. The built-in catalog offers downloadable Argos packs for common targets such as Spanish, French, German, Italian, and Portuguese. Use `/translate <target>` with a name or code; other targets can use manually installed SentencePiece packs.
+- `/translate cancel` keeps the original spoken language in new recordings without changing your draft.
+
+For non-English targets, the live preview is English; accepting it translates that text locally before insertion. If that step fails, the existing draft stays unchanged. Whisper uses nearby draft text as a spelling glossary for identifiers, paths, and flags. Review those and check negation and meaning before sending, especially when translating through English.
+
+#### Optional manual or air-gapped setup
+
+Create a Python virtual environment and set `CREDNE_SPEECH_PYTHON` to its interpreter. Set the model paths below before launching Credne:
+
+- **Whisper:** Install `faster-whisper==1.2.1` and `sounddevice`. Set `CREDNE_WHISPER_MODEL` to the absolute path of a complete multilingual [faster-whisper model](https://huggingface.co/Systran/faster-whisper-small), including `tokenizer.json`. English-only (`.en`) and `turbo` models are not suitable for translation.
+- **Vosk:** Install `vosk` and `sounddevice`. Set `CREDNE_VOSK_MODEL` to the absolute path of an extracted [Vosk model](https://alphacephei.com/vosk/models) for your language. Vosk transcribes one language; Whisper takes precedence when configured.
+- **Translation packs:** Install `ctranslate2` and `sentencepiece` in the Whisper environment. Set `CREDNE_TRANSLATION_MODELS` to the absolute path of a directory containing extracted [Argos packs](https://github.com/argosopentech/argospm-index/blob/main/index.json) that translate **from English**. Each pack must be an immediate subdirectory containing `metadata.json`, `model/model.bin`, and `sentencepiece.model`.
+
+For an air-gapped machine, copy the model directories and prepare a wheelhouse with `pip download` on a machine with the same OS, architecture, and Python version. Install the needed packages into the virtual environment with `python -m pip install --no-index --find-links <wheelhouse> <packages>` using its interpreter.
 
 ### Sessions
 

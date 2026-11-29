@@ -22,6 +22,31 @@ static int is_key_pressed(int virtual_key) {
     return ((unsigned short)GetAsyncKeyState(virtual_key) & KEY_PRESSED_MASK) != 0;
 }
 
+// A reader belongs to one press in one foreground window. It never installs a keyboard hook.
+static napi_value __cdecl read_space_press(napi_env env, napi_callback_info info) {
+    napi_get_cb_info_fn get_info = (napi_get_cb_info_fn)node_symbol("napi_get_cb_info");
+    napi_get_boolean_fn boolean = (napi_get_boolean_fn)node_symbol("napi_get_boolean");
+    void* window = 0;
+    napi_value result = 0;
+    if (!get_info || get_info(env, info, 0, 0, 0, &window) != 0 || window != GetForegroundWindow()) {
+        return undefined_value(env);
+    }
+    if (!boolean || boolean(env, is_key_pressed(VK_SPACE), &result) != 0) return undefined_value(env);
+    return result;
+}
+
+static napi_value __cdecl begin_space_press(napi_env env, napi_callback_info info) {
+    (void)info;
+    HWND window = GetForegroundWindow();
+    if (!window || !is_key_pressed(VK_SPACE)) return undefined_value(env);
+    napi_create_function_fn create = (napi_create_function_fn)node_symbol("napi_create_function");
+    napi_value result = 0;
+    if (!create || create(env, "readSpacePress", NAPI_AUTO_LENGTH, read_space_press, window, &result) != 0) {
+        return undefined_value(env);
+    }
+    return result;
+}
+
 static int is_modifier_name_pressed(const char* name) {
     if (string_equals(name, "shift")) return is_key_pressed(VK_SHIFT) || is_key_pressed(VK_LSHIFT) || is_key_pressed(VK_RSHIFT);
     if (string_equals(name, "control")) return is_key_pressed(VK_CONTROL) || is_key_pressed(VK_LCONTROL) || is_key_pressed(VK_RCONTROL);
@@ -233,6 +258,7 @@ BOOL WINAPI _DllMainCRTStartup(HINSTANCE instance, DWORD reason, LPVOID reserved
 
 PI_NAPI_EXPORT napi_value PI_NAPI_CALL napi_register_module_v1(napi_env env, napi_value exports) {
     set_function_export(env, exports, "enableVirtualTerminalInput", enable_virtual_terminal_input);
+    set_function_export(env, exports, "beginSpacePress", begin_space_press);
     set_function_export(env, exports, "isModifierPressed", is_modifier_pressed);
     set_function_export(env, exports, "getText", get_clipboard_text);
     set_function_export(env, exports, "setText", set_clipboard_text);

@@ -2,11 +2,18 @@ import {
 	Editor,
 	type EditorOptions,
 	type EditorTheme,
+	isKeyRelease,
+	isKeyRepeat,
+	parseKey,
 	type TUI,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { type DictationTarget, defaultDictationTarget } from "../../../core/dictation-target.ts";
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
+import { theme } from "../theme/theme.ts";
+import { Dictation, type DictationResult } from "./dictation.ts";
+import { formatKeyText } from "./keybinding-hints.ts";
 import type { StatusIndicator } from "./status-indicator.ts";
 
 export type CustomEditorOptions = EditorOptions & {
@@ -23,6 +30,10 @@ export class CustomEditor extends Editor {
 	private borderBadge: string | undefined;
 	private mainBorderBadge: ((width: number) => string) | undefined;
 	public readonly embedWorkingStatus: boolean;
+	public onSpaceHold?: (end: AbortSignal) => void;
+	public readonly wantsKeyRelease = true;
+	private dictation?: Dictation;
+	private spacePress?: { timer: NodeJS.Timeout; hold?: AbortController };
 	public actionHandlers: Map<AppKeybinding, () => unknown> = new Map();
 
 	// Special handlers that can be dynamically replaced
@@ -58,6 +69,12 @@ export class CustomEditor extends Editor {
 	}
 
 	private renderBorderBadge(width: number): string {
+		if (this.dictation) {
+			const key = this.keybindings.getKeys("tui.select.cancel")[0];
+			const cancel = key ? `(${key === "escape" ? "esc" : formatKeyText(key)} to cancel)` : "";
+			const badge = [this.dictation.languageBadge, cancel].filter(Boolean).join(" ");
+			return truncateToWidth(theme.fg("muted", visibleWidth(badge) <= width ? badge : cancel), width);
+		}
 		if (width < 12) return "";
 		const half = Math.floor(width / 2);
 		if (this.borderBadge) return truncateToWidth(this.borderBadge, half);
@@ -120,7 +137,105 @@ export class CustomEditor extends Editor {
 		this.actionHandlers.set(action, handler);
 	}
 
+	protected override get inputPreview() {
+		return this.dictation?.preview;
+	}
+
+	startDictation(onDone: (result: DictationResult) => void, target: DictationTarget = defaultDictationTarget()): void {
+		if (this.dictation) throw new Error("Dictation is already active.");
+		const cursor = this.getCursor();
+		this.dictation = new Dictation(
+			this.getLines(),
+			cursor,
+			target,
+			() => this.tui.requestRender(),
+			(result) => {
+				this.dictation = undefined;
+				this.tui.requestRender();
+				onDone(result);
+			},
+		);
+		this.tui.requestRender();
+	}
+
+	finishDictation(): void {
+		this.dictation?.finish();
+	}
+
+	cancelDictation(): void {
+		this.dictation?.cancel();
+	}
+
+	onBlur(): void {
+		this.cancelSpacePress();
+		this.cancelDictation();
+	}
+
+	/** Discard an unfinished tap or recording when its draft is replaced. */
+	cancelSpacePress(): void {
+		this.endSpacePress("discard");
+	}
+
+	private endSpacePress(reason: "release" | "discard"): void {
+		const press = this.spacePress;
+		if (!press) return;
+		this.spacePress = undefined;
+		clearInterval(press.timer);
+		if (press.hold) press.hold.abort(reason);
+		else if (reason === "release" && this.focused) {
+			super.handleInput(" ");
+			this.tui.requestRender();
+		}
+	}
+
+	private beginSpacePress(): boolean {
+		const start = this.onSpaceHold;
+		if (!start || !this.focused) return false;
+		const read = this.tui.terminal.beginSpacePress?.();
+		if (!read) return false;
+		// Below Windows' minimum typematic delay (250 ms), so a hold wins before hardware repeats.
+		const threshold = performance.now() + 200;
+		const timer = setInterval(() => {
+			const press = this.spacePress;
+			if (!press) return;
+			const held = read();
+			if (held === undefined || (!press.hold && !this.focused)) this.endSpacePress("discard");
+			else if (!held) this.endSpacePress("release");
+			else if (!press.hold && performance.now() >= threshold) {
+				press.hold = new AbortController();
+				start(press.hold.signal);
+			}
+		}, 12).unref();
+		this.spacePress = { timer };
+		return true;
+	}
+
 	handleInput(data: string): void {
+		const space = (this.spacePress || this.onSpaceHold) && parseKey(data) === "space";
+		if (isKeyRelease(data)) {
+			if (space) this.endSpacePress("release");
+			return; // The base editor would otherwise insert printable release events.
+		}
+		if (this.dictation) {
+			if (!isKeyRepeat(data)) {
+				if (this.keybindings.matches(data, "tui.select.cancel")) this.cancelDictation();
+				else if (
+					this.keybindings.matches(data, "app.editor.dictate") ||
+					this.keybindings.matches(data, "tui.input.tab")
+				)
+					this.finishDictation();
+			}
+			return;
+		}
+		if (this.spacePress) {
+			if (this.spacePress.hold) {
+				if (space) return;
+			} else {
+				if (space && isKeyRepeat(data)) return;
+				// Preserve order when a second tap, text, or paste arrives before the next physical-state sample.
+				this.endSpacePress(this.keybindings.matches(data, "tui.select.cancel") ? "discard" : "release");
+			}
+		}
 		// Check extension-registered shortcuts first
 		if (this.onExtensionShortcut?.(data)) {
 			return;
@@ -199,11 +314,13 @@ export class CustomEditor extends Editor {
 				action !== "app.subagents.select" &&
 				this.keybindings.matches(data, action)
 			) {
+				if (action === "app.editor.dictate" && isKeyRepeat(data)) return;
 				if (handler() === false && action === "app.subagents.background") continue;
 				return;
 			}
 		}
 
+		if (space && !isKeyRepeat(data) && this.beginSpacePress()) return;
 		// Pass to parent for editor handling
 		super.handleInput(data);
 	}

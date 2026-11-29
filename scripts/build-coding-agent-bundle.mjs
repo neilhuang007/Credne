@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -152,6 +152,9 @@ for (const entry of [
 
 rmSync(bundleDir, { force: true, recursive: true });
 mkdirSync(bundleDir, { recursive: true });
+// The standalone Node package has no pi-tui dependency to resolve the physical Space reader from.
+const win32Prebuilds = join("native", "win32", "prebuilds");
+cpSync(join(repoRoot, "packages", "tui", win32Prebuilds), join(bundleDir, win32Prebuilds), { recursive: true });
 
 const mainResult = await build({
 	...commonBuildOptions(),

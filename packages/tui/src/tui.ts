@@ -194,6 +194,8 @@ const DEVICE_ATTRIBUTES_RESPONSE_PATTERN = /^\x1b\[\?[\d;]*c$/;
 export interface Focusable {
 	/** Set by TUI when focus changes. Component should emit CURSOR_MARKER when true. */
 	focused: boolean;
+	/** Called when focus leaves the component, or with null when the terminal loses focus. */
+	onBlur?(next: Component | null): void;
 }
 
 /** Type guard to check if a component implements Focusable */
@@ -715,6 +717,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 		if (isFocusable(this.focusedComponent)) {
 			this.focusedComponent.focused = false;
+			if (this.focusedComponent !== nextFocus) this.focusedComponent.onBlur?.(nextFocus);
 		}
 
 		this.focusedComponent = nextFocus;
@@ -765,6 +768,13 @@ export abstract class TuiBase extends Container implements TUI {
 			current = this.overlayStack.find((overlay) => overlay.component === current)?.preFocus ?? null;
 		}
 		return false;
+	}
+
+	/** Redirect overlay focus restoration when the underlying component is replaced. */
+	replaceOverlayPreFocus(previous: Component, next: Component): void {
+		for (const overlay of this.overlayStack) {
+			if (overlay.preFocus === previous) overlay.preFocus = next;
+		}
 	}
 
 	private retargetOverlayPreFocus(removed: OverlayStackEntry): void {
@@ -1127,6 +1137,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
+		if (data === "\x1b[O" && isFocusable(this.focusedComponent)) this.focusedComponent.onBlur?.(null);
 		if (this.consumeTerminalColorResponse(data)) {
 			return;
 		}
@@ -1150,6 +1161,9 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 			data = current;
 		}
+
+		// Focus reports are not keystrokes; fullscreen's input listener has already seen them.
+		if (data === "\x1b[I" || data === "\x1b[O") return;
 
 		// Consume terminal cell size responses without blocking unrelated input.
 		if (this.consumeCellSizeResponse(data)) {
