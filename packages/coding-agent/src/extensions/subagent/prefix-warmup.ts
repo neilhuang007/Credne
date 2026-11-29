@@ -6,13 +6,18 @@ export type ReleaseWarmup = (isWarm: boolean) => void;
 interface PrefixEntry {
 	state: "pending" | "warm";
 	expiresAt: number;
+	/** When a pending entry stops holding the senders that wait on it. */
+	waitEndsAt: number;
 	completed: Promise<boolean>;
 	resolve: (isWarm: boolean) => void;
 }
 
 const cacheLifetimeMs = 5 * 60 * 1000;
+// Siblings of an OpenAI leader wait for its whole first response, usually 2 to 9 seconds. Beyond this a slow leader
+// costs each waiting sibling more time than a cache hit saves.
+const maxWaitMs = 10 * 1000;
 
-/** Lets one sender populate each cold prefix while its siblings wait for provider readiness. */
+/** Lets one sender populate each cold prefix while its siblings wait, up to a cap, for the prefix to be readable. */
 export class PrefixWarmup {
 	private readonly prefixes = new Map<string, PrefixEntry>();
 	private isDisposed = false;
@@ -50,7 +55,14 @@ export class PrefixWarmup {
 				const entry = this.prefixes.get(key);
 				if (!entry || (entry.state === "warm" && entry.expiresAt <= Date.now())) return this.lead(key);
 				if (entry.state === "warm") return undefined;
-				await Promise.race([entry.completed, cancelled.promise]);
+				// Past the cap a sender goes unwarmed and leaves the entry to its leader, whose release still warms it.
+				const remainingMs = entry.waitEndsAt - Date.now();
+				if (remainingMs <= 0) return undefined;
+				const capped = Promise.withResolvers<"capped">();
+				const timer = setTimeout(() => capped.resolve("capped"), remainingMs);
+				const outcome = await Promise.race([entry.completed, cancelled.promise, capped.promise]);
+				clearTimeout(timer);
+				if (outcome === "capped") return undefined;
 			}
 			return undefined;
 		} finally {
@@ -67,6 +79,7 @@ export class PrefixWarmup {
 		const entry: PrefixEntry = {
 			state: "pending",
 			expiresAt: Date.now() + cacheLifetimeMs,
+			waitEndsAt: Date.now() + maxWaitMs,
 			completed: completed.promise,
 			resolve: completed.resolve,
 		};

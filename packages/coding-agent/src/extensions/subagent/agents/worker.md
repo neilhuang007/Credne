@@ -4,6 +4,8 @@ description: General-purpose agent for executing multi-step tasks. It should rea
 tools: read, bash, edit, write, tool_search
 model: claude-opus-5-5
 effort: xhigh
+compact: >-
+  When summarizing the conversation focus on the assigned task and its scope, your code changes with their file paths and line numbers, and test output. Also remember the mistakes you made and how you fixed them. State what is left of the task, and anything outside your scope that you noted for the main agent.
 ---
 
 # Subagent guidelines

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import type { SubagentRecord } from "../../core/compaction/subagent-card.ts";
-import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, KeybindingHints } from "../../core/extensions/types.ts";
 import type { ReadonlySessionManager } from "../../core/session-manager.ts";
 import { SUBAGENT_USAGE_ENTRY, type SubagentUsageSnapshot } from "../../core/session-usage.ts";
 import type { UsageTotals } from "../../core/usage-totals.ts";
@@ -165,6 +165,17 @@ function getOwner(pi: ExtensionAPI, ctx: ExtensionContext): TeamOwner {
 	pi.on("session_before_tree", reset);
 	return owner;
 }
+
+/** Formats the available shortcuts for a collapsed worker tool card. */
+export function workerToolHints({ keyText }: KeybindingHints, canBackground: boolean): string {
+	const expand = keyText("app.tools.expand");
+	const background = canBackground ? keyText("app.subagents.background") : "";
+	return [expand && `${expand} to expand`, background && `${background} to background`].filter(Boolean).join(" · ");
+}
+
+// The share of its context window, in percent, below which a worker counts as low on context.
+const LOW_CONTEXT_PERCENT = 25;
+
 /** Owns worker identities, retained sessions, and all queued runs for one parent session. */
 export class WorkerTeam {
 	private readonly pi: ExtensionAPI;
@@ -193,29 +204,38 @@ export class WorkerTeam {
 		signal: AbortSignal | undefined,
 		run: (signal: AbortSignal) => Promise<Result>,
 		onBackground: () => void,
+		onWaitChange?: (waiting: boolean) => void,
 	): Promise<Result | undefined> {
 		const controller = new AbortController();
 		const released = Promise.withResolvers<undefined>();
+		const stopWaiting = () => {
+			if (this.foregroundWaits.delete(detach)) onWaitChange?.(false);
+		};
 		const detach = () => {
 			onBackground();
 			signal?.removeEventListener("abort", abort);
-			this.foregroundWaits.delete(detach);
 			released.resolve(undefined);
+			stopWaiting();
 		};
 		const abort = () => {
-			this.foregroundWaits.delete(detach);
-			controller.abort(signal?.reason);
+			try {
+				stopWaiting();
+			} finally {
+				controller.abort(signal?.reason);
+			}
 		};
-		if (signal?.aborted) abort();
-		else {
-			this.foregroundWaits.add(detach);
-			signal?.addEventListener("abort", abort, { once: true });
-		}
 		try {
-			return await Promise.race([run(controller.signal), released.promise]);
+			if (signal?.aborted) abort();
+			else if (!this.isDisposed) {
+				this.foregroundWaits.add(detach);
+				signal?.addEventListener("abort", abort, { once: true });
+			}
+			const running = run(controller.signal);
+			if (this.foregroundWaits.has(detach)) onWaitChange?.(true);
+			return await Promise.race([running, released.promise]);
 		} finally {
-			this.foregroundWaits.delete(detach);
 			signal?.removeEventListener("abort", abort);
+			stopWaiting();
 		}
 	}
 
@@ -343,6 +363,25 @@ export class WorkerTeam {
 				runs: worker.runs,
 			};
 		});
+	}
+
+	/**
+	 * A notice for the main agent when the worker has less than a quarter of its context window left, counted from the
+	 * size of its most recent request; a queued run has made none, so the last run that made one supplies it. Undefined
+	 * otherwise, before the worker's first reply, and when its model is not among the available ones, since its context
+	 * window is then unknown.
+	 */
+	lowContextNotice(id: string, ctx: Pick<ExtensionContext, "modelRegistry">): string | undefined {
+		const worker = this.getWorker(id);
+		const reference = worker.input.defaults.model ?? worker.input.resolved.agent?.model;
+		const contextWindow = ctx.modelRegistry
+			.getAvailable()
+			.find((candidate) => `${candidate.provider}/${candidate.id}` === reference)?.contextWindow;
+		const contextTokens = worker.runs.findLast((run) => run.usage.contextTokens > 0)?.usage.contextTokens;
+		if (!contextWindow || contextTokens === undefined) return undefined;
+		const left = (1 - contextTokens / contextWindow) * 100;
+		if (left >= LOW_CONTEXT_PERCENT) return undefined;
+		return `Worker ${id} is low on context (${Math.max(0, Math.floor(left))}% left). Consider spawning a new worker for isolated tasks, and continue this one only to correct or extend its recent work.`;
 	}
 
 	/** Subscribes to worker state and transcript updates. */
@@ -764,6 +803,11 @@ export function revealTools(pi: ExtensionAPI, names: readonly string[], heading:
 	return lines.length > 0 ? `${heading}\n${lines.join("\n")}` : undefined;
 }
 
+/** A tool result that holds a delivery status, followed by the worker's low-context notice when there is one. */
+function statusResult(status: string, notice?: string) {
+	return { content: [{ type: "text" as const, text: notice ? `${status}\n${notice}` : status }], details: { status } };
+}
+
 /**
  * Registers the coordination tools once for an extension API. In a worker, listing and messaging
  * go to main's coordinator through `requestParent`, and the controls that only main may use are
@@ -796,10 +840,11 @@ export function registerTeamTools(
 		executionMode: "sequential",
 		parameters: Type.Object({ to: Type.String({ minLength: 1 }), message: Type.String({ minLength: 1 }) }),
 		async execute(_id, params, signal, _update, ctx) {
-			const status = requestParent
-				? JSON.stringify(await requestParent({ type: "send", ...params }, signal))
-				: await getWorkerTeam(pi, ctx).send(params.to, params.message);
-			return { content: [{ type: "text", text: status }], details: { status } };
+			if (requestParent)
+				return statusResult(JSON.stringify(await requestParent({ type: "send", ...params }, signal)));
+			const team = getWorkerTeam(pi, ctx);
+			const status = await team.send(params.to, params.message);
+			return statusResult(status, team.lowContextNotice(params.to, ctx));
 		},
 	});
 	if (requestParent) return;
@@ -852,7 +897,7 @@ export function registerTeamTools(
 					name === "continue_agent"
 						? await team.continue(params.agentId, params.prompt)
 						: await team.steer(params.agentId, params.prompt);
-				return { content: [{ type: "text", text: status }], details: { status } };
+				return statusResult(status, team.lowContextNotice(params.agentId, ctx));
 			},
 		});
 	}

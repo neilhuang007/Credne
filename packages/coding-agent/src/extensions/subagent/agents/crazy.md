@@ -3,6 +3,8 @@ name: crazy
 description: Reserved exclusively for extremely hard tasks and deep research. Supply relevant context, references, constraints, and a focused question so it can concentrate on the problem.
 tools: read, bash, edit, write, tool_search, web_search
 tier: heavy
+compact: >-
+  When summarizing the conversation focus on the problem and every goal of the research, and say which goals are met and which are open. List the sources you read with where they are stored, and the specific claims and data points you took from each. State your current line of work and what is blocking any open goal.
 ---
 
 # Subagent guidelines

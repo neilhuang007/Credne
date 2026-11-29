@@ -52,7 +52,7 @@ import {
 	type SubagentDetails,
 } from "./runner.ts";
 import { type SessionPanelResult, SubagentSessionPanel } from "./session-panel.ts";
-import { DELEGATION_TOOLS, getWorkerTeam, registerTeamTools, revealTools } from "./team.ts";
+import { DELEGATION_TOOLS, getWorkerTeam, registerTeamTools, revealTools, workerToolHints } from "./team.ts";
 import { classifyTiers, type TierOverride, type TierRequest, withRating } from "./tier-classifier.ts";
 import { registerWorkerCache } from "./worker-cache.ts";
 import { connectWorkerChannel } from "./worker-channel.ts";
@@ -373,6 +373,7 @@ function isDelegation(entry: SessionEntry): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
+	const foregroundCalls = new Set<string>();
 	const dispatch = createSubagentDispatch(pi);
 	registerModelSearch(pi, dispatch);
 	// A worker's system prompt is its agent prompt and its tools are its agent's tools plus messaging,
@@ -483,7 +484,7 @@ export default function (pi: ExtensionAPI) {
 		prepareArguments: dropBlankSelections,
 		prepareLoadout: () => (delegated ? undefined : HIDE_DELEGATION_TOOLS),
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+		async execute(toolCallId, params, signal, publishUpdate, ctx) {
 			if (pi.getFlag(WORKER_FLAG))
 				return {
 					content: [{ type: "text", text: "Subagent workers cannot delegate further tasks." }],
@@ -740,6 +741,26 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			if (params.tasks && params.tasks.length > MAX_PARALLEL_TASKS)
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
+						},
+					],
+					details: makeDetails("parallel", true)([]),
+				};
+
+			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
+			const interactiveUpdate = ctx.mode === "tui" ? publishUpdate : undefined;
+			let latestUpdate: AgentToolResult<SubagentDetails> | undefined;
+			const onUpdate: OnUpdateCallback | undefined = interactiveUpdate
+				? (partial) => {
+						latestUpdate = partial;
+						interactiveUpdate(partial);
+					}
+				: publishUpdate;
 			const finished = await team.waitInForeground(
 				signal,
 				async (signal): Promise<AgentToolResult<SubagentDetails>> => {
@@ -808,17 +829,6 @@ export default function (pi: ExtensionAPI) {
 					}
 
 					if (params.tasks && params.tasks.length > 0) {
-						if (params.tasks.length > MAX_PARALLEL_TASKS)
-							return {
-								content: [
-									{
-										type: "text",
-										text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
-									},
-								],
-								details: makeDetails("parallel", true)([]),
-							};
-
 						modelChoices = taskDefaults.map((item) => item.modelChoice);
 						// Track all results for streaming updates
 						const allResults: SingleResult[] = new Array(params.tasks.length);
@@ -943,6 +953,16 @@ export default function (pi: ExtensionAPI) {
 				() => {
 					detached = true;
 				},
+				interactiveUpdate &&
+					((waiting) => {
+						if (waiting) foregroundCalls.add(toolCallId);
+						else foregroundCalls.delete(toolCallId);
+						latestUpdate ??= {
+							content: [{ type: "text", text: "Waiting for workers..." }],
+							details: makeDetails(mode)([]),
+						};
+						interactiveUpdate(latestUpdate);
+					}),
 			);
 			if (finished) {
 				completedWhileWaiting.length = 0;
@@ -957,7 +977,7 @@ export default function (pi: ExtensionAPI) {
 						text: `Continuing in the background: ${jobIds.join(", ")}. Results will arrive automatically.`,
 					},
 				],
-				details: { ...makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]), jobIds },
+				details: { ...makeDetails(mode)([]), jobIds },
 			};
 		},
 
@@ -967,8 +987,15 @@ export default function (pi: ExtensionAPI) {
 			return state.call;
 		},
 
-		renderResult(result, { expanded }, theme, { state, args }) {
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			const { state, args, toolCallId } = context;
 			const details = result.details;
+			const canBackground = isPartial && foregroundCalls.has(toolCallId);
+			const hints = (showExpand: boolean, showBackground = canBackground): string => {
+				if (expanded || (!showExpand && !showBackground)) return "";
+				const text = workerToolHints(context, showBackground);
+				return text ? `\n${theme.fg("muted", `(${text})`)}` : "";
+			};
 			// The call renderer runs first, including on session replay. Update that same header before it is drawn.
 			if (details?.modelChoices && details.modelChoices !== state.modelChoices) {
 				state.modelChoices = details.modelChoices;
@@ -976,7 +1003,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (!details || details.results.length === 0) {
 				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
+				return new Text((text?.type === "text" ? text.text : "(no output)") + hints(false), 0, 0);
 			}
 
 			const mdTheme = getMarkdownTheme();
@@ -1060,10 +1087,8 @@ export default function (pi: ExtensionAPI) {
 				else if (isError) text += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
 				if (isError && r.errorMessage) text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
 				else if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
-				else {
-					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
-					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
-				}
+				else text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
+				text += hints(!isError && displayItems.length > COLLAPSED_ITEM_COUNT, canBackground && isRunning);
 				const usageStr = formatUsageStats(r.usage, r.model);
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
@@ -1163,7 +1188,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				const usageStr = formatUsageStats(aggregateUsage(details.results));
 				if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
-				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				text += hints(true, canBackground && hasActive);
 				return new Text(text, 0, 0);
 			}
 
@@ -1259,7 +1284,7 @@ export default function (pi: ExtensionAPI) {
 					const usageStr = formatUsageStats(aggregateUsage(details.results));
 					if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
 				}
-				if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				text += hints(true, canBackground && isRunning);
 				return new Text(text, 0, 0);
 			}
 

@@ -19,7 +19,7 @@ import type { SubagentContextSnapshot } from "./context.ts";
 import type { ModelChoice } from "./dispatch.ts";
 import { PrefixWarmup, type ReleaseWarmup } from "./prefix-warmup.ts";
 import { type WorkerChannel, type WorkerRequest, workerEnvelopeSchema } from "./worker-channel.ts";
-import { WORKER_CONVERSATION_ENV, WORKER_FLAG } from "./worker-prompt.ts";
+import { WORKER_COMPACT_FOCUS_ENV, WORKER_CONVERSATION_ENV, WORKER_FLAG } from "./worker-prompt.ts";
 import { workerTools } from "./worker-tools.ts";
 
 export interface UsageStats {
@@ -96,6 +96,8 @@ export interface SubagentConfig {
 	description?: string;
 	tools?: string[];
 	model?: string;
+	/** What the worker's compaction summary focuses on. */
+	compact?: string;
 	systemPrompt: string;
 	source: "builtin" | "user" | "project";
 }
@@ -122,7 +124,7 @@ export interface WorkerSession {
 interface ActiveRun {
 	result: SingleResult;
 	toolArguments: Map<number, ToolCallArgumentsStream>;
-	/** Set while siblings wait for this run's first response to start streaming. */
+	/** Set while siblings wait for this run's first request to make its prefix readable. */
 	releaseWarmup?: ReleaseWarmup;
 	cacheKey?: string;
 	warmupAdmission?: Promise<void>;
@@ -184,8 +186,8 @@ export function cacheHitRate(usage: { input: number; cacheRead: number; cacheWri
 
 /**
  * Creates an isolated worker whose private process and session survive between runs. Of the workers
- * that share `warmup` and a system prompt, one sends its first request alone and the rest wait for
- * its first streamed event.
+ * that share `warmup` and a system prompt, one sends its first request alone and the rest wait, up to
+ * a cap, until its prefix is readable.
  */
 export function createWorkerSession(
 	defaults: DispatchDefaults,
@@ -466,6 +468,7 @@ class ProcessWorker implements WorkerSession {
 				PI_SUBAGENT_AGENT_NAME: this.resolved.agent.name,
 				// Fresh workers must not inherit a parent's conversation file through their environment.
 				[WORKER_CONVERSATION_ENV]: context.mode === "fresh" ? undefined : conversationPath,
+				[WORKER_COMPACT_FOCUS_ENV]: this.resolved.agent.compact,
 			},
 		});
 		this.process = child;

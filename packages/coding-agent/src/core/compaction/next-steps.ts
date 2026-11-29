@@ -6,24 +6,20 @@ import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
 import { tryModel, withInstructions } from "./block-condenser.ts";
 import { renderCleaned, renderCleanedEnd, truncatedMarker } from "./transcript-cleaner.ts";
 
-// Claude Code's wording chosen by the user, with one word changed by the user. It is meant to be reviewed and edited by
-// a person, not reworded by an agent.
-const nextStepsSystemPrompt = `You have been working on the task described below but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the conversation history will be replaced with this summary.
+// Claude Code's wording, chosen by the user and changed only where this compaction differs: the conversation
+// summarization prompt for the task, the first step and the pending tasks, the SDK compaction summary for resuming in
+// a future context window, the /send-to-project brief for not retelling the session, the /batch plan and TaskCreate
+// for the list, and the subagent-prompt guidance for the context of a step. It is meant to be reviewed and edited by a
+// person, not reworded by an agent.
+const nextStepsSystemPrompt = `Your task is to write the next steps for the conversation below, paying close attention to the user's explicit requests and your previous actions. They will allow you (or another instance of yourself) to resume work efficiently in a future context window where the conversation history will be replaced with the condensed user prompt, a condensed transcript and your next steps. So do not retell the session. Say what is left.
 
-Next Steps
-Outline any pending tasks that you have explicitly been asked to work on.
-List the next step that you will take that is related to the most recent work you were doing.
-Specific actions needed to complete the task
-Any blockers or open questions to resolve
-Priority order if multiple steps remain
-If there is a next step, include direct quotes from the most recent conversation showing exactly what task you were working on and where you left off. This should be verbatim to ensure there's no drift in task interpretation.
+A numbered list of the steps that remain, in priority order — for each: a short title and a description of what needs to be done, with enough context to start on it without asking anything. The first step is what was being worked on immediately before this request. After it, any pending tasks that you have explicitly been asked to work on.
 
-Write in a way that enables immediate resumption of the task.
 Do NOT call any tools.`;
 
 // The user's wording. It is meant to be reviewed and edited by a person, not reworded by an agent.
 function nextStepsInstructions(instructions: string): string {
-	return `There are additional summarization instructions provided below. Remember to follow these instructions when creating the above summary. If they contain next steps, include those exact instructions in your Next Steps.
+	return `There are additional summarization instructions provided below. Remember to follow these instructions if anything in them is related to your task. If they contain next steps, include those exact instructions in your Next Steps.
 
 ## Compact Instructions
 ${instructions}`;

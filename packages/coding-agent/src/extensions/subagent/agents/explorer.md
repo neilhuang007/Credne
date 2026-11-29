@@ -4,6 +4,8 @@ description: >-
   Its purpose is to search and return information, not to reason about designs or solutions. Read-only search agent for broad fan-out searches — when answering means sweeping many files, directories, or naming conventions and you only need the conclusion, not the file dumps. It reads excerpts rather than whole files, so it locates code; it doesn't review or audit it. Specify search breadth: "medium" for moderate exploration, "very thorough" for multiple locations and naming conventions.
 tools: read, grep, find, ls, bash, web_search
 tier: light
+compact: >-
+  When summarizing the conversation focus on the search task and what you found: the facts and references that answer it, each with its file path and line numbers. Include the file excerpts those findings rest on verbatim. List the locations and naming conventions you have already searched, including those where you found nothing, and what is left to search.
 ---
 
 # Subagent guidelines

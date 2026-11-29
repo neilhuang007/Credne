@@ -25,7 +25,7 @@ import { cleanTranscript } from "../../core/compaction/transcript-cleaner.ts";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "../../core/extensions/types.ts";
 import type { CustomEntry, SessionEntry } from "../../core/session-manager.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
-import { type Plan, validatePersistedPlan } from "../planning/graph.ts";
+import { type Plan, type Task, validatePersistedPlan } from "../planning/graph.ts";
 import { planSchema } from "../planning/schema.ts";
 import type { SubagentDispatch } from "../subagent/dispatch.ts";
 import { findWorkerTeam } from "../subagent/team.ts";
@@ -36,7 +36,7 @@ import type { CompactionProgress, CompactionStep } from "./progress.ts";
 import { READ_BLOCK_TOOL } from "./read-block.ts";
 
 /** Calls a chat model with one request. */
-type Complete = (context: Context, signal: AbortSignal | undefined) => Promise<AssistantMessage>;
+export type Complete = (context: Context, signal: AbortSignal | undefined) => Promise<AssistantMessage>;
 
 /** Starts a step of the procedure; `total` is the number of requests it will make, when known. */
 type EnterStep = (step: CompactionStep, total?: number) => void;
@@ -89,7 +89,7 @@ export async function compactWithBlocks(
 	const complete = chatCaller(compactor, "none", meter, ctx);
 	const completeBlocks = chatCaller(compactor, "short", meter, ctx);
 	const completePrune = chatCaller(compactor, "short", meter, ctx);
-	const chatChars = Math.max(0, compactor.contextWindow - reservedCompactorTokens) * charsPerToken;
+	const chatChars = requestChars(compactor);
 	const earlier = readEarlierState(event.branchEntries);
 	const { projection, start } = findCompactionRange(event.branchEntries);
 
@@ -144,7 +144,7 @@ export async function compactWithBlocks(
 	enter("next");
 	const nextSteps = await pendingNextSteps;
 
-	// A subagent worker's tool allowlist leaves read_block unregistered, so its summary does not point to it.
+	// A tool allowlist can leave read_block unregistered; the summary then does not point to it.
 	const canReread = pi.getAllTools().some((tool) => tool.name === READ_BLOCK_TOOL);
 	const summary = assembleContext({
 		reminders: [...(canReread ? [rereadReminder] : []), fileReminder],
@@ -185,14 +185,23 @@ export async function compactWithBlocks(
 	};
 }
 
+/**
+ * The most characters of conversation one request to `model` may hold: its context window less the room left for the
+ * instructions and the reply.
+ */
+export function requestChars(model: Model<Api>): number {
+	return Math.max(0, model.contextWindow - reservedCompactorTokens) * charsPerToken;
+}
+
 /** Sums the usage of every model call of one compaction. */
-interface UsageMeter {
+export interface UsageMeter {
 	add(usage: Usage | undefined): void;
 	/** The sum, or undefined when no call reported usage. */
 	total(): Usage | undefined;
 }
 
-function createUsageMeter(): UsageMeter {
+/** A meter that has counted nothing yet. */
+export function createUsageMeter(): UsageMeter {
 	let total: Usage | undefined;
 	return {
 		add: (usage) => {
@@ -207,7 +216,12 @@ function createUsageMeter(): UsageMeter {
  * records each reply's usage, its cache reads and writes included. Unless `retention` is "none", every request of the
  * caller carries one prompt cache key of its own, where the provider takes one.
  */
-function chatCaller(model: Model<Api>, retention: CacheRetention, meter: UsageMeter, ctx: ExtensionContext): Complete {
+export function chatCaller(
+	model: Model<Api>,
+	retention: CacheRetention,
+	meter: UsageMeter,
+	ctx: ExtensionContext,
+): Complete {
 	const level = clampThinkingLevel(model, "medium");
 	const reasoning = level === "off" ? undefined : level;
 	const onPayload = retention === "none" ? undefined : oneCacheKey(model, ctx);
@@ -273,7 +287,10 @@ async function summarizeTeam(
 	return summarizeSubagents(records, complete, signal, onDone);
 }
 
-/** The latest persisted plan as its objective and one line per task with its status, name and ID. */
+/**
+ * The latest persisted plan as its objective and one line per task with its status, name and ID. A task that is not done
+ * has its details under that line.
+ */
 function renderPlan(branch: readonly SessionEntry[]): string | undefined {
 	const entry = branch.findLast(
 		(candidate): candidate is CustomEntry => candidate.type === "custom" && candidate.customType === "planning-state",
@@ -281,10 +298,24 @@ function renderPlan(branch: readonly SessionEntry[]): string | undefined {
 	const plan = entry && readPlan(entry.data);
 	if (!plan) return undefined;
 	// Superseded tasks are left out, as in the planning extension's own context message.
-	const tasks = plan.tasks
-		.filter((task) => task.state.status !== "superseded")
-		.map((task) => `- ${task.state.status}: ${task.spec.name} (${task.spec.id})`);
+	const tasks = plan.tasks.filter((task) => task.state.status !== "superseded").flatMap(renderTask);
 	return [plan.objective, ...tasks].join("\n");
+}
+
+/**
+ * The task's line and, unless the task is done, its details indented under it: its description, its acceptance
+ * conditions and its paths. A done task's work is in the agent transcript, so its line is enough.
+ */
+function renderTask(task: Task): string[] {
+	const title = `- ${task.state.status}: ${task.spec.name} (${task.spec.id})`;
+	if (task.state.status === "done") return [title];
+	const { description, acceptance = [], paths = [] } = task.spec;
+	const details = [
+		description,
+		...(acceptance.length > 0 ? ["Acceptance:", ...acceptance.map((condition) => `- ${condition}`)] : []),
+		...(paths.length > 0 ? [`Paths: ${paths.join(", ")}`] : []),
+	];
+	return [title, ...details.flatMap((detail) => detail.split(/\r?\n/)).map((line) => `  ${line}`)];
 }
 
 /** The plan held by the data of a persisted `planning-state` entry, or undefined when it fails the schema or the plan's invariants. */

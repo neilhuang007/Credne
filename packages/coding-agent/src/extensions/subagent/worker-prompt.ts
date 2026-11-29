@@ -17,6 +17,9 @@ export const WORKER_FLAG = "subagent-worker";
 /** Environment variable through which the runner passes the file holding the stripped parent conversation. */
 export const WORKER_CONVERSATION_ENV = "PI_SUBAGENT_CONVERSATION";
 
+/** Environment variable through which the runner passes the compaction focus of the worker's agent profile. */
+export const WORKER_COMPACT_FOCUS_ENV = "PI_SUBAGENT_COMPACT_FOCUS";
+
 const ompSystemSchema = Type.Object({ context: Type.Object({ systemPrompt: Type.Array(Type.String()) }) });
 
 /**

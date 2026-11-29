@@ -3,6 +3,8 @@ name: critic
 description: Review the current diff for correctness bugs (plus reuse/simplification/efficiency cleanups).
 tools: read, grep, find, ls, bash, edit, write
 tier: heavy
+compact: >-
+  When summarizing the conversation focus on the review: the diff under review and which of its files and review angles you have covered. Keep every finding so far with its priority, file path, line range and the reason it is a bug, and say for each whether you fixed it, skipped it or still have to verify it. Include candidates you ruled out and why, so they are not raised again.
 ---
 
 # Subagent guidelines

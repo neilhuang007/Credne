@@ -22,6 +22,8 @@ export interface AgentConfig {
 	effort?: ThinkingLevel;
 	/** Default capability tier; dispatch maps it to a model and reasoning effort. */
 	tier?: ModelTier;
+	/** What the worker's compaction summary focuses on; the summary request ends with it as additional instructions. */
+	compact?: string;
 	systemPrompt: string;
 	source: "builtin" | "user" | "project";
 	filePath: string;
@@ -47,6 +49,7 @@ type AgentFrontmatter = {
 	model?: unknown;
 	effort?: unknown;
 	tier?: unknown;
+	compact?: unknown;
 };
 
 /**
@@ -110,6 +113,7 @@ function loadAgentsFromDir(dir: string, source: AgentConfig["source"]): AgentCon
 			// Frontmatter is file input: an unknown effort or tier is ignored rather than dropping the agent.
 			effort: Value.Check(reasoningEffortSchema, frontmatter.effort) ? frontmatter.effort : undefined,
 			tier: Value.Check(modelTierSchema, frontmatter.tier) ? frontmatter.tier : undefined,
+			compact: typeof frontmatter.compact === "string" ? frontmatter.compact.trim() || undefined : undefined,
 			systemPrompt: body,
 			source,
 			filePath,

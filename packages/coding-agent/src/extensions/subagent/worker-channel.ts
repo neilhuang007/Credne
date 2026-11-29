@@ -80,7 +80,7 @@ export function connectWorkerChannel(pi: ExtensionAPI): RequestParent | undefine
 			if (signal?.aborted) return reject(new Error("Worker request aborted"));
 			const id = String(++sequence);
 			const abort = () => finish(new Error("Worker request aborted"));
-			// A cache writer may spend longer than the ordinary IPC timeout in provider prefill.
+			// The parent bounds this wait itself: it ends when the cache writer's prefix is readable or at its own cap.
 			const timer =
 				body.type === "cache_wait"
 					? undefined

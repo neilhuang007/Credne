@@ -8,6 +8,7 @@ import { stream as azureStream } from "../../ai/src/api/azure-openai-responses.t
 import { stream as codexStream } from "../../ai/src/api/openai-codex-responses.ts";
 import { stream as openaiStream } from "../../ai/src/api/openai-responses.ts";
 import type { ExtensionAPI, ExtensionContext } from "../src/core/extensions/types.ts";
+import { OMP_NATIVE_API } from "../src/extensions/accounts/omp-native.ts";
 import { renderParentConversation } from "../src/extensions/subagent/parent-conversation.ts";
 import { registerWorkerCache } from "../src/extensions/subagent/worker-cache.ts";
 import type { WorkerRequest } from "../src/extensions/subagent/worker-channel.ts";
@@ -45,7 +46,10 @@ function model<T extends Api>(api: T, provider = "test"): Model<T> {
 	};
 }
 
-function worker(selected: Model<Api>, options: { cwd?: string; effort?: string; name?: string } = {}) {
+function worker(
+	selected: Model<Api>,
+	options: { cwd?: string; effort?: string; name?: string; upstreamApi?: string } = {},
+) {
 	vi.stubEnv("PI_SUBAGENT_WORKER_ID", "worker");
 	vi.stubEnv("PI_SUBAGENT_AGENT_NAME", options.name ?? "worker");
 	const hooks = new Map<string, Hook>();
@@ -54,6 +58,9 @@ function worker(selected: Model<Api>, options: { cwd?: string; effort?: string; 
 		model: selected,
 		cwd: options.cwd ?? "project",
 		thinkingLevel: options.effort ?? "high",
+		modelRegistry: {
+			getProvider: () => ({ upstream: { [selected.id]: { provider: "upstream", api: options.upstreamApi } } }),
+		} as unknown as ExtensionContext["modelRegistry"],
 	} as ExtensionContext;
 	registerWorkerCache(
 		{ on: (name: string, handler: Hook) => hooks.set(name, handler) } as unknown as ExtensionAPI,
@@ -163,37 +170,34 @@ function codexToken(): string {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("worker Anthropic cache payloads", () => {
-	it.each(["anthropic", "claude-sub:1a2b3c4d", "pool:claude", "pool:all", "acct:work", "pool:codex"])(
-		"marks both reusable boundaries through %s",
-		async (provider) => {
-			const selected = model("anthropic-messages", provider);
-			const child = worker(selected);
-			const wire = transport(selected.api);
-			const result = await anthropicStream(selected, context(), {
-				apiKey: "test-key",
-				sessionId: "unique-worker-session",
-				fetch: wire.fetch,
-				onPayload: child.payload,
-				onProviderStreamEvent: child.event,
-				maxRetries: 0,
-			}).result();
-			const payload = wire.captured[0].body;
-			expect(result.stopReason, result.errorMessage).toBe("stop");
-			expect(payload.system?.at(-1)).toEqual({
-				type: "text",
-				text: "Worker instructions.\n<cwd>project</cwd>",
-				cache_control: { type: "ephemeral" },
-			});
-			expect(payload.messages?.[0].content).toEqual([
-				{ type: "text", text: reference, cache_control: { type: "ephemeral" } },
-				{ type: "text", text: "Implement the endpoint.", cache_control: { type: "ephemeral" } },
-			]);
-			expect(payload.tools?.[0].cache_control).toEqual({ type: "ephemeral" });
-			expect(payload.prompt_cache_options).toBeUndefined();
-			expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
-			expect(result.usage).toMatchObject({ input: 10, cacheRead: 90, cacheWrite: 0, totalTokens: 102 });
-		},
-	);
+	it.each(["anthropic", "acct:work"])("marks both reusable boundaries through %s", async (provider) => {
+		const selected = model("anthropic-messages", provider);
+		const child = worker(selected);
+		const wire = transport(selected.api);
+		const result = await anthropicStream(selected, context(), {
+			apiKey: "test-key",
+			sessionId: "unique-worker-session",
+			fetch: wire.fetch,
+			onPayload: child.payload,
+			onProviderStreamEvent: child.event,
+			maxRetries: 0,
+		}).result();
+		const payload = wire.captured[0].body;
+		expect(result.stopReason, result.errorMessage).toBe("stop");
+		expect(payload.system?.at(-1)).toEqual({
+			type: "text",
+			text: "Worker instructions.\n<cwd>project</cwd>",
+			cache_control: { type: "ephemeral" },
+		});
+		expect(payload.messages?.[0].content).toEqual([
+			{ type: "text", text: reference, cache_control: { type: "ephemeral" } },
+			{ type: "text", text: "Implement the endpoint.", cache_control: { type: "ephemeral" } },
+		]);
+		expect(payload.tools?.[0].cache_control).toEqual({ type: "ephemeral" });
+		expect(payload.prompt_cache_options).toBeUndefined();
+		expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
+		expect(result.usage).toMatchObject({ input: 10, cacheRead: 90, cacheWrite: 0, totalTokens: 102 });
+	});
 
 	it("preserves system instructions and fits OAuth conversation markers in four slots", async () => {
 		const selected = model("anthropic-messages", "anthropic");
@@ -218,24 +222,21 @@ describe("worker Anthropic cache payloads", () => {
 		expect(JSON.stringify(payload).match(/"cache_control":/g)!.length).toBeLessThanOrEqual(4);
 	});
 
-	it.each(["anthropic", "claude-sub:1a2b3c4d", "acct:work"])(
-		"honors cacheRetention none through %s",
-		async (provider) => {
-			const selected = model("anthropic-messages", provider);
-			const child = worker(selected);
-			const wire = transport(selected.api);
-			await anthropicStream(selected, context(), {
-				apiKey: "key",
-				cacheRetention: "none",
-				fetch: wire.fetch,
-				onPayload: child.payload,
-				maxRetries: 0,
-			}).result();
-			expect(JSON.stringify(wire.captured[0].body)).not.toContain('"cache_control"');
-			expect(wire.captured[0].body.prompt_cache_options).toBeUndefined();
-			expect(child.requests).toHaveLength(0);
-		},
-	);
+	it("honors cacheRetention none", async () => {
+		const selected = model("anthropic-messages", "anthropic");
+		const child = worker(selected);
+		const wire = transport(selected.api);
+		await anthropicStream(selected, context(), {
+			apiKey: "key",
+			cacheRetention: "none",
+			fetch: wire.fetch,
+			onPayload: child.payload,
+			maxRetries: 0,
+		}).result();
+		expect(JSON.stringify(wire.captured[0].body)).not.toContain('"cache_control"');
+		expect(wire.captured[0].body.prompt_cache_options).toBeUndefined();
+		expect(child.requests).toHaveLength(0);
+	});
 
 	it("keeps the reference checkpoint on later growing requests", async () => {
 		const selected = model("anthropic-messages");
@@ -318,6 +319,7 @@ describe("worker OpenAI cache payloads", () => {
 					expect(headers.get("x-client-request-id")).toBe(sessionId);
 				}
 				expect(result.usage).toMatchObject({ input: 10, cacheRead: 90, cacheWrite: 0 });
+				expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
 			}
 			expect(keys[0]).toMatch(/^subagent-[a-f0-9]{48}$/);
 			expect(new Set(keys).size).toBe(1);
@@ -415,14 +417,59 @@ describe("worker cache admission identity and readiness", () => {
 		expect(second.requests[0]).not.toEqual(first.requests[0]);
 	});
 
-	it("does not mistake OpenAI transport acceptance for a prefetched prompt", async () => {
+	it.each([
+		["response.completed", "completed"],
+		["response.incomplete", "incomplete"],
+		["response.done", "completed"],
+	])("releases OpenAI Responses siblings only at %s", async (type, status) => {
 		const child = worker(model("openai-responses"));
 		await child.payload(payload());
-		for (const type of ["start", "response.created", "response.in_progress", "response.output_item.added"])
-			await child.event({ type });
+		for (const event of [
+			{ type: "start" },
+			{ type: "response.created" },
+			{ type: "response.output_item.added" },
+			{ type: "response.reasoning_summary_text.delta", delta: "thinking" },
+			{ type: "response.output_text.delta", delta: "text" },
+			{ type: "response.output_item.done" },
+			{ type: "response.failed", response: { status: "failed" } },
+			{ type: "response.done", response: { status: "cancelled" } },
+		])
+			await child.event(event);
 		expect(child.requests).toHaveLength(1);
-		await child.event({ type: "response.reasoning_summary_text.delta", delta: "thinking" });
-		await child.event({ type: "response.completed", response: { status: "completed" } });
+		await child.event({ type, response: { status } });
+		expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
+	});
+
+	it("releases Chat Completions siblings only at a finished choice", async () => {
+		const child = worker(model("openai-completions"));
+		await child.payload({
+			model: "gpt-6.1-sol",
+			prompt_cache_key: "random-session",
+			messages: [
+				{ role: "system", content: "worker system" },
+				{ role: "user", content: "task" },
+			],
+		});
+		await child.event({ choices: [{ delta: { content: "text" }, finish_reason: null }] });
+		await child.event({ choices: [{ delta: { tool_calls: [{ index: 0 }] } }] });
+		expect(child.requests).toHaveLength(1);
+		await child.event({ choices: [{ delta: {}, finish_reason: "stop" }] });
+		expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
+	});
+
+	it.each([
+		["openai-codex-responses", "done", ["start", "text_delta", "toolcall_delta", "error"]],
+		["anthropic-messages", "text_delta", ["start"]],
+	])("releases broker siblings of an %s upstream only at %s", async (upstreamApi, ready, early) => {
+		const child = worker(model(OMP_NATIVE_API), { upstreamApi });
+		await child.payload({
+			modelId: "gpt-6.1-sol",
+			context: { systemPrompt: ["worker system"], messages: [{ role: "user", content: "task" }] },
+			options: { sessionId: "session" },
+		});
+		for (const type of early) await child.event({ type });
+		expect(child.requests.map((request) => request.type)).toEqual(["cache_wait"]);
+		await child.event({ type: ready });
 		expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
 	});
 

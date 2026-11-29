@@ -38,10 +38,50 @@ describe("subagent prefix admission", () => {
 		vi.useFakeTimers();
 		const warmup = new PrefixWarmup();
 		const release = await warmup.enter("prefix", undefined);
-		const waiting = warmup.enter("prefix", undefined);
 		vi.advanceTimersByTime(300001);
 		release?.(true);
-		expect(await waiting).toBeTypeOf("function");
+		expect(await warmup.enter("prefix", undefined)).toBeTypeOf("function");
+	});
+
+	it("stops waiting ten seconds after the leader started and leaves the leader's entry in place", async () => {
+		vi.useFakeTimers();
+		const warmup = new PrefixWarmup();
+		const release = await warmup.enter("prefix", undefined, "system");
+		vi.advanceTimersByTime(4000);
+		let admission: unknown = "waiting";
+		const waiting = warmup.enter("prefix", undefined, "system").then((result) => {
+			admission = result;
+		});
+		await vi.advanceTimersByTimeAsync(5999);
+		expect(admission).toBe("waiting");
+		await vi.advanceTimersByTimeAsync(1);
+		await waiting;
+		expect(admission).toBeUndefined();
+		expect(await warmup.enter("prefix", undefined, "system")).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
+		release?.(true);
+		vi.advanceTimersByTime(60000);
+		expect(await warmup.enter("prefix", undefined, "system")).toBeUndefined();
+		vi.advanceTimersByTime(300000);
+		expect(await warmup.enter("prefix", undefined, "system")).toBeTypeOf("function");
+	});
+
+	it("clears the wait cap when release, abort or disposal ends the wait", async () => {
+		vi.useFakeTimers();
+		const warmup = new PrefixWarmup();
+		const release = await warmup.enter("released", undefined);
+		const released = warmup.enter("released", undefined);
+		release?.(true);
+		expect(await released).toBeUndefined();
+		await warmup.enter("aborted", undefined);
+		const controller = new AbortController();
+		const aborted = warmup.enter("aborted", controller.signal);
+		controller.abort();
+		expect(await aborted).toBeUndefined();
+		const disposed = warmup.enter("aborted", undefined);
+		warmup.dispose();
+		expect(await disposed).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it("shares a system prefix across cutoffs without releasing another cutoff's siblings", async () => {

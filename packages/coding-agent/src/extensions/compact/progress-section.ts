@@ -98,8 +98,8 @@ function cancelHint(): string {
 const BAR_WIDTH = 50;
 
 /**
- * The bar for the whole compaction, 50 cells wide or `width` when that is less, in solid cells like the usage-limit
- * bars: one part per step in proportion to its weight, so its solid cells are the share of the whole compaction done.
+ * The bar for the whole compaction, 50 cells wide or `width` when that is less: one part per step in proportion to its
+ * weight, so its solid cells are the share of the whole compaction done.
  */
 function renderSegmentedBar(view: ProgressView, width: number, theme: Theme): string {
 	const cells = Math.max(0, Math.min(BAR_WIDTH, width));
@@ -118,18 +118,19 @@ function renderSegmentedBar(view: ProgressView, width: number, theme: Theme): st
 }
 
 /**
- * One step's part: accent when done, borderMuted when still to come, and yellow while running, solid for its finished
- * share and shaded for the rest, so the eye sees where the step begins and ends and how far it has come.
+ * One step's part, denser the further it has come: solid accent when done, light borderMuted shade when still to come,
+ * and while running solid accent for its finished share and medium accent shade for the rest, so the done cells read as
+ * one fill and the running step stands out from the steps still to come.
  */
 function renderSegment(segment: ProgressSegment, cells: number, count: ProgressView["count"], theme: Theme): string {
 	switch (segment.state) {
 		case "done":
 			return theme.fg("accent", "█".repeat(cells));
 		case "pending":
-			return theme.fg("borderMuted", "█".repeat(cells));
+			return theme.fg("borderMuted", "░".repeat(cells));
 		case "current": {
 			const filled = Math.round(stepShare(count) * cells);
-			return theme.fg("warning", "█".repeat(filled) + "░".repeat(cells - filled));
+			return theme.fg("accent", "█".repeat(filled) + "▒".repeat(cells - filled));
 		}
 	}
 }

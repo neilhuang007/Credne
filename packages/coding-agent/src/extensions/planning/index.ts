@@ -1,4 +1,6 @@
 // Coordinates persisted plans and background workers with automatic task completion.
+import type { AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type {
@@ -6,10 +8,13 @@ import type {
 	ExtensionContext,
 	ExtensionUIContext,
 	NormalizedBuildSystemPromptOptions,
+	ToolRenderContext,
 } from "../../core/extensions/types.ts";
 import { MAIN_AGENT_PROMPT } from "../../core/main-agent-prompt.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import { formatToolCallWithArgs } from "../../core/tools/render-utils.ts";
 import { truncateHead } from "../../core/tools/truncate.ts";
+import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import { type AgentConfig, discoverBundledAgents } from "../subagent/agents.ts";
 import { captureSubagentContext, listSubagentContext, turnSchema } from "../subagent/context.ts";
 import {
@@ -20,7 +25,13 @@ import {
 } from "../subagent/dispatch.ts";
 import { type ModelTier, modelTierSchema } from "../subagent/model-tiers.ts";
 import { type DispatchDefaults, getFinalOutput, type SingleResult } from "../subagent/runner.ts";
-import { type AssignmentInput, getWorkerTeam, revealTools, type WorkerTeam } from "../subagent/team.ts";
+import {
+	type AssignmentInput,
+	getWorkerTeam,
+	revealTools,
+	type WorkerTeam,
+	workerToolHints,
+} from "../subagent/team.ts";
 import { classifyTiers, type TierRequest, withRating } from "../subagent/tier-classifier.ts";
 import {
 	completeTask,
@@ -88,6 +99,7 @@ export default function planningExtension(pi: ExtensionAPI): void {
 	let isTransitioning = false;
 	const jobs = new Map<string, WorkerJob>();
 	const workerPlans = new Map<string, string>();
+	const foregroundCalls = new Set<string>();
 	const isWorker = () => pi.getFlag("planning-worker") === true;
 
 	pi.registerFlag("planning-worker", {
@@ -552,6 +564,31 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 			return { content: [{ type: "text", text: bounded(JSON.stringify(details, null, 2)) }], details };
 		},
 	});
+
+	function renderAssignmentCall(name: "assign_tasks" | "assign_task") {
+		return (args: unknown, theme: Theme, context: ToolRenderContext<unknown, unknown>) => {
+			const text = formatToolCallWithArgs(name, args, theme, context.expanded);
+			const hints =
+				!context.expanded && context.isPartial && foregroundCalls.has(context.toolCallId)
+					? workerToolHints(context, true)
+					: "";
+			return new Text(hints ? `${text}\n${theme.fg("muted", `(${hints})`)}` : text, 0, 0);
+		};
+	}
+
+	function updateAssignmentWait(
+		toolCallId: string,
+		ctx: ExtensionContext,
+		onUpdate: AgentToolUpdateCallback<undefined> | undefined,
+	) {
+		if (ctx.mode !== "tui" || !onUpdate) return undefined;
+		return (waiting: boolean) => {
+			if (waiting) foregroundCalls.add(toolCallId);
+			else foregroundCalls.delete(toolCallId);
+			onUpdate({ content: [], details: undefined });
+		};
+	}
+
 	pi.registerTool({
 		name: "assign_tasks",
 		label: "Assign tasks",
@@ -574,7 +611,8 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 		// A blank model also lets --planning-model apply, as an omitted one does.
 		prepareArguments: dropBlankSelections,
 		executionMode: "sequential",
-		async execute(_id, args, signal, _update, ctx) {
+		renderCall: renderAssignmentCall("assign_tasks"),
+		async execute(toolCallId, args, signal, onUpdate, ctx) {
 			const current = requirePlan(args.revision);
 			if (signal?.aborted) throw new Error("Task assignment aborted before starting");
 			const configuredModel = args.model ?? pi.getFlag("planning-model");
@@ -630,6 +668,7 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 				: await waitForWorkers(
 						dispatched.map(({ job }) => job),
 						signal,
+						updateAssignmentWait(toolCallId, ctx, onUpdate),
 					);
 			const results = completed?.map((result, index) => ({
 				...workers[index],
@@ -663,7 +702,8 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 			),
 		}),
 		executionMode: "sequential",
-		async execute(_id, args, signal, _update, ctx) {
+		renderCall: renderAssignmentCall("assign_task"),
+		async execute(toolCallId, args, signal, onUpdate, ctx) {
 			const current = requirePlan(args.revision);
 			if (signal?.aborted) throw new Error("Task assignment aborted before starting");
 			const team = getWorkerTeam(pi, ctx);
@@ -678,7 +718,9 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 				background,
 				ctx,
 			);
-			const completed = background ? undefined : (await waitForWorkers([job], signal))?.[0];
+			const completed = background
+				? undefined
+				: (await waitForWorkers([job], signal, updateAssignmentWait(toolCallId, ctx, onUpdate)))?.[0];
 			const result = snapshot();
 			const assignment = {
 				taskId: args.taskId,
@@ -687,8 +729,13 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 				status: completed?.status ?? "queued",
 				output: completed ? getFinalOutput(completed.messages) : undefined,
 			};
+			const notice = team.lowContextNotice(args.workerId, ctx);
 			return {
-				content: [...result.content, { type: "text", text: JSON.stringify(assignment) }],
+				content: [
+					...result.content,
+					{ type: "text", text: JSON.stringify(assignment) },
+					...(notice ? [{ type: "text" as const, text: notice }] : []),
+				],
 				details: { ...result.details, assignment },
 			};
 		},
@@ -763,6 +810,7 @@ function deliversGuidance(entry: SessionEntry): boolean {
 async function waitForWorkers(
 	jobs: WorkerJob[],
 	parentSignal: AbortSignal | undefined,
+	onWaitChange: ((waiting: boolean) => void) | undefined,
 ): Promise<SingleResult[] | undefined> {
 	return jobs[0].team.waitInForeground(
 		parentSignal,
@@ -784,6 +832,7 @@ async function waitForWorkers(
 		() => {
 			for (const job of jobs) job.background = true;
 		},
+		onWaitChange,
 	);
 }
 

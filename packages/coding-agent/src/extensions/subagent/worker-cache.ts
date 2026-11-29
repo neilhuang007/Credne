@@ -13,30 +13,44 @@ interface CacheIdentity {
 	sharedKey: string;
 }
 
-/** Marks reusable prefixes and admits siblings after the leader's provider starts its reply. */
+/**
+ * When siblings can read a prefix the leader sent. Anthropic serves a cache entry once its response begins; OpenAI
+ * serves a prefix only to requests sent after the request that wrote it completed.
+ */
+type PrefixReadiness = "response-start" | "response-end";
+
+interface CachePrefix {
+	identity: CacheIdentity;
+	readiness: PrefixReadiness;
+}
+
+/**
+ * Marks reusable prefixes and admits siblings once the leader's prefix is readable: at the start of an Anthropic
+ * response, after an OpenAI response completed.
+ */
 export function registerWorkerCache(pi: ExtensionAPI, requestParent?: RequestParent): void {
 	if (!process.env.PI_SUBAGENT_WORKER_ID) return;
-	let identity: CacheIdentity | undefined;
+	let prefix: CachePrefix | undefined;
 	let isReady = false;
 	const resetPrefix = () => {
-		identity = undefined;
+		prefix = undefined;
 		isReady = false;
 	};
 	pi.on("model_select", resetPrefix);
 	pi.on("thinking_level_select", resetPrefix);
 	pi.on("before_provider_request", async (event, ctx) => {
 		// Provider payloads are a wire boundary: each adapter owns its request shape.
-		const next = preparePayload(event.payload, ctx, isReady ? identity : undefined);
+		const next = preparePayload(event.payload, ctx, isReady ? prefix?.identity : undefined);
 		if (!next) return;
-		identity = next.identity;
-		if (!isReady) await requestParent?.({ type: "cache_wait", ...identity }, undefined);
+		prefix = { identity: next.identity, readiness: next.readiness };
+		if (!isReady) await requestParent?.({ type: "cache_wait", ...prefix.identity }, undefined);
 		return next.payload;
 	});
 	pi.on("provider_stream_event", async (event, ctx) => {
-		if (!identity || isReady || event.provider !== ctx.model?.provider || event.model !== ctx.model.id) return;
-		if (!hasStartedReply(event.api, event.data)) return;
+		if (!prefix || isReady || event.provider !== ctx.model?.provider || event.model !== ctx.model.id) return;
+		if (!isPrefixReadable(event.api, prefix.readiness, event.data)) return;
 		isReady = true;
-		await requestParent?.({ type: "cache_ready", key: identity.key }, undefined);
+		await requestParent?.({ type: "cache_ready", key: prefix.identity.key }, undefined);
 	});
 }
 
@@ -104,7 +118,7 @@ function preparePayload(
 	payload: unknown,
 	ctx: ExtensionContext,
 	identity: CacheIdentity | undefined,
-): { payload: unknown; identity: CacheIdentity } | undefined {
+): (CachePrefix & { payload: unknown }) | undefined {
 	if (ctx.model?.api === OMP_NATIVE_API) {
 		if (!Value.Check(ompPayloadSchema, payload) || payload.options.cacheRetention === "none") return undefined;
 		const kind = brokerPromptCacheKind(ctx.modelRegistry.getProvider(ctx.model.provider), payload.modelId);
@@ -129,11 +143,13 @@ function preparePayload(
 			// OMP marks its request head, not the block before the task. Don't gate a reference it cannot warm.
 			return {
 				identity: { key: prefix.sharedKey, sharedKey: prefix.sharedKey },
+				readiness: "response-start",
 				payload: { ...payload, cacheAffinity: "anthropic-shared-prefix", cacheAffinityKey: routingKey(prefix) },
 			};
 		}
 		return {
 			identity: prefix,
+			readiness: "response-end",
 			payload: {
 				...payload,
 				cacheAffinity: "shared-prefix",
@@ -144,15 +160,27 @@ function preparePayload(
 	if (Value.Check(anthropicPayloadSchema, payload)) {
 		const marked = markConversationEnd(payload);
 		if (!marked) return undefined;
-		return { payload: marked, identity: identity ?? identifyPrefix(marked, marked.system, marked.messages, ctx) };
+		return {
+			payload: marked,
+			identity: identity ?? identifyPrefix(marked, marked.system, marked.messages, ctx),
+			readiness: "response-start",
+		};
 	}
 	if (Value.Check(responsesPayloadSchema, payload)) {
 		const prefix = identity ?? identifyPrefix(payload, payload.instructions, payload.input, ctx);
-		return { identity: prefix, payload: { ...payload, prompt_cache_key: routingKey(prefix) } };
+		return {
+			identity: prefix,
+			readiness: "response-end",
+			payload: { ...payload, prompt_cache_key: routingKey(prefix) },
+		};
 	}
 	if (Value.Check(chatPayloadSchema, payload)) {
 		const prefix = identity ?? identifyPrefix(payload, undefined, payload.messages, ctx);
-		return { identity: prefix, payload: { ...payload, prompt_cache_key: routingKey(prefix) } };
+		return {
+			identity: prefix,
+			readiness: "response-end",
+			payload: { ...payload, prompt_cache_key: routingKey(prefix) },
+		};
 	}
 	return undefined;
 }
@@ -242,50 +270,28 @@ function withoutMarker<T extends { cache_control?: unknown }>(block: T): Omit<T,
 const providerEventSchema = Type.Object({ type: Type.String() });
 const completedEventSchema = Type.Object({ response: Type.Object({ status: Type.String() }) });
 const completionsEventSchema = Type.Object({
-	choices: Type.Array(
-		Type.Object({
-			delta: Type.Object({
-				content: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-				reasoning_content: Type.Optional(Type.String()),
-				reasoning: Type.Optional(Type.String()),
-				tool_calls: Type.Optional(Type.Array(Type.Unknown())),
-			}),
-			finish_reason: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-		}),
-	),
+	choices: Type.Array(Type.Object({ finish_reason: Type.Optional(Type.Union([Type.String(), Type.Null()])) })),
 });
-const replyEvents = new Set([
-	"response.output_text.delta",
-	"response.reasoning_text.delta",
-	"response.reasoning_summary_text.delta",
-	"response.function_call_arguments.delta",
-	"response.custom_tool_call_input.delta",
-	"response.output_item.done",
-]);
+const ompOutputEvents = new Set(["text_delta", "thinking_delta", "toolcall_delta", "done"]);
+// Codex can end with response.done, which pi-ai renames to response.completed only after this hook has seen it.
+const responseEndEvents = new Set(["response.completed", "response.incomplete", "response.done"]);
 
-function hasStartedReply(api: string, data: unknown): boolean {
-	// Raw provider events are a wire boundary. Headers and response.created can precede prefill.
-	if (api === "openai-completions" && Value.Check(completionsEventSchema, data)) {
-		return data.choices.some(
-			({ delta, finish_reason: reason }) =>
-				!!(delta.content || delta.reasoning_content || delta.reasoning || delta.tool_calls?.length || reason),
-		);
+function isPrefixReadable(api: string, readiness: PrefixReadiness, data: unknown): boolean {
+	// Raw provider events are a wire boundary.
+	if (readiness === "response-start") {
+		// OMP's start frame can precede prefill; Anthropic sends message_start after it.
+		if (!Value.Check(providerEventSchema, data)) return false;
+		return api === OMP_NATIVE_API ? ompOutputEvents.has(data.type) : data.type === "message_start";
+	}
+	// Error events and broken streams never match: a failed leader frees its siblings when its run ends or at the cap.
+	if (api === "openai-completions") {
+		return Value.Check(completionsEventSchema, data) && data.choices.some((choice) => !!choice.finish_reason);
 	}
 	if (!Value.Check(providerEventSchema, data)) return false;
-	if (api === OMP_NATIVE_API) {
-		return (
-			data.type === "text_delta" ||
-			data.type === "thinking_delta" ||
-			data.type === "toolcall_delta" ||
-			data.type === "done"
-		);
-	}
-	if (api === "anthropic-messages") return data.type === "message_start";
-	if (data.type === "response.completed" || data.type === "response.incomplete") {
-		return (
-			Value.Check(completedEventSchema, data) &&
-			(data.response.status === "completed" || data.response.status === "incomplete")
-		);
-	}
-	return replyEvents.has(data.type);
+	if (api === OMP_NATIVE_API) return data.type === "done";
+	return (
+		responseEndEvents.has(data.type) &&
+		Value.Check(completedEventSchema, data) &&
+		(data.response.status === "completed" || data.response.status === "incomplete")
+	);
 }

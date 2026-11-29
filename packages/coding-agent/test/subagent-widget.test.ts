@@ -237,46 +237,22 @@ describe("hasHiddenWorkers", () => {
 	])("is $hidden for $workers workers on $rows rows", ({ workers, rows, hidden }) => {
 		expect(hasHiddenWorkers(workers, rows)).toBe(hidden);
 	});
-
-	it("agrees with the hidden count the collapsed widget prints", () => {
-		for (const count of [1, 3, 4, 8]) {
-			const { widget } = createWidget(count);
-			try {
-				const printsHidden = widget.render(80).some((line) => stripVTControlCharacters(line).includes("hidden"));
-				expect(printsHidden).toBe(hasHiddenWorkers(count, 24));
-			} finally {
-				widget.dispose();
-			}
-		}
-	});
 });
 
 describe("agents side panel section", () => {
-	function createSection(initial: WorkerView[], terminalRows = 24) {
+	function createSection(initial: WorkerView[]) {
 		let workers = initial;
-		const tui = new TuiMainScreen(new VirtualTerminal(80, terminalRows));
-		const spinner = new WorkerSpinner(tui, theme);
-		const team = {
-			count: vi.fn(() => workers.length),
-			getViews: vi.fn(() => workers),
-		};
+		const tui = new TuiMainScreen(new VirtualTerminal());
+		const team = { count: () => workers.length, getViews: () => workers };
 		return {
-			section: new SubagentSection(team, tui, theme, spinner),
-			team,
+			section: new SubagentSection(team, tui, theme, new WorkerSpinner(tui, theme)),
 			setWorkers: (next: WorkerView[]) => {
 				workers = next;
 			},
 		};
 	}
 
-	it("renders nothing, without building views, while the widget below the input box shows every worker", () => {
-		const { section, team } = createSection(createWorkers(3));
-		expect(section.render(60)).toEqual([]);
-		expect(team.count).toHaveBeenCalledOnce();
-		expect(team.getViews).not.toHaveBeenCalled();
-	});
-
-	it("lists every worker under an Agents header once the widget has to hide some", () => {
+	it("lists every worker under an Agents header", () => {
 		const { section } = createSection(createWorkers(8));
 		const lines = section.render(80);
 		expect(lines).toHaveLength(9);
@@ -284,11 +260,6 @@ describe("agents side panel section", () => {
 		for (let index = 0; index < 8; index++) {
 			expect(lines[index + 1]).toContain(theme.fg(workerColorAt(index), theme.bold(`agent${index + 1}`)));
 		}
-	});
-
-	it("uses the short terminal's smaller widget as the overflow rule", () => {
-		const { section } = createSection(createWorkers(3), 8);
-		expect(section.render(60)).toHaveLength(4);
 	});
 
 	it("truncates every row to the panel width", () => {
@@ -300,9 +271,18 @@ describe("agents side panel section", () => {
 
 	it("reads the team on every render", () => {
 		const { section, setWorkers } = createSection(createWorkers(3));
-		expect(section.render(60)).toEqual([]);
+		const initial = section.render(60).map(stripVTControlCharacters);
+		expect(initial).toHaveLength(4);
+		expect(initial[0]).toMatch(/^Agents\s+3 total$/);
+		expect(initial[3]).toContain("agent3");
+
 		setWorkers(createWorkers(5));
-		expect(section.render(60)).toHaveLength(6);
+		const expanded = section.render(60).map(stripVTControlCharacters);
+		expect(expanded).toHaveLength(6);
+		expect(expanded[0]).toMatch(/^Agents\s+5 total$/);
+		expect(expanded[4]).toContain("agent4");
+		expect(expanded[5]).toContain("agent5");
+
 		setWorkers([]);
 		expect(section.render(60)).toEqual([]);
 	});

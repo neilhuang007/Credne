@@ -1,7 +1,8 @@
 // Lets the main agent compact at a moment of its choosing: when free context runs low, a hidden reminder reveals the compact tool.
 // Also runs the "blocks" compaction strategy and registers read_block, which reads a condensed block in full.
+// In a subagent worker it compacts with one summary instead, as soon as the worker is low on context.
 import { Type } from "typebox";
-import { prepareCompaction } from "../../core/compaction/compaction.ts";
+import { type CompactionResult, prepareCompaction } from "../../core/compaction/compaction.ts";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -16,6 +17,7 @@ import { compactWithBlocks } from "./pipeline.ts";
 import { CompactionProgress, type ProgressView } from "./progress.ts";
 import { CompactionSection, renderStatusLine } from "./progress-section.ts";
 import { registerReadBlock } from "./read-block.ts";
+import { compactWorker, isLowOnContext, isWorkerProcess } from "./worker-compaction.ts";
 
 const TOOL_NAME = "compact";
 const REMINDER_TYPE = "compaction-reminder";
@@ -44,6 +46,8 @@ export default function compactExtension(pi: ExtensionAPI): void {
 	// next turn starts or not at all, so they are forgotten at the next compaction, turn or end of the run, whichever
 	// comes first.
 	let requestedInstructions: string | undefined;
+	// A worker has neither the reminder nor the tool: it compacts on its own, with one summary.
+	const worker = isWorkerProcess();
 
 	pi.registerTool({
 		name: TOOL_NAME,
@@ -143,12 +147,7 @@ export default function compactExtension(pi: ExtensionAPI): void {
 		const subagents = findWorkerTeam(ctx)?.subagentRecords().length ?? 0;
 		const progress = new CompactionProgress((view) => showProgress(view, ctx), subagents);
 		try {
-			const compaction = await compactWithBlocks(pi, event, dispatch, progress, instructions, ctx);
-			if (event.signal.aborted) return { cancel: true };
-			return { compaction };
-		} catch (error) {
-			if (event.signal.aborted) return { cancel: true };
-			return { error: error instanceof Error ? error.message : String(error) };
+			return await settle(event, () => compactWithBlocks(pi, event, dispatch, progress, instructions, ctx));
 		} finally {
 			// The indicator line is left to go with the compaction's indicator: restoring the default text here would show
 			// it until the compaction ends.
@@ -164,6 +163,12 @@ export default function compactExtension(pi: ExtensionAPI): void {
 	// Between turns it is appended once the turn's tool results are in, before the next request. Without
 	// triggerTurn it neither starts a run nor keeps one going: a final turn leaves it for the next request.
 	pi.on("turn_end", (_event, ctx) => {
+		if (worker) {
+			const enabled = pi.getSettings().compaction?.enabled ?? SETTINGS_DEFAULTS.compaction.enabled;
+			// The request is dropped when this turn ends the run; the check after the next turn makes it again.
+			if (enabled && isLowOnContext(ctx.getContextUsage())) ctx.requestCompaction();
+			return;
+		}
 		const content = remind(ctx);
 		if (content) pi.sendMessage({ customType: REMINDER_TYPE, content, display: false }, { triggerTurn: false });
 	});
@@ -187,6 +192,8 @@ export default function compactExtension(pi: ExtensionAPI): void {
 		const requested = requestedInstructions;
 		requestedInstructions = undefined;
 		const instructions = (event.reason === "agent" ? requested : event.customInstructions)?.trim() || undefined;
+		// The strategy chooses the main agent's compaction; a worker always summarizes itself.
+		if (worker) return settle(event, () => compactWorker(event, ctx));
 		if (resolveCompactionStrategy(pi.getSettings().compaction) === "blocks") {
 			return compactBlocks(event, instructions, ctx);
 		}
@@ -206,6 +213,23 @@ export default function compactExtension(pi: ExtensionAPI): void {
 	pi.on("session_compact_failed", () => restoreTool());
 	pi.on("session_start", (_event, ctx) => restore(ctx));
 	pi.on("session_tree", (_event, ctx) => restore(ctx));
+}
+
+/**
+ * The compaction `run` writes, as the handler's result. An interruption cancels the compaction, and a failure fails it
+ * with the reason, so the core's own summary never runs in its place.
+ */
+async function settle(
+	event: SessionBeforeCompactEvent,
+	run: () => Promise<CompactionResult>,
+): Promise<SessionBeforeCompactResult> {
+	try {
+		const compaction = await run();
+		return event.signal.aborted ? { cancel: true } : { compaction };
+	} catch (error) {
+		if (event.signal.aborted) return { cancel: true };
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
 }
 
 /**
