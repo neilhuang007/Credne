@@ -141,7 +141,7 @@ export async function startBroker(options: BrokerOptions): Promise<BrokerHandle 
 		pid: process.pid,
 		url: "",
 		token: `cbk_${randomBytes(32).toString("hex")}`,
-		brokerVersion: options.version ?? process.env.CREDNE_BROKER_VERSION ?? "0.1.6",
+		brokerVersion: options.version ?? process.env.CREDNE_BROKER_VERSION ?? "0.1.7",
 		upstreamVersion: manifest.dependencies["@oh-my-pi/pi-ai"],
 		backend: "oh-my-pi",
 		startedAt: new Date().toISOString(),

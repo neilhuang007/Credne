@@ -1,4 +1,33 @@
-# Credne 0.1.6 — Windows x64
+# Credne 0.1.7 — Windows x64
+
+- **Blocks compaction.** Compaction now condenses the conversation block by block by default: one model writes an account of every block, an agent removes statements a later block made untrue, and the summary ends with the plan, a card per worker and the next steps. When free context runs low, the main agent gets a `compact` tool and can compact before its next response. A running compaction shows a progress line on the input box: a bar that is solid for what is done, a medium shade for the step that is running and a light shade for what is still to come, then the percentage and the step, such as `Compacting blocks [3/12]`. Escape cancels it.
+- **Workers manage their own context.** Subagent workers compact with one summary written by their own model once 15% of their context is left, focused by their agent profile. When the main agent prompts a worker that has less than 25% of its context left, the result tells it to prefer a new worker for isolated tasks.
+- **Local dictation.** Press `F4` or enter `/dictate` to dictate into the prompt with a local Whisper model. The first use offers to install it in the agent directory; nothing is downloaded or recorded until you confirm. In the local Windows prompt, hold Space to record and release to insert. `/translate english` or `/translate spanish` sets the output language.
+- **Rebuilt `/accounts`.** Select several accounts to enable, disable or delete them together from a toolbar beside the details pane, and drag the divider to resize the list.
+- Subagent calls show which model was chosen and why beside the agent name. Foreground worker waits show the key that moves them to the background.
+- Manual model, account and thinking-level choices are remembered for new sessions, and prompt history persists per project.
+- Fixed Claude prompt caches being rewritten when tools were activated or removed or the reasoning effort changed.
+- Fixed matching GPT workers started together paying full price for their shared prompt prefix.
+- Fixed compaction dropping the planning and subagent tool instructions from the context.
+
+## Upgrade from 0.1.6
+
+After installing, choose `/accounts` → **Restart broker** once. The running 0.1.6 broker drops the per-turn records that keep Claude prompt caches stable.
+
+## Install on Windows x64
+
+Install Node.js 22.19 or newer. Install the Credne archive from PowerShell or Command Prompt:
+
+```shell
+curl.exe -fL https://github.com/neilhuang007/Credne/releases/download/0.1.7/credne-0.1.7-windows-x64.tgz -o credne-0.1.7-windows-x64.tgz
+npm.cmd install --global --ignore-scripts .\credne-0.1.7-windows-x64.tgz
+credne.cmd --version
+credne.cmd
+```
+
+`credne.cmd --version` should print `0.1.7`. The archive includes the compiled broker, SQLite, and the provider catalog; you do not need Bun or Go to run it. Keep the packaged `bin/pi_natives.*.node` files beside `credne-broker` for locking and credential storage. For other platforms, follow the [tagged source instructions](https://github.com/neilhuang007/Credne/blob/0.1.7/README.md#build-credne-from-the-017-tag), which require Node.js 22.19 or newer and Bun 1.4.4 or newer.
+
+# Credne 0.1.6 (historical)
 
 - **Subscriptions serve their own models.** The broker now reads each Claude and ChatGPT subscription's model list from the provider with that account's own sign-in, through oh-my-pi's discovery, instead of only oh-my-pi's bundled list. Pools therefore send new models such as `gpt-6.2-astra` to the ChatGPT plan instead of a billed OpenAI API key. Opening `/model` refreshes account models from the running broker.
 - **Web search is back.** `web_search` runs hosted search on a Claude or ChatGPT subscription. The broker sends it with oh-my-pi's own web search providers, vendored from oh-my-pi 19.0.0, so the request has oh-my-pi's endpoint, headers, body and Claude signing. It searches on oh-my-pi's search model for the session model (Claude Haiku 4.5 or GPT-6 Luna), then on the session model. API keys are never used for search.
@@ -8,19 +37,6 @@
 ## Upgrade from 0.1.5
 
 After installing, choose `/accounts` → **Restart broker** once. The running 0.1.5 broker has neither the search route nor subscription model discovery.
-
-## Install on Windows x64
-
-Install Node.js 22.19 or newer. Install the Credne archive from PowerShell or Command Prompt:
-
-```shell
-curl.exe -fL https://github.com/neilhuang007/Credne/releases/download/0.1.6/credne-0.1.6-windows-x64.tgz -o credne-0.1.6-windows-x64.tgz
-npm.cmd install --global --ignore-scripts .\credne-0.1.6-windows-x64.tgz
-credne.cmd --version
-credne.cmd
-```
-
-`credne.cmd --version` should print `0.1.6`. The archive includes the compiled broker, SQLite, and the provider catalog; you do not need Bun or Go to run it. Keep the packaged `bin/pi_natives.*.node` files beside `credne-broker` for locking and credential storage. For other platforms, follow the [tagged source instructions](https://github.com/neilhuang007/Credne/blob/0.1.6/README.md#build-credne-from-the-016-tag), which require Node.js 22.19 or newer and Bun 1.4.4 or newer.
 
 # Credne 0.1.5 (historical)
 
