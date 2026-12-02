@@ -59,6 +59,7 @@ export function showWorkerView(ui: ExtensionUIContext, team: WorkerViewTeam, wor
 async function sendToWorker(ui: ExtensionUIContext, team: WorkerViewTeam, workerId: string, prompt: string) {
 	const worker = team.getViews().find((view) => view.id === workerId);
 	if (!worker) return ui.notify(`Worker ${workerId} no longer exists.`, "warning");
+	if (worker.unavailableReason) return ui.notify(worker.unavailableReason, "warning");
 	if (worker.status === "cancelled") return ui.notify(`${worker.name} has been cancelled.`, "warning");
 	try {
 		let result =
@@ -143,8 +144,9 @@ class WorkerChat extends Container {
 				),
 				this.theme.fg(
 					"dim",
-					`Message this worker directly${back ? ` · ${back} returns to main` : ""} · /commands run in main`,
+					`${worker.unavailableReason ?? "Message this worker directly"}${back ? ` · ${back} returns to main` : ""} · /commands run in main`,
 				),
+				this.theme.fg("dim", `Worker ID: ${worker.id}`),
 				this.theme.fg("border", "─".repeat(width)),
 			].join("\n"),
 		);

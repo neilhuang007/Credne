@@ -48,10 +48,6 @@ describe("worker team colors", () => {
 		return team!.spawn(input).id;
 	}
 
-	function colors(): string[] {
-		return team!.getViews().map((view) => view.color);
-	}
-
 	afterEach(async () => {
 		await team?.dispose();
 		team = undefined;
@@ -59,20 +55,25 @@ describe("worker team colors", () => {
 
 	it("assigns colors in spawn order and cycles through the palette", () => {
 		team = new WorkerTeam({ sendMessage: () => {} } as unknown as ExtensionAPI);
-		for (let index = 0; index < workerPalette.length + 2; index++) spawn(`agent${index}`);
-		expect(colors()).toEqual([...workerPalette, ...workerPalette.slice(0, 2)]);
+		const ids = Array.from({ length: workerPalette.length + 2 }, (_, index) => spawn(`agent${index}`));
+		expect(ids.map((id) => team!.getIdentity(id)?.color)).toEqual([...workerPalette, ...workerPalette.slice(0, 2)]);
+		expect(team.getViews().map((worker) => worker.id)).toEqual(ids.reverse());
 	});
 
 	it("keeps a worker's color when another worker is cancelled and gives the next spawn a fresh one", async () => {
 		team = new WorkerTeam({ sendMessage: () => {} } as unknown as ExtensionAPI);
 		const first = spawn("first");
-		spawn("second");
+		const second = spawn("second");
 		await team.cancel(first);
 		const third = spawn("third");
 		const byId = new Map(team.getViews().map((view) => [view.id, view.color]));
 		expect(byId.get(first)).toBe(workerColorAt(0));
 		expect(byId.get(third)).toBe(workerColorAt(2));
-		expect(colors()).toEqual([workerColorAt(0), workerColorAt(1), workerColorAt(2)]);
+		expect(team.getViews().map(({ id, status }) => [id, status])).toEqual([
+			[second, "running"],
+			[third, "queued"],
+			[first, "cancelled"],
+		]);
 	});
 	it("looks a worker's identity up by ID and counts workers without building views", async () => {
 		team = new WorkerTeam({ sendMessage: () => {} } as unknown as ExtensionAPI);
@@ -82,7 +83,7 @@ describe("worker team colors", () => {
 		expect(team.getIdentity(second)).toEqual({ id: second, name: "second", color: workerColorAt(1) });
 		expect(team.getIdentity("unknown")).toBeUndefined();
 		await team.cancel(first);
-		// A cancelled worker keeps its place and its color.
+		// A cancelled worker keeps its identity and color.
 		expect(team.count()).toBe(2);
 		expect(team.getIdentity(first)?.color).toBe(workerColorAt(0));
 		await team.dispose();

@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import { WORKER_FILE_CHANGE_ENTRY } from "../src/core/compaction/transcript-cleaner.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager, type TuiMode } from "../src/core/settings-manager.ts";
 import { createChatViewport } from "../src/modes/interactive/chat-viewport.ts";
@@ -635,6 +636,45 @@ describe("SidePanelController persistence", () => {
 		}
 	});
 
+	it("shows recorded paths separately from live Git status and drops them when switching sessions", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { ui } = createFakeUi();
+		const { host, session, settings } = createFakeHost(ui, plainDirectory);
+		settings.setSidePanelEnabled(true);
+		session.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, {
+			workerId: "worker",
+			path: join(plainDirectory, "earlier.txt"),
+		});
+		const controller = new SidePanelController(host);
+		controller.beginSession();
+		await settle();
+		const panel = vi.mocked(ui.showOverlay).mock.calls[0]![0] as SidePanel;
+		const content = () => panel.render(50).join("\n");
+		expect(content()).toContain("Session edits (1)");
+		expect(content()).toContain("earlier.txt");
+		expect(content()).toContain("Not a git repository");
+		expect(content()).not.toContain("Loading diff");
+
+		session.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, {
+			workerId: "worker",
+			path: join(plainDirectory, "later.txt"),
+		});
+		controller.scheduleRefresh();
+		await vi.advanceTimersByTimeAsync(300);
+		await settle();
+		expect(content()).toContain("Session edits (2)");
+		expect(content()).toContain("later.txt");
+
+		controller.endSession();
+		expect(controller.isOpen).toBe(false);
+		session.newSession();
+		controller.beginSession();
+		await settle();
+		const replacement = vi.mocked(ui.showOverlay).mock.calls[1]![0] as SidePanel;
+		expect(replacement.render(50).join("\n")).not.toContain("Session edits");
+		controller.stop();
+	});
+
 	it("keeps the panel disabled on a new session when the saved preference is disabled", () => {
 		const { ui } = createFakeUi();
 		const { host } = createFakeHost(ui, plainDirectory);
@@ -642,6 +682,31 @@ describe("SidePanelController persistence", () => {
 		controller.beginSession();
 		expect(controller.isOpen).toBe(false);
 		expect(ui.showOverlay).not.toHaveBeenCalled();
+	});
+
+	it("opens the new session's panel without waiting for the old session's baseline", async () => {
+		const { ui } = createFakeUi();
+		const { host, session, settings } = createFakeHost(ui);
+		const { promise: baselineGate, resolve: release } = Promise.withResolvers<void>();
+		const { run } = createRepositoryRunner({ baselineGate });
+		settings.setSidePanelEnabled(true);
+		let active = session;
+		const controller = new SidePanelController({ ...host, getSessionManager: () => active }, run);
+		try {
+			controller.beginSession();
+			await settle();
+			expect(gitCommands(run)).toContain("stash");
+
+			active = SessionManager.inMemory(plainDirectory);
+			controller.beginSession();
+			await settle();
+			const replacement = vi.mocked(ui.showOverlay).mock.calls[1]![0] as SidePanel;
+			expect(replacement.render(50).join("\n")).toContain("Not a git repository");
+		} finally {
+			controller.endSession();
+			release();
+			await settle();
+		}
 	});
 
 	it.each(["changes", "diff"] as const)("drops an in-flight %s result when switching sessions", async (kind) => {

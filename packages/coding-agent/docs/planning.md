@@ -79,7 +79,7 @@ An assignment response includes a mapping such as `[{"taskId":"1","workerId":"..
 
 New planned workers use the bundled `worker` profile. Reused workers retain their original profile, so choose a worker with suitable tools. Each assignment contains the objective, task details, and completed results from earlier orders. The full plan definition is included the first time it is sent to a worker and again when the definition changes. Status changes alone do not resend it. Assignment notifications are appended as new prompts in the retained conversation when that worker reaches them. Include implementation context in the description and relevant paths in `paths`.
 
-Foreground assignment waits for the first run of each assigned worker; later continuations remain separate runs. Aborting a foreground call cancels its assigned workers and waits for them to stop. An already aborted call starts no workers. Both modes record completion checkpoints and complete successful tasks directly. Background results and later continuations can wake an idle main agent; initial foreground results do not start an extra parent turn.
+Foreground assignment waits for the first run of each assigned worker; later continuations remain separate runs. Aborting a foreground call interrupts its assigned runs and waits for them to stop. Use `cancel_tasks` to cancel the workers permanently. An already aborted call starts no workers. Both modes record completion checkpoints and complete successful tasks directly. Background results and later continuations can wake an idle main agent; initial foreground results do not start an extra parent turn.
 
 Use the latest revision returned by the tools. A stale revision is rejected rather than overwriting a worker result that arrived in the meantime.
 
@@ -95,7 +95,7 @@ Revisions preserve unchanged tasks with retained IDs and reopen completed result
 
 ## Sessions and models
 
-The current plan is stored in session entries and restored from the selected conversation branch. Queued or running tasks become failed on recovery and are never restarted automatically. Changing sessions or navigating the conversation tree stops active workers and their assignment queues.
+The current plan is stored in session entries and restored from the selected conversation branch. Queued or running tasks become failed on recovery and are never restarted automatically. Changing sessions or navigating the conversation tree stops active workers and their assignment queues. Reopening the saved parent restores its worker IDs and private conversations, not the old assignment callbacks. Use `assign_task` to give a restored worker a ready task.
 
 Workers use the bundled `worker` profile's model and effort, `claude-opus-5-5` at `xhigh`, resolved on a Claude pool when the current account does not serve it (see [Profile model and effort](subagents.md#profile-model-and-effort)). `assign_tasks.model`, `assign_tasks.tier`, or `--planning-model provider/id` overrides that selection. Because the profile pins a model, the [tier classifier](subagents.md#tier-classifier) does not rate assigned tasks. The main agent controls `reasoningEffort` per assignment. Broker workers use the parent's serving account by default; an explicit different provider or account overrides this choice. Invalid model selections or unsupported explicit reasoning levels fail before any task starts. Worker processes disable planning and delegation tools while retaining peer and main agent messaging.
 

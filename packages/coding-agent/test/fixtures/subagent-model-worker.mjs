@@ -1,4 +1,5 @@
 // Exercises retained worker model commands over real RPC without contacting a provider.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -9,17 +10,46 @@ let model = { provider: reference.slice(0, slash), id: reference.slice(slash + 1
 let thinkingLevel = args[args.indexOf("--thinking") + 1];
 let scenario;
 let generation = 0;
-const history = [];
+const sessionPath = args[args.indexOf("--session") + 1];
+const messages = fs.readFileSync(sessionPath, "utf8")
+	.trim()
+	.split("\n")
+	.map((line) => JSON.parse(line))
+	.filter((entry) => entry.type === "message");
+let leafId = messages.at(-1)?.id ?? null;
+const history = messages.filter((entry) => entry.message.role === "user").map((entry) => entry.message.content);
 const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
-const record = (type, extra = {}) =>
-	fs.appendFileSync(scenario.log, `${JSON.stringify({ type, pid: process.pid, model, thinkingLevel, history, ...extra })}\n`);
+const record = (type, extra = {}, log = scenario.log) =>
+	fs.appendFileSync(log, `${JSON.stringify({ type, pid: process.pid, model, thinkingLevel, history, ...extra })}\n`);
+
+const startLog = args.indexOf("--fixture-start-log");
+if (startLog !== -1) {
+	const conversationPath = process.env.PI_SUBAGENT_CONVERSATION;
+	record(
+		"start",
+		{
+			sessionPath,
+			conversation: conversationPath ? fs.readFileSync(conversationPath, "utf8") : undefined,
+			systemPrompt: fs.readFileSync(args[args.indexOf("--system-prompt") + 1], "utf8"),
+		},
+		args[startLog + 1],
+	);
+}
+
+function finishMessage(message) {
+	const id = randomUUID();
+	const entry = { type: "message", id, parentId: leafId, timestamp: new Date().toISOString(), message };
+	fs.appendFileSync(sessionPath, `${JSON.stringify(entry)}\n`);
+	leafId = id;
+	emit({ type: "message_end", message });
+}
 
 async function prompt(message) {
 	const run = ++generation;
 	scenario = message.startsWith("{") ? JSON.parse(message.split("\n\n")[0]) : { ...scenario, releaseFile: undefined };
 	history.push(message);
 	record("prompt");
-	emit({ type: "message_end", message: { role: "user", content: message, timestamp: 0 } });
+	finishMessage({ role: "user", content: message, timestamp: 0 });
 	const response = {
 		role: "assistant",
 		content: [{ type: "text", text: JSON.stringify({ pid: process.pid, history, model, thinkingLevel }) }],
@@ -38,7 +68,7 @@ async function prompt(message) {
 		response.content = [{ type: "text", text: "Final authoritative response" }];
 		response.usage = { ...response.usage, input: 10, output: 5, totalTokens: 15 };
 	}
-	emit({ type: "message_end", message: response });
+	finishMessage(response);
 	emit({ type: "agent_settled", aborted: false });
 }
 

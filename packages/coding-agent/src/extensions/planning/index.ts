@@ -188,10 +188,11 @@ export default function planningExtension(pi: ExtensionAPI): void {
 		);
 	}
 
-	async function drainWorkers(): Promise<void> {
+	async function drainWorkers(reason: "replace-plan" | "leave-session"): Promise<void> {
 		generation++;
 		const stopping = [...jobs.values()];
-		await Promise.all(stopping.map((job) => job.team.cancel(job.id)));
+		if (reason === "replace-plan") await Promise.all(stopping.map((job) => job.team.cancel(job.id)));
+		else await Promise.all([...new Set(stopping.map((job) => job.team))].map((team) => team.dispose()));
 		jobs.clear();
 		workerPlans.clear();
 	}
@@ -199,7 +200,7 @@ export default function planningExtension(pi: ExtensionAPI): void {
 	async function stopWorkers(_event: unknown, ctx: ExtensionContext): Promise<void> {
 		isTransitioning = true;
 		try {
-			await drainWorkers();
+			await drainWorkers("leave-session");
 			if (!plan) return;
 			let stopped = plan;
 			for (const task of stopped.tasks) {
@@ -220,7 +221,7 @@ export default function planningExtension(pi: ExtensionAPI): void {
 		isTransitioning = true;
 		try {
 			// Replacement context already belongs to the new branch; never persist the previous plan here.
-			await drainWorkers();
+			await drainWorkers("leave-session");
 			plan = undefined;
 		} finally {
 			isTransitioning = false;
@@ -429,7 +430,7 @@ All tasks are created with status \`pending\`.
 			if (plan?.tasks.some((task) => task.state.status !== "done" && task.state.status !== "superseded"))
 				throw new Error("An unfinished plan already exists; revise it instead");
 			const next = createPlan(args.objective, args.tasks, "Initial implementation plan");
-			await drainWorkers();
+			await drainWorkers("replace-plan");
 			save(next, ctx);
 			return snapshot();
 		},
@@ -709,6 +710,7 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 			const team = getWorkerTeam(pi, ctx);
 			const worker = team.list().find((worker) => worker.id === args.workerId);
 			if (!worker || worker.status === "cancelled") throw new Error("Choose an available worker from list_agents");
+			if (worker.unavailableReason) throw new Error(worker.unavailableReason);
 			const next = queueTasks(current, [args.taskId]);
 			save(next, ctx);
 			const background = args.background ?? true;
@@ -817,7 +819,7 @@ async function waitForWorkers(
 		async (signal) => {
 			let cancellation: Promise<void> | undefined;
 			const cancel = () => {
-				cancellation ??= Promise.all(jobs.map((job) => job.team.cancel(job.id))).then(() => {});
+				cancellation ??= Promise.all(jobs.map((job) => job.team.interruptAssignments(job.id))).then(() => {});
 				void cancellation.catch(() => {});
 			};
 			if (signal?.aborted) cancel();

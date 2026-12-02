@@ -12,7 +12,7 @@ export interface SubagentUsageSnapshot {
 	usage: UsageTotals;
 }
 
-const snapshotSchema = Type.Object({
+export const subagentUsageSnapshotSchema = Type.Object({
 	workerId: Type.String({ minLength: 1 }),
 	usage: Type.Object({
 		input: Type.Number(),
@@ -38,7 +38,7 @@ export function getSessionUsage(entries: SessionEntry[]): UsageTotals {
 		if (
 			entry.type === "custom" &&
 			entry.customType === SUBAGENT_USAGE_ENTRY &&
-			Value.Check(snapshotSchema, entry.data)
+			Value.Check(subagentUsageSnapshotSchema, entry.data)
 		) {
 			workers.set(entry.data.workerId, entry.data.usage);
 		}

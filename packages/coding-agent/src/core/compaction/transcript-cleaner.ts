@@ -6,7 +6,7 @@
 // run of tool calls condensed into a few lines, whole or as the end that fits a length.
 // Also collects the files a worker's run changed: the worker's result carries them, and the cleaned rendering lists them
 // after the worker's report.
-import { isAbsolute, sep } from "node:path";
+import { sep } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
@@ -144,12 +144,10 @@ export function collectEditedFiles(messages: readonly Message[], cwd: string): E
 		for (const part of message.content) {
 			if (part.type !== "toolCall") continue;
 			const result = results.get(part.id);
-			if (editTools.has(part.name)) {
-				// The main session reads the list from its own directory, which may differ from the worker's, so a relative
-				// path is resolved here, as the tools resolved it.
-				const path = stringArg(part.arguments, "path") ?? "";
-				if (result && !result.isError)
-					addEdit(edited, isAbsolute(path) ? path : resolveToCwd(path, cwd), part, result);
+			const path = editToolPath(part.name, part.arguments);
+			if (path !== undefined) {
+				// The main session reads the list from its own directory, which may differ from the worker's.
+				if (result && !result.isError) addEdit(edited, resolveToCwd(path, cwd), part, result);
 			} else if (delegationTools.has(part.name)) {
 				// A failed delegation, such as one whose worker was aborted, still lists what its worker changed. Its workers
 				// stored their paths absolute by the same rule, so they are kept as listed.
@@ -158,6 +156,11 @@ export function collectEditedFiles(messages: readonly Message[], cwd: string): E
 		}
 	}
 	return [...edited].map(([path, ranges]) => ({ path, ranges }));
+}
+
+/** The path argument of a file-changing tool, before resolution against its working directory. */
+export function editToolPath(name: string, args: JsonObject): string | undefined {
+	return editTools.has(name) ? stringArg(args, "path") : undefined;
 }
 
 /** One paragraph per rendered message part or tool line, as {@link renderCleaned} describes them. */
@@ -629,6 +632,19 @@ function listedFiles(results: readonly ListedResult[]): Map<string, string[]> {
 	const edited = new Map<string, string[]>();
 	addListedFiles(edited, results);
 	return edited;
+}
+
+/** The parent-session receipt for a successful edit observed live in a worker. */
+export const WORKER_FILE_CHANGE_ENTRY = "subagent-file-change";
+
+/** The recorded files of a delegating tool result or a background worker report. */
+export function recordedWorkerEditedFiles(source: {
+	kind: "tool" | "report";
+	name: string;
+	details: unknown;
+}): readonly EditedFile[] {
+	const names = source.kind === "tool" ? delegationTools : resultMessages;
+	return names.has(source.name) ? workerResults(source.details).listed.flatMap((result) => result.editedFiles) : [];
 }
 
 // A worker's result once it lists the files its run changed (runner.ts in the subagent extension sets the list), as the

@@ -52,7 +52,10 @@ export class SubagentSessionPanel implements Component, Focusable {
 	render(width: number): string[] {
 		if (width <= 0) return [];
 		const maxLines = Math.max(1, Math.floor(this.tui.terminal.rows * 0.9));
-		const title = this.theme.bold(this.theme.fg("accent", "Subagent sessions"));
+		const selected = this.views[this.selectedIndex - 1];
+		const title =
+			this.theme.bold(this.theme.fg("accent", "Subagent sessions")) +
+			(selected ? this.theme.fg("muted", ` · ${selected.id}`) : "");
 		const lines = maxLines >= 6 ? [this.border(width), title, this.border(width)] : [title];
 		const footer = [
 			this.theme.fg(
@@ -115,8 +118,11 @@ export class SubagentSessionPanel implements Component, Focusable {
 
 	private updateViews(views: WorkerView[]): void {
 		if (this.disposed) return;
+		const selectedId = this.views[this.selectedIndex - 1]?.id;
+		if (selectedId && views[this.selectedIndex - 1]?.id !== selectedId) {
+			this.selectedIndex = views.findIndex((view) => view.id === selectedId) + 1;
+		}
 		this.views = views;
-		this.selectedIndex = Math.min(this.selectedIndex, views.length);
 		const running = views.some((view) => view.status === "running");
 		if (running !== this.isRunning) {
 			this.isRunning = running;

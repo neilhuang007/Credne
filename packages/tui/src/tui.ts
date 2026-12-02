@@ -1058,7 +1058,12 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		// Query terminal for cell size in pixels: CSI 16 t
 		// Response format: CSI 6 ; height ; width t
-		this.terminal.write("\x1b[16t");
+		this.writeTerminalQuery("\x1b[16t");
+	}
+
+	private writeTerminalQuery(data: string): void {
+		if (this.terminal.writeQuery) this.terminal.writeQuery(data);
+		else this.terminal.write(data);
 	}
 
 	stop(options: TuiStopOptions = {}): void {
@@ -1603,7 +1608,7 @@ export abstract class TuiBase extends Container implements TUI {
 				resolve(this.terminalColorQueryResult(query));
 			}, timeoutMs);
 			this.pendingTerminalColorQueries.push(query);
-			this.terminal.write(TERMINAL_COLOR_QUERY);
+			this.writeTerminalQuery(TERMINAL_COLOR_QUERY);
 		});
 	}
 }

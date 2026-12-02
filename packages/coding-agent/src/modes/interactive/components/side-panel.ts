@@ -7,6 +7,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import type { RecordedSessionEdits } from "../side-panel-persistence.ts";
 import { getLanguageFromPath, highlightCode, theme } from "../theme/theme.ts";
 import type { ThemeBg } from "../theme/theme-tokens.ts";
 import type { ChangedFile, ChangesSnapshot, ChangesTotals, DiffCodeRow, DiffRow, FileDiff } from "./git-changes.ts";
@@ -20,6 +21,35 @@ export interface SidePanelSection {
 		/** Keep the first rendered row fixed when the section has room for more than one row. */
 		readonly stickyHeader?: boolean;
 	};
+}
+
+/** Renders saved path names only; these records have no stored patch or live file contents. */
+export class SessionEditsSection implements Component {
+	readonly stickyHeader = true;
+	private edits?: RecordedSessionEdits;
+	private cache?: { width: number; count: number; hasMore: boolean; lines: string[] };
+
+	setEdits(edits: RecordedSessionEdits): void {
+		this.edits = edits;
+	}
+
+	invalidate(): void {
+		this.cache = undefined;
+	}
+
+	render(width: number): string[] {
+		const edits = this.edits;
+		if (!edits?.paths.length) return noLines;
+		const count = edits.paths.length;
+		const cache = this.cache;
+		if (cache?.width === width && cache.count === count && cache.hasMore === edits.hasMore) return cache.lines;
+		const lines = [
+			theme.bold(`Session edits (${count}${edits.hasMore ? "+" : ""})`),
+			...edits.paths.map((path) => muted(truncatePathStart(path, width))),
+		];
+		this.cache = { width, count, hasMore: edits.hasMore, lines };
+		return lines;
+	}
 }
 
 interface SectionViewport extends SidePanelSection {

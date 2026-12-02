@@ -31,6 +31,7 @@ export function hasHiddenWorkers(workerCount: number, terminalRows: number): boo
 export function formatWorkerStats(worker: WorkerView): string {
 	const { usage } = worker;
 	const parts = [worker.status === "completed" ? "idle" : worker.status];
+	if (worker.unavailableReason) parts.push("history only");
 	if (worker.model) parts.push(worker.model.slice(worker.model.lastIndexOf("/") + 1));
 	parts.push(worker.agentType);
 	if (usage.input + usage.cacheRead + usage.cacheWrite > 0) {
@@ -198,20 +199,15 @@ export class SubagentWidget implements Component, Focusable {
 			}
 			return lines;
 		}
-		const idle = workers.filter((worker) => worker.status === "completed");
-		const active = workers
-			.filter((worker) => worker.status !== "completed")
-			.sort((left, right) => Number(right.status === "running") - Number(left.status === "running"));
 		const needsSummary = hasHiddenWorkers(workers.length, this.tui.terminal.rows);
 		const visibleRows = Math.min(MAX_COLLAPSED_ROWS, maxRows - 1 - Number(needsSummary));
-		const displayed = new Set([...active, ...idle].slice(0, visibleRows).map((worker) => worker.id));
-		const shown = workers.filter((worker) => displayed.has(worker.id));
+		const shown = workers.slice(0, visibleRows);
 		this.rowWorkerIds = shown.map((worker) => worker.id);
 		for (const worker of shown) {
 			const row = renderWorkerRow(worker, width, this.theme, spinner);
 			lines.push(worker.id === this.hoveredId ? highlightRow(row, width) : row);
 		}
-		const hidden = workers.length - displayed.size;
+		const hidden = workers.length - shown.length;
 		if (hidden) {
 			const activationKey = keyText("app.subagents.select");
 			const action = activationKey ? `Press ${activationKey}` : "Run /subagents";

@@ -16,95 +16,117 @@ export interface BackgroundJob<TInput, TResult> {
 
 export type CancelStatus = "cancelled" | "not_found" | "already_done";
 
-interface JobEntry<TInput, TResult> {
+interface ActiveJob<TInput, TResult> {
 	job: BackgroundJob<TInput, TResult>;
 	controller: AbortController;
-	settlement?: Promise<void>;
+	settlement: Promise<void>;
 }
 
 /** Runs a FIFO session queue with at most four active child process runners. */
 export class BackgroundJobManager<TInput, TResult> {
-	private readonly entries = new Map<string, JobEntry<TInput, TResult>>();
+	private readonly queued = new Map<string, BackgroundJob<TInput, TResult>>();
+	private queueHead?: IterableIterator<BackgroundJob<TInput, TResult>>;
+	private readonly active = new Map<string, ActiveJob<TInput, TResult>>();
+	private readonly history?: Map<string, BackgroundJob<TInput, TResult>>;
 	private readonly run: (input: TInput, signal: AbortSignal) => Promise<TResult>;
 	private readonly onComplete: (job: BackgroundJob<TInput, TResult>) => void | Promise<void>;
 	private isShutdown = false;
 
+	/** Discard history when the completion callback hands results to a separate owner. */
 	constructor(
 		run: (input: TInput, signal: AbortSignal) => Promise<TResult>,
 		onComplete: (job: BackgroundJob<TInput, TResult>) => void | Promise<void>,
+		history: "retain" | "discard" = "retain",
 	) {
 		this.run = run;
 		this.onComplete = onComplete;
+		if (history === "retain") this.history = new Map();
 	}
 
 	/** Enqueues work and returns its session unique identifier. */
 	enqueue(input: TInput): string {
 		if (this.isShutdown) throw new Error("Background job manager is shut down");
 		const id = randomUUID();
-		this.entries.set(id, { job: { id, input, state: { status: "queued" } }, controller: new AbortController() });
+		const job: BackgroundJob<TInput, TResult> = { id, input, state: { status: "queued" } };
+		this.queued.set(id, job);
+		this.history?.set(id, job);
 		this.drain();
 		return id;
 	}
 
-	/** Returns snapshots whose state does not change when a job transitions. */
+	/** Returns snapshots in submission order, excluding settled jobs when history is discarded. */
 	list(): BackgroundJob<TInput, TResult>[] {
-		return [...this.entries.values()].map(({ job }) => this.snapshot(job));
+		if (this.history) return Array.from(this.history.values(), (job) => this.snapshot(job));
+		const jobs = Array.from(this.active.values(), ({ job }) => this.snapshot(job));
+		for (const job of this.queued.values()) jobs.push(this.snapshot(job));
+		return jobs;
 	}
 
 	/** Cancels queued work or waits until a running child process relinquishes its slot. */
 	async cancel(id: string): Promise<CancelStatus> {
-		const entry = this.entries.get(id);
-		if (!entry) return "not_found";
-		if (entry.job.state.status === "queued") {
-			entry.job.state = { status: "cancelled" };
-			this.notify(entry.job);
+		const queued = this.queued.get(id);
+		if (queued) {
+			this.queued.delete(id);
+			if (!this.queued.size) this.queueHead = undefined;
+			queued.state = { status: "cancelled" };
+			this.notify(queued);
 			return "cancelled";
 		}
-		if (entry.job.state.status !== "running") return "already_done";
-		entry.controller.abort();
-		await entry.settlement;
+		const active = this.active.get(id);
+		if (!active) return this.history?.has(id) ? "already_done" : "not_found";
+		active.controller.abort();
+		await active.settlement;
 		return "cancelled";
 	}
 
 	/** Drops queued work and waits for aborted runners while suppressing result delivery. */
 	async shutdown(): Promise<void> {
 		this.isShutdown = true;
-		for (const entry of this.entries.values()) {
-			if (entry.job.state.status === "queued") entry.job.state = { status: "cancelled" };
-			if (entry.job.state.status === "running") entry.controller.abort();
+		if (this.history) {
+			for (const job of this.queued.values()) job.state = { status: "cancelled" };
 		}
-		await Promise.all([...this.entries.values()].map((entry) => entry.settlement));
+		this.queued.clear();
+		this.queueHead = undefined;
+		const settlements = [];
+		for (const { controller, settlement } of this.active.values()) {
+			controller.abort();
+			settlements.push(settlement);
+		}
+		await Promise.all(settlements);
 	}
 
 	private drain(): void {
 		if (this.isShutdown) return;
-		let running = [...this.entries.values()].filter((entry) => entry.job.state.status === "running").length;
-		for (const entry of this.entries.values()) {
-			if (running >= 4) return;
-			if (entry.job.state.status !== "queued") continue;
-			entry.job.state = { status: "running" };
-			running++;
-			entry.settlement = Promise.resolve().then(() => this.execute(entry));
+		while (this.active.size < 4 && this.queued.size) {
+			// Keep the cursor across admissions so a large backlog does not repeatedly scan deleted entries.
+			this.queueHead ??= this.queued.values();
+			const next = this.queueHead.next();
+			if (next.done) break;
+			const job = next.value;
+			this.queued.delete(job.id);
+			if (!this.queued.size) this.queueHead = undefined;
+			job.state = { status: "running" };
+			const controller = new AbortController();
+			const settlement = Promise.resolve().then(() => this.execute(job, controller.signal));
+			this.active.set(job.id, { job, controller, settlement });
 		}
 	}
 
-	private async execute(entry: JobEntry<TInput, TResult>): Promise<void> {
-		try {
-			if (!entry.controller.signal.aborted) {
-				const result = await this.run(entry.job.input, entry.controller.signal);
-				entry.job.state = { status: "completed", result };
+	private async execute(job: BackgroundJob<TInput, TResult>, signal: AbortSignal): Promise<void> {
+		let state: BackgroundJobState<TResult> = { status: "cancelled" };
+		if (!signal.aborted) {
+			try {
+				const result = await this.run(job.input, signal);
+				state = signal.aborted ? { status: "cancelled", result } : { status: "completed", result };
+			} catch (error) {
+				if (!signal.aborted)
+					state = { status: "failed", error: error instanceof Error ? error.message : String(error) };
 			}
-		} catch (error) {
-			entry.job.state = { status: "failed", error: error instanceof Error ? error.message : String(error) };
 		}
-		if (entry.controller.signal.aborted) {
-			entry.job.state =
-				entry.job.state.status === "completed"
-					? { status: "cancelled", result: entry.job.state.result }
-					: { status: "cancelled" };
-		}
+		job.state = state;
+		this.active.delete(job.id);
 		this.drain();
-		this.notify(entry.job);
+		this.notify(job);
 	}
 
 	private notify(job: BackgroundJob<TInput, TResult>): void {

@@ -474,6 +474,10 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		return this.buffer;
 	}
 
+	get isPasting(): boolean {
+		return this.pasteMode;
+	}
+
 	destroy(): void {
 		this.clear();
 	}

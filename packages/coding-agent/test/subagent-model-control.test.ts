@@ -1,14 +1,32 @@
 // Covers main-only model changes against retained worker processes and conversations.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ENV_AGENT_DIR } from "../src/config.ts";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "../src/core/extensions/types.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SUBAGENT_USAGE_ENTRY } from "../src/core/session-usage.ts";
+import { captureSubagentContext } from "../src/extensions/subagent/context.ts";
 import { createSubagentDispatch } from "../src/extensions/subagent/dispatch.ts";
-import type { SingleResult, SubagentConfig } from "../src/extensions/subagent/runner.ts";
+import {
+	emptyUsage,
+	type SingleResult,
+	type SubagentConfig,
+	workerFilePaths,
+} from "../src/extensions/subagent/runner.ts";
 import { getWorkerTeam, registerTeamTools, type WorkerTeam } from "../src/extensions/subagent/team.ts";
+import {
+	hasWorkerRecords,
+	readWorkerLaunch,
+	readWorkerStates,
+	WORKER_FILE_CHANGE_ENTRY,
+	WORKER_STATE_ENTRY,
+	type WorkerState,
+} from "../src/extensions/subagent/worker-store.ts";
 import { workerTools } from "../src/extensions/subagent/worker-tools.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/subagent-model-worker.mjs", import.meta.url));
@@ -20,6 +38,8 @@ interface LogEntry {
 	model: { provider: string; id: string };
 	thinkingLevel: string;
 	history: string[];
+	sessionPath?: string;
+	conversation?: string;
 }
 
 function model(id: string, provider = "fixture", reasoning = true): Model<Api> {
@@ -38,11 +58,12 @@ function model(id: string, provider = "fixture", reasoning = true): Model<Api> {
 	};
 }
 
-function registeredTools() {
+function registeredTools(manager?: SessionManager) {
 	const tools = new Map<string, ToolDefinition>();
 	const pi = {
 		on: vi.fn(),
-		appendEntry: vi.fn(),
+		appendEntry: vi.fn((type: string, data?: unknown) => manager?.appendCustomEntry(type, data)),
+		sendMessage: vi.fn(),
 		getThinkingLevel: () => "low",
 		registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
 	} as unknown as ExtensionAPI;
@@ -54,6 +75,210 @@ function toolNamed(tools: Map<string, ToolDefinition>, name: string): ToolDefini
 	if (!tool) throw new Error(`Tool not registered: ${name}`);
 	return tool;
 }
+
+describe("restored worker roster", () => {
+	it("lists archived workers on sibling branches without giving them an executable session", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-worker-roster-"));
+		try {
+			const parent = SessionManager.create(cwd, join(cwd, "sessions"));
+			const root = parent.appendMessage({ role: "user", content: "Start", timestamp: 0 });
+			const legacy = randomUUID();
+			const durable = randomUUID();
+			const planned = randomUUID();
+			const foreground = randomUUID();
+			const usageOnly = randomUUID();
+			const noticeOnly = randomUUID();
+			const receiptOnly = randomUUID();
+			const usage = { ...emptyUsage() };
+			const changedPath = join(cwd, "changed.txt");
+			const call = fauxToolCall("subagent", { agent: "explorer", task: "Find it" });
+			parent.appendMessage(fauxAssistantMessage(call, { stopReason: "toolUse" }));
+			parent.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: "subagent",
+				content: [],
+				isError: false,
+				timestamp: 1,
+				details: {
+					mode: "single",
+					jobIds: [legacy, "../invalid"],
+					configurations: [{ jobId: legacy, model: "fixture/model", reasoningEffort: "high" }],
+				},
+			});
+			const state: WorkerState = {
+				id: durable,
+				parent: parent.getSessionId(),
+				name: "critic",
+				task: "Review it",
+				status: "cancelled",
+				planned: false,
+				inbox: [],
+				elapsedMs: 50,
+			};
+			parent.appendCustomEntry(WORKER_STATE_ENTRY, state);
+			parent.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: durable, path: changedPath });
+			parent.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: durable, path: changedPath });
+			parent.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: durable, path: "relative.txt" });
+			const result = {
+				agent: "worker",
+				agentSource: "builtin",
+				task: "Apply it",
+				status: "completed",
+				exitCode: 0,
+				messages: [],
+				stderr: "",
+				usage,
+			};
+			parent.appendMessage({
+				role: "toolResult",
+				toolCallId: "planning",
+				toolName: "assign_tasks",
+				content: [],
+				isError: false,
+				timestamp: 2,
+				details: {
+					assignment: {
+						workers: [{ workerId: planned, taskId: "plan-task", model: "fixture/plan", thinkingLevel: "low" }],
+					},
+				},
+			});
+			parent.appendCustomMessageEntry("planning-result", "Done", true, { workerId: planned, result });
+			parent.appendMessage({
+				role: "toolResult",
+				toolCallId: "foreground",
+				toolName: "subagent",
+				content: [],
+				isError: true,
+				timestamp: 2,
+				details: {
+					mode: "single",
+					results: [{ ...result, workerId: foreground, status: "failed", messages: [null] }],
+				},
+			});
+			parent.appendCustomEntry(SUBAGENT_USAGE_ENTRY, { workerId: usageOnly, usage });
+			parent.appendCustomMessageEntry("subagent-result", "Malformed run", true, {
+				workerId: noticeOnly,
+				result: { ...result, workerId: legacy },
+			});
+			parent.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: receiptOnly, path: changedPath });
+			parent.branch(root);
+			parent.appendMessage({ role: "user", content: "Take a different branch", timestamp: 3 });
+
+			const file = parent.getSessionFile()!;
+			const reopened = SessionManager.open(file);
+			expect(reopened.getBranch().some((entry) => entry.type === "custom")).toBe(false);
+			expect(hasWorkerRecords(reopened)).toBe(true);
+			const workers = readWorkerStates(reopened);
+			expect([...workers.keys()]).toEqual([
+				legacy,
+				durable,
+				planned,
+				foreground,
+				usageOnly,
+				noticeOnly,
+				receiptOnly,
+			]);
+			expect(workers.get(legacy)).toMatchObject({
+				hasState: false,
+				state: {
+					name: "explorer",
+					task: "Find it",
+					status: "interrupted",
+					model: "fixture/model",
+					thinkingLevel: "high",
+				},
+			});
+			expect(workers.get(durable)).toMatchObject({
+				hasState: true,
+				state: { status: "cancelled" },
+				changedFiles: new Set([changedPath]),
+			});
+			expect(workers.get(planned)).toMatchObject({
+				hasState: false,
+				state: {
+					status: "completed",
+					planned: true,
+					model: "fixture/plan",
+					thinkingLevel: "low",
+					task: "Apply it",
+				},
+				runs: [result],
+			});
+			expect(workers.get(foreground)).toMatchObject({ hasState: false, state: { status: "failed" }, runs: [] });
+			expect(workers.get(usageOnly)).toMatchObject({ hasState: false, usage });
+			expect(workers.get(noticeOnly)).toMatchObject({ hasState: false, state: { status: "interrupted" }, runs: [] });
+			expect(workers.get(receiptOnly)).toMatchObject({ hasState: false, changedFiles: new Set([changedPath]) });
+
+			const registered = registeredTools(reopened);
+			const team = getWorkerTeam(registered.pi, {
+				cwd,
+				hasUI: false,
+				sessionManager: reopened,
+			} as unknown as ExtensionToolContext);
+			try {
+				expect(team.list().map(({ id }) => id)).toEqual([
+					receiptOnly,
+					noticeOnly,
+					usageOnly,
+					foreground,
+					planned,
+					durable,
+					legacy,
+				]);
+				expect(team.list().find(({ id }) => id === legacy)).toMatchObject({
+					name: "explorer",
+					status: "interrupted",
+					model: "fixture/model",
+					reasoningEffort: "high",
+					unavailableReason: expect.stringContaining("historical record"),
+				});
+				await expect(team.continue(legacy, "Follow up")).rejects.toThrow(/historical record/);
+			} finally {
+				await team.dispose();
+			}
+
+			const fork = SessionManager.forkFrom(file, cwd, join(cwd, "forks"));
+			expect(hasWorkerRecords(fork)).toBe(false);
+			expect(readWorkerStates(fork).size).toBe(0);
+			const localReceipt = randomUUID();
+			fork.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: localReceipt, path: changedPath });
+			expect(hasWorkerRecords(fork)).toBe(true);
+			const newId = randomUUID();
+			fork.appendCustomEntry(WORKER_STATE_ENTRY, { ...state, id: newId, parent: fork.getSessionId() });
+			expect([...readWorkerStates(fork).keys()]).toEqual([localReceipt, newId]);
+
+			const forkFile = fork.getSessionFile()!;
+			const [, ...lines] = readFileSync(forkFile, "utf8").split("\n");
+			const legacyHeader = { ...fork.getHeader(), inheritedEntryCount: undefined };
+			writeFileSync(forkFile, [JSON.stringify(legacyHeader), ...lines].join("\n"));
+			expect([...readWorkerStates(SessionManager.open(forkFile)).keys()]).toEqual([newId]);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("requires private inputs to exist as nonempty regular files before marking a worker resumable", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-worker-launch-"));
+		try {
+			const { sessionPath, promptPath, conversationPath } = workerFilePaths(cwd);
+			const launchFile = join(cwd, "launch.json");
+			const launch = { cwd, inheritedContext: true, agent: { name: "worker", source: "builtin" } };
+			writeFileSync(launchFile, JSON.stringify(launch));
+			expect(() => readWorkerLaunch(cwd)).toThrow(/Missing private worker file.*session\.jsonl/);
+			writeFileSync(sessionPath, "valid-sized transcript");
+			writeFileSync(promptPath, "");
+			expect(() => readWorkerLaunch(cwd)).toThrow(/nonempty regular file.*agent-prompt\.md/);
+			writeFileSync(promptPath, "Worker instructions");
+			mkdirSync(conversationPath);
+			expect(() => readWorkerLaunch(cwd)).toThrow(/nonempty regular file.*parent-conversation\.md/);
+			writeFileSync(launchFile, JSON.stringify({ ...launch, inheritedContext: false }));
+			expect(readWorkerLaunch(cwd).inheritedContext).toBe(false);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("change_agent_model", () => {
 	let directory: string;
@@ -79,7 +304,7 @@ describe("change_agent_model", () => {
 		return team.spawn({
 			name: "worker",
 			task: task(extra),
-			defaults: { model: "fixture/old", thinkingLevel: "high", context: { mode: "fresh", sessionId: "parent" } },
+			defaults: { model: "fixture/old", thinkingLevel: "high", context: captureSubagentContext(undefined, ctx) },
 			resolved: { agent, available: [agent], cwd: directory },
 		});
 	}
@@ -97,6 +322,7 @@ describe("change_agent_model", () => {
 	beforeEach(() => {
 		directory = mkdtempSync(join(tmpdir(), "pi-worker-model-"));
 		log = join(directory, "commands.jsonl");
+		vi.stubEnv(ENV_AGENT_DIR, join(directory, "agent"));
 		originalScript = process.argv[1];
 		process.argv[1] = fixture;
 		const models = [
@@ -115,7 +341,7 @@ describe("change_agent_model", () => {
 			hasUI: false,
 			model: models[0],
 			thinkingLevel: "low",
-			sessionManager: { getSessionId: () => "parent" },
+			sessionManager: SessionManager.inMemory(directory),
 			modelRegistry: {
 				getAvailable: () => models,
 				getAll: () => models,
@@ -130,6 +356,7 @@ describe("change_agent_model", () => {
 	afterEach(async () => {
 		await team.dispose();
 		process.argv[1] = originalScript;
+		vi.unstubAllEnvs();
 		rmSync(directory, { recursive: true, force: true });
 	});
 
@@ -165,11 +392,79 @@ describe("change_agent_model", () => {
 		expect(team.getViews()[0].runs.map((run) => run.model)).toEqual(["fixture/old", "other/namespace/model"]);
 	});
 
+	it("reopens a worker by its original ID and continues its saved conversation in a new process", async () => {
+		await team.dispose();
+		const parent = SessionManager.create(directory, join(directory, "sessions"));
+		const parentPrompt = "Parent context captured at dispatch";
+		parent.appendMessage({ role: "user", content: parentPrompt, timestamp: 0 });
+		const parentFile = parent.getSessionFile()!;
+		const attach = (manager: SessionManager) => {
+			const registered = registeredTools(manager);
+			registerTeamTools(registered.pi, undefined, registered.dispatch);
+			ctx = { ...ctx, sessionManager: manager };
+			tools = registered.tools;
+			team = getWorkerTeam(registered.pi, ctx);
+		};
+		attach(parent);
+		const initialTask = task({ request: "initial task" });
+		const worker = team.spawn({
+			name: "worker",
+			task: initialTask,
+			defaults: {
+				model: "fixture/old",
+				thinkingLevel: "high",
+				context: captureSubagentContext(-1, ctx),
+				extraArgs: ["--fixture-start-log", log],
+			},
+			resolved: { agent, available: [agent], cwd: directory },
+		});
+		expect((await worker.result).status).toBe("completed");
+		await change(worker.id, { model: "other/namespace/model", reasoningEffort: "xhigh" });
+		parent.appendMessage({ role: "user", content: "Parent context added after dispatch", timestamp: 1 });
+		await team.shutdown();
+		const beforeReopen = entries();
+		const firstStart = beforeReopen.find((entry) => entry.type === "start")!;
+
+		attach(SessionManager.open(parentFile));
+		const { details } = await toolNamed(tools, "list_agents").execute("list", {}, undefined, undefined, ctx);
+		expect(details).toEqual({
+			agents: [
+				expect.objectContaining({
+					id: worker.id,
+					status: "completed",
+					model: "other/namespace/model",
+					reasoningEffort: "xhigh",
+				}),
+			],
+		});
+		expect(entries()).toEqual(beforeReopen);
+
+		const nextTask = task({ request: "follow-up" });
+		await team.continue(worker.id, nextTask);
+		await vi.waitFor(() => expect(team.list()[0].status).toBe("completed"));
+		const afterContinuation = entries().slice(beforeReopen.length);
+		expect(afterContinuation).toHaveLength(2);
+		const [restart, continuation] = afterContinuation;
+		expect(restart.pid).not.toBe(firstStart.pid);
+		expect(restart).toMatchObject({
+			type: "start",
+			model: { provider: "other", id: "namespace/model" },
+			thinkingLevel: "xhigh",
+			history: [initialTask],
+			sessionPath: firstStart.sessionPath,
+			systemPrompt: agent.systemPrompt,
+			conversation: firstStart.conversation,
+		});
+		expect(restart.conversation).toContain(parentPrompt);
+		expect(restart.conversation).not.toContain("Parent context added after dispatch");
+		expect(continuation).toMatchObject({ type: "prompt", pid: restart.pid, history: [initialTask, nextTask] });
+	});
+
 	it("keeps model changes local when two workers were spawned with the same defaults object", async () => {
 		const defaults = {
 			model: "fixture/old",
 			thinkingLevel: "high" as const,
-			context: { mode: "fresh" as const, sessionId: "parent" },
+			context: captureSubagentContext(undefined, ctx),
 		};
 		const first = team.spawn({
 			name: "worker",
@@ -185,7 +480,10 @@ describe("change_agent_model", () => {
 		});
 		await Promise.all([first.result, second.result]);
 		await change(first.id);
-		expect(team.list().map((worker) => worker.model)).toEqual(["fixture/new", "fixture/old"]);
+		expect(team.list().map(({ id, model }) => [id, model])).toEqual([
+			[second.id, "fixture/old"],
+			[first.id, "fixture/new"],
+		]);
 		expect(defaults.model).toBe("fixture/old");
 	});
 

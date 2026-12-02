@@ -136,6 +136,46 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		};
 	}
 
+	it("preserves an unfinished bracketed paste across renderer handoff", () => {
+		const harness = setupNegotiation();
+		try {
+			harness.send("\x1b[200~first");
+			const received: string[] = [];
+			harness.terminal.handoff(() => {
+				harness.terminal.stop();
+				harness.terminal.start(
+					(data) => received.push(data),
+					() => {},
+				);
+			});
+			assert.deepEqual(received, []);
+			assert.equal(harness.writes.includes("\x1b[?2004l"), false);
+			harness.terminal.writeQuery("terminal probe");
+			assert.equal(harness.writes.includes("terminal probe"), false);
+			harness.send("\r\nsecond\x1b[201~x");
+			assert.equal(harness.writes.includes("terminal probe"), true);
+			assert.equal(harness.getInput(), undefined);
+			assert.deepEqual(received, ["\x1b[200~first\r\nsecond\x1b[201~", "x"]);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("restores terminal modes if a handoff never attaches a new renderer", () => {
+		const harness = setupNegotiation();
+		try {
+			assert.throws(() => {
+				harness.terminal.handoff(() => {
+					harness.terminal.stop();
+					throw new Error("failed renderer");
+				});
+			}, /failed renderer/);
+			assert.ok(harness.writes.includes("\x1b[?2004l"));
+		} finally {
+			harness.cleanup();
+		}
+	});
+
 	it("queries Kitty mode before enabling modifyOtherKeys fallback", () => {
 		const harness = setupNegotiation();
 		try {

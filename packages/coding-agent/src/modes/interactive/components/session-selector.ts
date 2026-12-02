@@ -196,20 +196,20 @@ interface FlatSessionNode {
  * Build a tree structure from sessions based on parentSessionPath.
  * Returns root nodes sorted by modified date (descending).
  */
-function buildSessionTree(sessions: SessionInfo[]): SessionTreeNode[] {
+function buildSessionTree(sessions: SessionInfo[], getPathKey: (path: string) => string): SessionTreeNode[] {
 	const byPath = new Map<string, SessionTreeNode>();
 
 	for (const session of sessions) {
-		const sessionPath = getSessionPathKey(session.path);
+		const sessionPath = getPathKey(session.path);
 		byPath.set(sessionPath, { session, children: [], latestActivity: session.modified.getTime() });
 	}
 
 	const roots: SessionTreeNode[] = [];
 
 	for (const session of sessions) {
-		const sessionPath = getSessionPathKey(session.path);
+		const sessionPath = getPathKey(session.path);
 		const node = byPath.get(sessionPath)!;
-		const parentPath = session.parentSessionPath ? getSessionPathKey(session.parentSessionPath) : undefined;
+		const parentPath = session.parentSessionPath ? getPathKey(session.parentSessionPath) : undefined;
 
 		if (parentPath && byPath.has(parentPath)) {
 			byPath.get(parentPath)!.children.push(node);
@@ -289,6 +289,17 @@ class SessionList implements Component, Focusable {
 	private showPath = false;
 	private confirmingDeletePath: string | null = null;
 	private currentSessionPathKey?: string;
+	private pathKeys = new Map<string, string>();
+	private loading = false;
+
+	private getCachedPathKey = (path: string): string => {
+		let key = this.pathKeys.get(path);
+		if (key === undefined) {
+			key = getSessionPathKey(path);
+			this.pathKeys.set(path, key);
+		}
+		return key;
+	};
 	public onSelect?: (sessionPath: string) => void;
 	public onCancel?: () => void;
 	public onExit: () => void = () => {};
@@ -351,6 +362,14 @@ class SessionList implements Component, Focusable {
 		this.filterSessions(this.searchInput.getValue());
 	}
 
+	setLoading(loading: boolean): void {
+		this.loading = loading;
+	}
+
+	clearPathKeys(): void {
+		this.pathKeys.clear();
+	}
+
 	/**
 	 * @param partial true when more sessions are still loading; a selected session missing from a
 	 * partial list stays the selection target until it arrives
@@ -385,7 +404,7 @@ class SessionList implements Component, Focusable {
 
 		if (this.sortMode === "threaded" && !trimmed) {
 			// Threaded mode without search: show tree structure
-			const roots = buildSessionTree(nameFiltered);
+			const roots = buildSessionTree(nameFiltered, this.getCachedPathKey);
 			this.filteredSessions = flattenSessionTree(roots);
 		} else {
 			// Other modes or with search: flat list
@@ -410,7 +429,7 @@ class SessionList implements Component, Focusable {
 		if (!selected) return;
 
 		// Prevent deleting current session
-		if (this.isCurrentSessionPath(selected.session.path)) {
+		if (this.currentSessionPathKey && getSessionPathKey(selected.session.path) === this.currentSessionPathKey) {
 			this.onError?.("Cannot delete the currently active session");
 			return;
 		}
@@ -420,7 +439,7 @@ class SessionList implements Component, Focusable {
 
 	private isCurrentSessionPath(path: string): boolean {
 		if (!this.currentSessionPathKey) return false;
-		return getSessionPathKey(path) === this.currentSessionPathKey;
+		return this.getCachedPathKey(path) === this.currentSessionPathKey;
 	}
 
 	invalidate(): void {}
@@ -434,7 +453,9 @@ class SessionList implements Component, Focusable {
 
 		if (this.filteredSessions.length === 0) {
 			let emptyMessage: string;
-			if (this.nameFilter === "named") {
+			if (this.loading) {
+				emptyMessage = "  Searching sessions…";
+			} else if (this.nameFilter === "named") {
 				const toggleKey = keyText("app.session.toggleNamedFilter");
 				if (this.showCwd) {
 					emptyMessage = `  No named sessions found. Press ${toggleKey} to show all.`;
@@ -605,8 +626,7 @@ class SessionList implements Component, Focusable {
 		// Only triggers deletion when the query is empty; otherwise it is forwarded to the input
 		if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
 			if (this.searchInput.getValue().length > 0) {
-				this.searchInput.handleInput(keyData);
-				this.filterSessions(this.searchInput.getValue());
+				this.handleSearchInput(keyData);
 				return;
 			}
 
@@ -614,23 +634,14 @@ class SessionList implements Component, Focusable {
 			return;
 		}
 
-		this.selectionTouched = true;
-		this.pendingSelectedPath = undefined;
-		// Up arrow
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
-		}
-		// Down arrow
-		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + 1);
-		}
-		// Page up - jump up by maxVisible items
-		else if (kb.matches(keyData, "tui.select.pageUp")) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisible);
-		}
-		// Page down - jump down by maxVisible items
-		else if (kb.matches(keyData, "tui.select.pageDown")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + this.maxVisible);
+			this.moveSelection(-1);
+		} else if (kb.matches(keyData, "tui.select.down")) {
+			this.moveSelection(1);
+		} else if (kb.matches(keyData, "tui.select.pageUp")) {
+			this.moveSelection(-this.maxVisible);
+		} else if (kb.matches(keyData, "tui.select.pageDown")) {
+			this.moveSelection(this.maxVisible);
 		}
 		// Enter
 		else if (kb.matches(keyData, "tui.select.confirm")) {
@@ -647,9 +658,25 @@ class SessionList implements Component, Focusable {
 		}
 		// Pass everything else to search input
 		else {
-			this.searchInput.handleInput(keyData);
-			this.filterSessions(this.searchInput.getValue());
+			this.handleSearchInput(keyData);
 		}
+	}
+
+	private moveSelection(offset: number): void {
+		if (this.filteredSessions.length === 0) return;
+		this.selectedIndex = Math.max(0, Math.min(this.filteredSessions.length - 1, this.selectedIndex + offset));
+		this.selectionTouched = true;
+		this.pendingSelectedPath = undefined;
+	}
+
+	private handleSearchInput(keyData: string): void {
+		const before = this.searchInput.getValue();
+		this.searchInput.handleInput(keyData);
+		const query = this.searchInput.getValue();
+		if (before === query) return;
+		this.filterSessions(query);
+		this.selectionTouched = this.getSelectedSessionPath() !== undefined;
+		this.pendingSelectedPath = undefined;
 	}
 }
 
@@ -732,6 +759,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
 	private currentLoad: AbortController | null = null;
 	private allLoad: AbortController | null = null;
+	private disposed = false;
 
 	private mode: "list" | "rename" = "list";
 	private renameInput = new Input();
@@ -806,21 +834,16 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			void this.confirmRename(value);
 		};
 
-		// Ensure header status timeouts are cleared when leaving the selector
-		const clearStatusMessage = () => this.header.setStatusMessage(null);
 		this.sessionList.onSelect = (sessionPath) => {
-			clearStatusMessage();
-			this.cancelLoads();
+			this.dispose();
 			onSelect(sessionPath);
 		};
 		this.sessionList.onCancel = () => {
-			clearStatusMessage();
-			this.cancelLoads();
+			this.dispose();
 			onCancel();
 		};
 		this.sessionList.onExit = () => {
-			clearStatusMessage();
-			this.cancelLoads();
+			this.dispose();
 			onExit();
 		};
 		this.sessionList.onToggleScope = () => this.toggleScope();
@@ -852,6 +875,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		// Handle session deletion
 		this.sessionList.onDeleteSession = async (sessionPath: string) => {
 			const result = await deleteSessionFile(sessionPath);
+			if (this.disposed) return;
 
 			if (result.ok) {
 				if (this.currentSessions) {
@@ -873,11 +897,19 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				this.header.setStatusMessage({ type: "error", message: `Failed to delete: ${errorMessage}` }, 3000);
 			}
 
-			this.requestRender();
+			if (!this.disposed) this.requestRender();
 		};
 
 		// Start loading current sessions immediately
 		void this.loadScope("current");
+	}
+
+	/** Stop discovery and discard asynchronous updates when the picker is dismissed. */
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.cancelLoads();
+		this.header.setStatusMessage(null);
 	}
 
 	private cancelLoads(): void {
@@ -945,12 +977,12 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
 		} finally {
-			this.exitRenameMode();
+			if (!this.disposed) this.exitRenameMode();
 		}
 	}
 
 	private async loadScope(scope: SessionScope): Promise<void> {
-		if (scope === "current" ? this.currentLoad : this.allLoad) return;
+		if (this.disposed || (scope === "current" ? this.currentLoad : this.allLoad)) return;
 
 		const showCwd = scope === "all";
 		const controller = new AbortController();
@@ -960,7 +992,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.allLoad = controller;
 		}
 		this.header.setScope(scope);
-		this.header.setLoading(true);
+		this.setLoading(true);
 		this.requestRender();
 
 		const isActive = () => (scope === "current" ? this.currentLoad : this.allLoad) === controller;
@@ -995,7 +1027,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			}
 
 			if (scope !== this.scope) return;
-			this.header.setLoading(false);
+			this.setLoading(false);
 			this.sessionList.setSessions(sessions, showCwd);
 			this.requestRender();
 		} catch (err) {
@@ -1010,7 +1042,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			if (scope !== this.scope) return;
 
 			const message = err instanceof Error ? err.message : String(err);
-			this.header.setLoading(false);
+			this.setLoading(false);
 			this.header.setStatusMessage({ type: "error", message: `Failed to load sessions: ${message}` }, 4000);
 			this.sessionList.setSessions([], showCwd);
 			this.requestRender();
@@ -1032,8 +1064,15 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.requestRender();
 	}
 
+	private setLoading(loading: boolean): void {
+		this.header.setLoading(loading);
+		this.sessionList.setLoading(loading);
+	}
+
 	private async refreshSessionsAfterMutation(): Promise<void> {
+		if (this.disposed) return;
 		this.cancelLoads();
+		this.sessionList.clearPathKeys();
 		this.currentSessions = null;
 		this.allSessions = null;
 		await this.loadScope(this.scope);
@@ -1044,7 +1083,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		const sessions = this.scope === "current" ? this.currentSessions : this.allSessions;
 		const loading = (this.scope === "current" ? this.currentLoad : this.allLoad) !== null;
 		this.header.setScope(this.scope);
-		this.header.setLoading(loading);
+		this.setLoading(loading);
 		this.sessionList.setSessions(sessions ?? [], this.scope === "all", loading || sessions === null);
 		this.requestRender();
 		if (sessions === null && !loading) void this.loadScope(this.scope);

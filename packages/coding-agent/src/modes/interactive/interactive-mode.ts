@@ -83,6 +83,7 @@ import {
 	detectCacheMiss,
 } from "../../core/cache-stats.ts";
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
+import { WORKER_FILE_CHANGE_ENTRY } from "../../core/compaction/transcript-cleaner.ts";
 import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
 import {
@@ -515,6 +516,8 @@ export interface InteractiveModeOptions {
 	tuiMode?: TuiMode;
 	/** Initial interactive theme setting for this invocation. */
 	initialThemeSetting?: string;
+	/** Unsubmitted text entered while the CLI prepared the runtime. */
+	initialDraft?: { text: string; cursor?: { line: number; col: number } };
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
 }
@@ -712,9 +715,11 @@ export class InteractiveMode {
 		this.runtimeHost = runtimeHost;
 		setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
-		this.options = { ...options, tuiMode };
+		const { initialDraft, ...interactiveOptions } = options;
+		this.options = { ...interactiveOptions, tuiMode };
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
 		this.runtimeHost.setBeforeSessionInvalidate(() => {
+			this.sidePanel.endSession();
 			this.resetExtensionUI();
 		});
 		this.runtimeHost.setRebindSession(async () => {
@@ -754,6 +759,7 @@ export class InteractiveMode {
 			embedWorkingStatus: true,
 		});
 		this.editor = this.defaultEditor;
+		if (initialDraft?.text) this.defaultEditor.setText(initialDraft.text, initialDraft.cursor);
 		this.promptHistory = new PromptHistory(this.sessionManager.getCwd());
 		this.defaultEditor.setHistory(this.promptHistory.load());
 		this.editorContainer = new Container();
@@ -1275,6 +1281,9 @@ export class InteractiveMode {
 		// the connection work never lands ahead of the first paint.
 		setImmediate(() => this.session.prewarmModelConnection());
 
+		// Start the baseline before commands and session_start handlers can edit files.
+		this.sidePanel.beginSession();
+
 		// Ensure fd and rg are available after mounting the TUI (downloads if missing, adds to PATH via getBinDir)
 		// so slow downloads do not make startup appear frozen.
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands.
@@ -1306,9 +1315,6 @@ export class InteractiveMode {
 		this.footerDataProvider.onBranchChange(() => {
 			this.ui.requestRender();
 		});
-
-		// Initialize available provider count for footer display
-		await this.updateAvailableProviderCount();
 
 		// Paint the completed startup state before loading local speech assets or remaining syntax grammars.
 		this.ui.renderNow();
@@ -1422,7 +1428,8 @@ export class InteractiveMode {
 			this.session === startupSession &&
 			!initialMessage &&
 			!initialMessages?.length &&
-			this.pendingUserInputs.length === 0
+			this.pendingUserInputs.length === 0 &&
+			!this.editor.getText()
 		) {
 			void this.offerInterruptedRun();
 		}
@@ -2367,8 +2374,11 @@ export class InteractiveMode {
 
 	private async rebindCurrentSession(options: { renderBeforeBind?: boolean } = {}): Promise<void> {
 		const session = this.session;
-		this.promptHistory = new PromptHistory(this.sessionManager.getCwd());
-		this.defaultEditor.setHistory(this.promptHistory.load());
+		if (options.renderBeforeBind) {
+			this.sidePanel.beginSession();
+			this.promptHistory = new PromptHistory(this.sessionManager.getCwd());
+			this.defaultEditor.setHistory(this.promptHistory.load());
+		}
 
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
@@ -2390,9 +2400,7 @@ export class InteractiveMode {
 			this.subscribeToAgent();
 		}
 
-		this.sidePanel.beginSession();
-
-		await this.updateAvailableProviderCount();
+		this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
 	}
@@ -3489,6 +3497,7 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.sidePanel.scrollDown", () => this.sidePanel.scrollDiffPage(1));
 		this.defaultEditor.onAction("app.sidePanel.scrollUp", () => this.sidePanel.scrollDiffPage(-1));
 
+		this.isBashMode = this.defaultEditor.getText().trimStart().startsWith("!");
 		this.defaultEditor.onChange = (text: string) => {
 			// Typing signals an imminent turn; refresh the API connection now so the handshake overlaps composition
 			// instead of delaying the send. Throttled, and a no-op mid-turn.
@@ -3824,6 +3833,15 @@ export class InteractiveMode {
 		this.footer.invalidate();
 		this.programStatus.handleEvent(event);
 		this.sidePanel.handleAgentEvent(event.type);
+		if (
+			(event.type === "entry_appended" &&
+				event.entry.type === "custom" &&
+				event.entry.customType === WORKER_FILE_CHANGE_ENTRY) ||
+			(event.type === "message_end" &&
+				event.message.role === "custom" &&
+				(event.message.customType === "subagent-result" || event.message.customType === "planning-result"))
+		)
+			this.sidePanel.scheduleRefresh();
 
 		switch (event.type) {
 			case "agent_start":
@@ -6723,7 +6741,7 @@ export class InteractiveMode {
 
 				this.sessionManager.getSessionFile(),
 			);
-			return { component: selector, focus: selector };
+			return { component: selector, focus: selector, dispose: () => selector.dispose() };
 		});
 	}
 
@@ -8052,6 +8070,7 @@ export class InteractiveMode {
 
 			// Record the result in session
 			this.session.recordBashResult(command, result, { excludeFromContext });
+			this.sidePanel.scheduleRefresh();
 			this.bashComponent = undefined;
 			this.ui.requestRender();
 			return;
@@ -8100,6 +8119,7 @@ export class InteractiveMode {
 		}
 
 		this.bashComponent = undefined;
+		this.sidePanel.scheduleRefresh();
 		this.ui.requestRender();
 	}
 

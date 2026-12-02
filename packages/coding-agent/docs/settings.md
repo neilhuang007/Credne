@@ -127,7 +127,9 @@ See [Compaction Reference](compaction.md) for trigger, summarization, and valida
 
 The `/diff` panel needs at least 80 terminal columns. If `sidePanel.width` was saved as a number of columns, Pi converts it to a percentage using the terminal width the first time the panel is shown. For example, a saved width of `60` becomes `"40%"` in a 150-column terminal. Dragging the divider saves the new percentage for future launches.
 
-The `/diff` panel restores the original comparison baseline when you resume a saved session, so its changes remain visible after restarting. A new session starts a new baseline. File rows highlight on hover, and the divider highlights on hover and while dragging to resize.
+On resume, `/diff` shows **Session edits** separately from the live Git diff. Session edits lists up to 500 distinct paths recorded by successful `edit` and `write` calls, including subagent edits. For example, reverting a worker’s edit removes its patch from the live diff but leaves the path in Session edits. This history also works outside Git. Shell commands without recorded edit paths appear only through their effects on the live Git diff.
+
+The live diff compares the current working tree with the session’s original saved baseline. A new session starts a new baseline. File rows highlight on hover, and the divider highlights on hover and while dragging to resize.
 
 See [Themes](themes.md) and [Terminal Setup](terminal-setup.md) for format and platform details.
 

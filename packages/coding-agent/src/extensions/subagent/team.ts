@@ -1,5 +1,6 @@
 // Coordinates persistent workers through a shared session queue and authenticated message routing.
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import type { SubagentRecord } from "../../core/compaction/subagent-card.ts";
@@ -16,13 +17,16 @@ import {
 	type SubagentDispatch,
 } from "./dispatch.ts";
 import { PrefixWarmup } from "./prefix-warmup.ts";
+import { notifyWorkerResult } from "./result-format.ts";
 import {
+	addRunUsage,
 	aggregateUsage,
 	createWorkerSession,
 	type DispatchDefaults,
 	emptyUsage,
 	getFinalOutput,
 	type OnUpdateCallback,
+	prepareWorkerStorage,
 	type ResolvedAgent,
 	type SingleResult,
 	type SubagentDetails,
@@ -32,6 +36,15 @@ import {
 import { SubagentSection, SubagentWidget, sharedWorkerSpinner } from "./widget.ts";
 import type { RequestParent, WorkerRequest } from "./worker-channel.ts";
 import { workerColorAt } from "./worker-color.ts";
+import {
+	readWorkerLaunch,
+	readWorkerStates,
+	saveWorkerLaunch,
+	WORKER_FILE_CHANGE_ENTRY,
+	WORKER_STATE_ENTRY,
+	type WorkerState,
+	workerStoreForSession,
+} from "./worker-store.ts";
 import { showWorkerView } from "./worker-view.ts";
 
 export interface AssignmentInput {
@@ -42,6 +55,7 @@ export interface AssignmentInput {
 }
 
 export interface SpawnInput extends AssignmentInput {
+	onInitialResult?: AssignmentInput["onResult"];
 	name: string;
 	defaults: DispatchDefaults;
 	resolved: ResolvedAgent;
@@ -55,6 +69,7 @@ export interface WorkerSummary {
 	name: string;
 	task: string;
 	status: "queued" | "running" | "completed" | "failed" | "interrupted" | "cancelled";
+	unavailableReason?: string;
 	inboxCount: number;
 	assignmentCount: number;
 	model?: string;
@@ -74,22 +89,28 @@ export interface WorkerView extends WorkerSummary {
 /** What the panel sections need to name a worker: cheap to look up, unlike a full view. */
 export type WorkerIdentity = Pick<WorkerView, "id" | "name" | "color">;
 
-interface Worker {
+type WorkerAccess =
+	| { session: WorkerSession; unavailableReason?: undefined }
+	| { session?: undefined; unavailableReason: string };
+
+type Worker = WorkerAccess & {
 	id: string;
 	color: ThemeColor;
 	input: SpawnInput;
-	session: WorkerSession;
 	status: WorkerSummary["status"];
 	inbox: string[];
+	changedFiles?: Set<string>;
+	storageError?: string;
 	assignments: WorkerRun[];
 	run?: WorkerRun;
 	cancellation?: Promise<void>;
 	modelChange?: Promise<DispatchResolution>;
 	hasStarted: boolean;
+	settledUsage: UsageStats;
 	runs: SingleResult[];
 	elapsedMs: number;
 	startedAt?: number;
-}
+};
 
 interface WorkerRun {
 	worker: Worker;
@@ -101,10 +122,12 @@ interface WorkerRun {
 	result: Promise<SingleResult>;
 	isInitial: boolean;
 	resultIndex: number;
+	undelivered?: boolean;
 }
 
 interface TeamOwner {
 	team?: WorkerTeam;
+	uiMounted?: boolean;
 	sessionId?: string;
 }
 
@@ -118,26 +141,30 @@ export function getWorkerTeam(pi: ExtensionAPI, ctx: ExtensionContext): WorkerTe
 	if (!owner.team || owner.sessionId !== sessionId) {
 		void owner.team?.dispose();
 		owner.sessionId = sessionId;
-		owner.team = new WorkerTeam(pi, ctx.sessionManager);
-		if (ctx.hasUI) {
-			const team = owner.team;
-			const spinnerFor = sharedWorkerSpinner();
-			const openSession = (workerId: string | undefined) => {
-				if (workerId) showWorkerView(ctx.ui, team, workerId);
-				else ctx.ui.setMainView(undefined);
-			};
-			ctx.ui.setWidget(
-				"subagents",
-				(tui, theme) => new SubagentWidget(team, tui, theme, openSession, spinnerFor(tui, theme)),
-				{ placement: "belowEditor" },
-			);
-			// A disposed team has no workers, so a section left behind by a closed session renders nothing.
-			ctx.ui.setSidePanelSection(
-				"subagents",
-				(tui, theme) => new SubagentSection(team, tui, theme, spinnerFor(tui, theme), openSession),
-				{ order: 10 },
-			);
-		}
+		const file = ctx.sessionManager.getSessionFile();
+		owner.team = new WorkerTeam(pi, ctx.sessionManager, file && workerStoreForSession(file));
+		owner.uiMounted = false;
+		if (file) owner.team.restore(ctx);
+	}
+	if (ctx.hasUI && !owner.uiMounted) {
+		owner.uiMounted = true;
+		const team = owner.team;
+		const spinnerFor = sharedWorkerSpinner();
+		const openSession = (workerId: string | undefined) => {
+			if (workerId) showWorkerView(ctx.ui, team, workerId);
+			else ctx.ui.setMainView(undefined);
+		};
+		ctx.ui.setWidget(
+			"subagents",
+			(tui, theme) => new SubagentWidget(team, tui, theme, openSession, spinnerFor(tui, theme)),
+			{ placement: "belowEditor" },
+		);
+		// A disposed team has no workers, so a section left behind by a closed session renders nothing.
+		ctx.ui.setSidePanelSection(
+			"subagents",
+			(tui, theme) => new SubagentSection(team, tui, theme, spinnerFor(tui, theme), openSession),
+			{ order: 10 },
+		);
 	}
 	return owner.team;
 }
@@ -185,17 +212,21 @@ export class WorkerTeam {
 	private readonly listeners = new Set<() => void>();
 	private readonly jobs: BackgroundJobManager<WorkerRun, SingleResult>;
 	private readonly warmup = new PrefixWarmup();
+	private readonly store?: string;
+	private warn?: (message: string) => void;
 	private readonly foregroundWaits = new Set<() => void>();
 	private isDisposed = false;
 	private disposal?: Promise<void>;
 
-	constructor(pi: ExtensionAPI, sessionManager?: ReadonlySessionManager) {
+	constructor(pi: ExtensionAPI, sessionManager?: ReadonlySessionManager, store?: string) {
+		this.store = store;
 		this.pi = pi;
 		this.sessionManager = sessionManager;
 		this.sessionId = sessionManager?.getSessionId();
 		this.jobs = new BackgroundJobManager(
 			(run, signal) => this.execute(run, signal),
 			(job) => this.settle(job),
+			"discard",
 		);
 	}
 
@@ -254,19 +285,60 @@ export class WorkerTeam {
 			...input.defaults,
 			requestedThinkingLevel: input.defaults.requestedThinkingLevel ?? input.defaults.thinkingLevel,
 		};
+		let directory = this.store && input.resolved.agent ? join(this.store, id) : undefined;
+		let storageError: string | undefined;
+		const inheritedContext = defaults.context.mode !== "fresh";
+		if (directory) {
+			try {
+				prepareWorkerStorage(directory, defaults, input.resolved);
+				saveWorkerLaunch(directory, defaults, input.resolved);
+				defaults.context = { mode: "fresh", sessionId: defaults.context.sessionId };
+			} catch (error) {
+				storageError = error instanceof Error ? error.message : String(error);
+				directory = undefined;
+			}
+		}
+		const resolved =
+			directory && input.resolved.agent
+				? { cwd: input.resolved.cwd, available: [], agent: { ...input.resolved.agent, systemPrompt: "" } }
+				: input.resolved;
+		const workerInput = { ...input, defaults, resolved };
+		const access = storageError
+			? { unavailableReason: storageError }
+			: this.openWorker(id, workerInput, directory, inheritedContext);
+		const worker = this.createWorker(id, workerInput, access);
+		worker.storageError = storageError;
+		return { id, result: this.enqueue(worker, input.task) };
+	}
+
+	private createWorker(id: string, input: SpawnInput, access: WorkerAccess): Worker {
 		const worker: Worker = {
+			...access,
 			id,
-			// Workers are never removed from the map, so its size is the spawn order.
 			color: workerColorAt(this.workers.size),
-			input: { ...input, defaults },
+			input,
 			status: "queued",
 			inbox: [],
 			assignments: [],
 			hasStarted: false,
+			settledUsage: emptyUsage(),
 			runs: [],
 			elapsedMs: 0,
+		};
+		this.workers.set(id, worker);
+		return worker;
+	}
+
+	private openWorker(
+		id: string,
+		input: SpawnInput,
+		directory: string | undefined,
+		inheritedContext: boolean,
+		usage?: UsageTotals,
+	): WorkerAccess {
+		return {
 			session: createWorkerSession(
-				defaults,
+				input.defaults,
 				input.resolved,
 				input.name,
 				{
@@ -275,10 +347,85 @@ export class WorkerTeam {
 				},
 				this.warmup,
 				(usage) => this.recordWorkerUsage(id, usage),
+				directory ? { directory, inheritedContext, usage } : undefined,
+				this.store ? (path) => this.recordFileChange(id, path) : undefined,
 			),
 		};
-		this.workers.set(id, worker);
-		return { id, result: this.enqueue(worker, input.task) };
+	}
+
+	restore(ctx: ExtensionContext): void {
+		if (!this.store) return;
+		this.warn = (message) => ctx.ui.notify(message, "warning");
+		for (const { state, usage, runs, hasState, changedFiles } of readWorkerStates(ctx.sessionManager).values()) {
+			const directory = join(this.store, state.id);
+			let launch: ReturnType<typeof readWorkerLaunch> | undefined;
+			let reason = "Only a historical record is available; the private worker session was not saved.";
+			if (hasState) {
+				try {
+					launch = readWorkerLaunch(directory);
+				} catch (error) {
+					reason = `Private worker configuration unavailable: ${error instanceof Error ? error.message : String(error)}`;
+				}
+			}
+			const input: SpawnInput = {
+				name: state.name,
+				task: state.task,
+				resolved: {
+					cwd: launch?.cwd ?? ctx.cwd,
+					available: [],
+					agent: launch && { ...launch.agent, systemPrompt: "" },
+				},
+				defaults: {
+					model: state.model,
+					thinkingLevel: state.thinkingLevel,
+					requestedThinkingLevel: state.requestedThinkingLevel,
+					extraArgs: launch?.extraArgs,
+					context: { mode: "fresh", sessionId: state.parent },
+				},
+				beforeResume: state.planned
+					? () => {
+							throw new Error("Assign a ready planning task to this worker after resuming the session.");
+						}
+					: undefined,
+				onResult: (result, workerId) => notifyWorkerResult(this.pi, result, workerId),
+			};
+			const access = launch
+				? this.openWorker(state.id, input, directory, launch.inheritedContext, usage)
+				: { unavailableReason: reason };
+			const worker = this.createWorker(state.id, input, access);
+			worker.status = state.status;
+			worker.hasStarted = true;
+			worker.inbox = [...state.inbox];
+			worker.runs = runs;
+			worker.settledUsage = aggregateUsage(runs);
+			worker.elapsedMs = state.elapsedMs;
+			worker.changedFiles = changedFiles;
+		}
+	}
+
+	private save(worker: Worker): void {
+		if (!this.store || this.isDisposed || !this.sessionId || this.sessionManager?.getSessionId() !== this.sessionId)
+			return;
+		const { model, thinkingLevel, requestedThinkingLevel } = worker.input.defaults;
+		const state: WorkerState = {
+			id: worker.id,
+			parent: this.sessionId,
+			name: worker.input.name,
+			task: worker.input.task,
+			status: worker.status === "running" || worker.status === "queued" ? "interrupted" : worker.status,
+			model,
+			thinkingLevel,
+			requestedThinkingLevel,
+			planned: !!worker.input.beforeResume,
+			inbox: [...worker.inbox],
+			elapsedMs: worker.elapsedMs,
+		};
+		try {
+			this.pi.appendEntry(WORKER_STATE_ENTRY, state);
+		} catch (error) {
+			worker.storageError = `Could not save worker ${worker.id}: ${error instanceof Error ? error.message : String(error)}`;
+			this.warn?.(worker.storageError);
+		}
 	}
 
 	/** Queues an assignment notification for an existing worker without replacing its conversation. */
@@ -286,7 +433,15 @@ export class WorkerTeam {
 		this.assertActive();
 		const worker = this.getWorker(id);
 		if (worker.status === "cancelled") throw new Error(`Worker ${id} is cancelled`);
-		const input = { ...worker.input, ...assignment, step: undefined, onUpdate: undefined, makeDetails: undefined };
+		if (!worker.session) throw new Error(worker.unavailableReason);
+		const input = {
+			...worker.input,
+			...assignment,
+			step: undefined,
+			onInitialResult: undefined,
+			onUpdate: undefined,
+			makeDetails: undefined,
+		};
 		const run = this.createRun(worker, input, "assignment");
 		worker.assignments.push(run);
 		if (!worker.run) this.startAssignment(worker);
@@ -294,18 +449,26 @@ export class WorkerTeam {
 		return { id, result: run.result };
 	}
 
-	/** Lists workers with their stable identities and pending message counts. */
+	/** Lists running, queued, then settled workers, newest spawn first within each group. */
 	list(): WorkerSummary[] {
-		return [...this.workers.values()].map((worker) => ({
-			id: worker.id,
-			name: worker.input.name,
-			task: worker.input.task.slice(0, 500),
-			status: worker.status,
-			inboxCount: worker.inbox.length,
-			assignmentCount: worker.assignments.length,
-			model: worker.input.defaults.model ?? worker.input.resolved.agent?.model,
-			reasoningEffort: worker.input.defaults.thinkingLevel,
-		}));
+		const running: WorkerSummary[] = [];
+		const queued: WorkerSummary[] = [];
+		const settled: WorkerSummary[] = [];
+		for (const worker of this.workers.values()) {
+			const group = worker.status === "running" ? running : worker.status === "queued" ? queued : settled;
+			group.push({
+				id: worker.id,
+				name: worker.input.name,
+				task: worker.input.task.slice(0, 500),
+				status: worker.status,
+				...(worker.unavailableReason && { unavailableReason: worker.unavailableReason }),
+				inboxCount: worker.inbox.length,
+				assignmentCount: worker.assignments.length,
+				model: worker.input.defaults.model ?? worker.input.resolved.agent?.model,
+				reasoningEffort: worker.input.defaults.thinkingLevel,
+			});
+		}
+		return running.reverse().concat(queued.reverse(), settled.reverse());
 	}
 
 	/**
@@ -348,17 +511,17 @@ export class WorkerTeam {
 		return this.list().map((summary) => {
 			const worker = this.workers.get(summary.id)!;
 			const latest = worker.runs[worker.run?.resultIndex ?? worker.runs.length - 1];
+			const usage = { ...worker.settledUsage };
+			if (latest?.status === "running") addRunUsage(usage, latest.usage);
+			usage.contextTokens = latest?.usage.contextTokens ?? 0;
+			usage.firstCacheHitRate = latest?.usage.firstCacheHitRate;
 			return {
 				...summary,
 				color: worker.color,
 				agentType: worker.input.resolved.agent?.name ?? worker.input.name,
 				cwd: worker.input.resolved.cwd,
 				model: summary.model ?? latest?.model,
-				usage: {
-					...aggregateUsage(worker.runs),
-					contextTokens: latest?.usage.contextTokens ?? 0,
-					firstCacheHitRate: latest?.usage.firstCacheHitRate,
-				},
+				usage,
 				elapsedMs: worker.elapsedMs + (worker.startedAt === undefined ? 0 : Date.now() - worker.startedAt),
 				runs: worker.runs,
 			};
@@ -401,19 +564,35 @@ export class WorkerTeam {
 		this.notify();
 	}
 
+	private recordFileChange(id: string, path: string): void {
+		if (this.sessionManager?.getSessionId() !== this.sessionId) return;
+		const worker = this.workers.get(id);
+		if (!worker) return;
+		worker.changedFiles ??= new Set();
+		if (worker.changedFiles.has(path)) return;
+		try {
+			this.pi.appendEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: id, path });
+			worker.changedFiles.add(path);
+		} catch (error) {
+			this.warn?.(`Could not save changed path ${path}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	/** Permanently cancels a worker and releases its retained session. */
 	async cancel(id: string): Promise<string> {
-		const worker = this.getWorker(id);
 		if (this.disposal) {
 			await this.disposal;
 			return "cancelled";
 		}
+		const worker = this.getWorker(id);
 		if (worker.status === "cancelled") {
 			await worker.cancellation;
 			return "already_cancelled";
 		}
+		if (!worker.session && !worker.run) return "history_only";
 		worker.status = "cancelled";
 		worker.inbox.length = 0;
+		this.save(worker);
 		this.notify();
 		worker.cancellation = this.cancelWorker(worker);
 		await worker.cancellation;
@@ -422,9 +601,15 @@ export class WorkerTeam {
 
 	/** Pauses a worker while retaining its conversation and pending messages. */
 	async interrupt(id: string): Promise<string> {
+		if (this.disposal) {
+			await this.disposal;
+			return "interrupted";
+		}
 		const worker = this.getWorker(id);
 		if (worker.status === "cancelled") return "cancelled";
+		if (!worker.session && !worker.run) return "history_only";
 		worker.status = "interrupted";
+		this.save(worker);
 		this.notify();
 		const run = worker.run;
 		if (run?.queueId) {
@@ -434,6 +619,13 @@ export class WorkerTeam {
 		return "interrupted";
 	}
 
+	/** Stops foreground planning work, including assignments still waiting on this worker. */
+	async interruptAssignments(id: string): Promise<void> {
+		if (this.disposal) return this.disposal;
+		const worker = this.getWorker(id);
+		await Promise.all([this.interrupt(id), this.abortQueuedAssignments(worker)]);
+	}
+
 	/** Resumes a settled worker with an explicit prompt through the shared queue. */
 	async continue(id: string, prompt: string): Promise<string> {
 		this.assertActive();
@@ -441,6 +633,7 @@ export class WorkerTeam {
 		const worker = this.getWorker(id);
 		if (worker.status === "cancelled") return "cancelled";
 		if (worker.run) return "already_active";
+		if (!worker.session) throw new Error(worker.unavailableReason);
 		worker.input.beforeResume?.();
 		this.enqueue(worker, prompt);
 		return worker.status;
@@ -462,6 +655,8 @@ export class WorkerTeam {
 			);
 		if (worker.modelChange)
 			throw new Error(`Worker ${id} already has a model change in progress. Wait for it to finish.`);
+		const session = worker.session;
+		if (!session) throw new Error(worker.unavailableReason);
 		const defaults = worker.input.defaults;
 		const {
 			model: reference,
@@ -476,10 +671,11 @@ export class WorkerTeam {
 			.find((candidate) => `${candidate.provider}/${candidate.id}` === reference)!;
 		worker.modelChange = (async () => {
 			try {
-				await worker.session.setModel(model, thinkingLevel);
+				await session.setModel(model, thinkingLevel);
 				defaults.requestedThinkingLevel = requestedThinkingLevel;
 				return { model: reference, thinkingLevel };
 			} finally {
+				this.save(worker);
 				this.notify();
 			}
 		})();
@@ -495,7 +691,7 @@ export class WorkerTeam {
 		this.assertActive();
 		if (!prompt.trim()) throw new Error("A steering prompt is required");
 		const worker = this.getWorker(id);
-		if (worker.status !== "running") return "not_running";
+		if (worker.status !== "running" || !worker.session) return "not_running";
 		return (await worker.session.send(`Message from main:\n${prompt}`, "steer")) ? "delivered" : "not_running";
 	}
 
@@ -528,10 +724,12 @@ export class WorkerTeam {
 		this.assertActive();
 		const worker = this.getWorker(to);
 		if (worker.status === "cancelled") return "cancelled";
+		if (!worker.session) throw new Error(worker.unavailableReason);
 		if (worker.status === "running" && (await worker.session.send(content, "steer"))) return "delivered";
 		this.assertActive();
 		if (this.getWorker(to).status === "cancelled") return "cancelled";
 		worker.inbox.push(content);
+		this.save(worker);
 		this.notify();
 		if (worker.status === "interrupted") return "queued_until_continue";
 		if (worker.run) return "queued";
@@ -563,7 +761,7 @@ export class WorkerTeam {
 		return this.dispose();
 	}
 
-	private async cancelWorker(worker: Worker): Promise<void> {
+	private async abortQueuedAssignments(worker: Worker): Promise<void> {
 		const queued = worker.assignments.splice(0);
 		for (const assignment of queued) {
 			const result = this.emptyResult(
@@ -582,12 +780,16 @@ export class WorkerTeam {
 				assignment.resolve(result);
 			}
 		}
+	}
+
+	private async cancelWorker(worker: Worker): Promise<void> {
+		await this.abortQueuedAssignments(worker);
 		const run = worker.run;
 		if (run?.queueId) {
 			await this.jobs.cancel(run.queueId);
 			await run.result;
 		}
-		await worker.session.dispose();
+		await worker.session?.dispose();
 	}
 
 	private async disposeWorkers(): Promise<void> {
@@ -598,13 +800,16 @@ export class WorkerTeam {
 			if (worker.run)
 				worker.run.resolve(this.emptyResult(worker, worker.run.task, "aborted", "Parent session changed"));
 		}
-		await Promise.all([...this.workers.values()].map((worker) => worker.cancellation ?? worker.session.dispose()));
+		await Promise.all([...this.workers.values()].map((worker) => worker.cancellation ?? worker.session?.dispose()));
+		this.workers.clear();
+		this.foregroundWaits.clear();
 	}
 
 	private enqueue(worker: Worker, task: string): Promise<SingleResult> {
 		const run = this.createRun(worker, { ...worker.input, task }, worker.hasStarted ? "continuation" : "assignment");
 		worker.status = "queued";
 		worker.run = run;
+		this.save(worker);
 		run.queueId = this.jobs.enqueue(run);
 		this.notify();
 		return run.result;
@@ -636,6 +841,7 @@ export class WorkerTeam {
 		worker.input = run.input;
 		worker.status = "queued";
 		worker.run = run;
+		this.save(worker);
 		run.queueId = this.jobs.enqueue(run);
 		this.notify();
 	}
@@ -643,15 +849,19 @@ export class WorkerTeam {
 	private async execute(run: WorkerRun, signal: AbortSignal): Promise<SingleResult> {
 		const { worker } = run;
 		if (worker.modelChange) await worker.modelChange;
-		if (signal.aborted) return this.emptyResult(worker, run.task, "aborted", "Worker run interrupted");
+		if (signal.aborted || worker.status === "cancelled" || worker.status === "interrupted")
+			return this.emptyResult(worker, run.task, "aborted", "Worker run interrupted");
+		if (worker.storageError) throw new Error(worker.storageError);
+		if (!worker.session) throw new Error(worker.unavailableReason);
 		worker.status = "running";
 		worker.startedAt = Date.now();
 		this.notify();
 		const assignment = run.input.beforeStart?.();
 		if (assignment !== undefined)
 			run.task = run.kind === "assignment" ? assignment : `${assignment}\n\nFollow up instruction:\n${run.task}`;
-		const pending = worker.inbox.splice(0);
-		const task = pending.length ? `${run.task}\n\n${pending.join("\n\n")}` : run.task;
+		const pendingCount = worker.inbox.length;
+		run.undelivered = pendingCount > 0;
+		const task = pendingCount ? `${run.task}\n\n${worker.inbox.join("\n\n")}` : run.task;
 		const details: (results: SingleResult[]) => SubagentDetails =
 			(run.isInitial ? run.input.makeDetails : undefined) ??
 			((results) => ({
@@ -671,6 +881,13 @@ export class WorkerTeam {
 				if (run.isInitial) run.input.onUpdate?.(partial);
 			},
 			details,
+			pendingCount
+				? () => {
+						run.undelivered = false;
+						worker.inbox.splice(0, pendingCount);
+						this.save(worker);
+					}
+				: undefined,
 		);
 	}
 
@@ -687,6 +904,7 @@ export class WorkerTeam {
 				job.state.status === "failed" ? job.state.error : "Worker run interrupted",
 			);
 		settled.workerId = worker.id;
+		addRunUsage(worker.settledUsage, settled.usage);
 		worker.runs[job.input.resultIndex] = settled;
 		if (worker.startedAt !== undefined) {
 			worker.elapsedMs += Date.now() - worker.startedAt;
@@ -702,7 +920,15 @@ export class WorkerTeam {
 			return;
 		}
 		try {
-			await job.input.input.onResult?.(settled, worker.id);
+			this.save(worker);
+			const input = job.input.input;
+			const deliver = (job.input.isInitial && input.onInitialResult) || input.onResult;
+			if (job.input.isInitial) {
+				worker.input.onInitialResult = undefined;
+				worker.input.onUpdate = undefined;
+				worker.input.makeDetails = undefined;
+			}
+			await deliver?.(settled, worker.id);
 		} catch {
 			/* Result delivery cannot stall the shared queue. */
 		}
@@ -720,6 +946,7 @@ export class WorkerTeam {
 		if (
 			this.isDisposed ||
 			worker.run ||
+			job.input.undelivered ||
 			worker.status === "cancelled" ||
 			worker.status === "interrupted" ||
 			!worker.inbox.length

@@ -22,6 +22,7 @@ import type {
 	ExtensionToolContext,
 	ToolDefinition,
 } from "../src/core/extensions/types.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import planningExtension from "../src/extensions/planning/index.ts";
 import subagentExtension from "../src/extensions/subagent/index.ts";
 import { emptyUsage, type SingleResult } from "../src/extensions/subagent/runner.ts";
@@ -249,7 +250,7 @@ function createFixture(extension: ExtensionFactory, worker: "rated" | "shipped" 
 		model: models[0],
 		thinkingLevel: parentEffort,
 		isProjectTrusted: () => false,
-		sessionManager: { getSessionId: () => "tier-classifier-test", getBranch: () => [] },
+		sessionManager: SessionManager.inMemory(directory),
 		modelRegistry: {
 			getAvailable: () => models,
 			getAll: () => models,

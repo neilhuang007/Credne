@@ -40,9 +40,9 @@ import {
 } from "./dispatch.ts";
 import { registerModelSearch } from "./model-search.ts";
 import { type ModelTier, modelTierSchema } from "./model-tiers.ts";
+import { formatUsageStats, getResultOutput, isFailedResult, notifyWorkerResult } from "./result-format.ts";
 import {
 	aggregateUsage,
-	cacheHitRate,
 	type DispatchDefaults,
 	emptyUsage,
 	getFinalOutput,
@@ -57,55 +57,13 @@ import { classifyTiers, type TierOverride, type TierRequest, withRating } from "
 import { registerWorkerCache } from "./worker-cache.ts";
 import { connectWorkerChannel } from "./worker-channel.ts";
 import { registerWorkerPrompt, WORKER_FLAG } from "./worker-prompt.ts";
+import { hasWorkerRecords } from "./worker-store.ts";
 import { showWorkerView } from "./worker-view.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const COLLAPSED_ITEM_COUNT = 10;
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const TRUNCATION_NOTICE_RESERVE = 256;
-
-function formatTokens(count: number): string {
-	if (count < 1000) return count.toString();
-	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
-	if (count < 1000000) return `${Math.round(count / 1000)}k`;
-	return `${(count / 1000000).toFixed(1)}M`;
-}
-
-function formatPercent(rate: number): string {
-	return `${(rate * 100).toFixed(1)}%`;
-}
-
-function formatUsageStats(
-	usage: {
-		input: number;
-		output: number;
-		cacheRead: number;
-		cacheWrite: number;
-		firstCacheHitRate?: number;
-		cost: number;
-		contextTokens?: number;
-		turns?: number;
-	},
-	model?: string,
-): string {
-	const parts: string[] = [];
-	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
-	if (usage.input) parts.push(`↑${formatTokens(usage.input)}`);
-	if (usage.output) parts.push(`↓${formatTokens(usage.output)}`);
-	if (usage.cacheRead) parts.push(`R${formatTokens(usage.cacheRead)}`);
-	if (usage.cacheWrite) parts.push(`W${formatTokens(usage.cacheWrite)}`);
-	// A rate of 0% is the signal of a missed cache, so it is shown whenever prompt tokens were counted.
-	if (usage.input + usage.cacheRead + usage.cacheWrite > 0) {
-		const first = usage.firstCacheHitRate === undefined ? "" : ` (first ${formatPercent(usage.firstCacheHitRate)})`;
-		parts.push(`CH${formatPercent(cacheHitRate(usage))}${first}`);
-	}
-	if (usage.cost) parts.push(`$${usage.cost.toFixed(4)}`);
-	if (usage.contextTokens && usage.contextTokens > 0) {
-		parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
-	}
-	if (model) parts.push(model);
-	return parts.join(" ");
-}
 
 function formatToolCall(
 	toolName: string,
@@ -172,27 +130,6 @@ function formatToolCall(
 	}
 }
 
-function isFailedResult(result: SingleResult): boolean {
-	return result.status === "failed" || result.status === "aborted";
-}
-
-function getFailureEvidence(result: SingleResult): string {
-	const evidence: string[] = [];
-	const seen = new Set<string>();
-	const add = (label: string, value: string | undefined) => {
-		const text = value?.trim();
-		if (!text || seen.has(text)) return;
-		seen.add(text);
-		evidence.push(`${label}: ${text}`);
-	};
-
-	add("Error", result.errorMessage);
-	add("Signal", result.terminationSignal);
-	add("stderr", result.stderr);
-	add("Assistant output", getFinalOutput(result.messages));
-	return evidence.join("\n\n") || "(no output)";
-}
-
 function getFailureSummary(result: SingleResult): string {
 	return (
 		result.errorMessage?.trim() ||
@@ -201,13 +138,6 @@ function getFailureSummary(result: SingleResult): string {
 		getFinalOutput(result.messages) ||
 		"(no output)"
 	);
-}
-
-function getResultOutput(result: SingleResult): string {
-	const output = isFailedResult(result)
-		? getFailureEvidence(result)
-		: getFinalOutput(result.messages) || "(no output)";
-	return result.workerId ? `Worker ${result.workerId}\n${output}` : output;
 }
 
 function truncateParallelOutput(output: string): string {
@@ -247,16 +177,6 @@ function getDisplayItems(messages: Message[]): DisplayItem[] {
 		}
 	}
 	return items;
-}
-
-function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, cwd?: string): ResolvedAgent<AgentConfig> {
-	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
-	const discovery = discoverAgents(effectiveCwd, scope);
-	return {
-		agent: discovery.agents.find((candidate) => candidate.name === name),
-		available: discovery.agents,
-		cwd: effectiveCwd,
-	};
 }
 
 const dispatchProperties = {
@@ -375,6 +295,7 @@ function isDelegation(entry: SessionEntry): boolean {
 export default function (pi: ExtensionAPI) {
 	const foregroundCalls = new Set<string>();
 	const dispatch = createSubagentDispatch(pi);
+	const notifyResult = (result: SingleResult, workerId: string) => notifyWorkerResult(pi, result, workerId);
 	registerModelSearch(pi, dispatch);
 	// A worker's system prompt is its agent prompt and its tools are its agent's tools plus messaging,
 	// so workers of one agent type and model share a request head with each other, not with main.
@@ -413,7 +334,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(
 				jobs
 					.list()
-					.map((job) => `${job.id}: ${job.status}, ${job.name}`)
+					.map((job) => `${job.id}: ${job.status}, ${job.name}${job.unavailableReason ? " (history only)" : ""}`)
 					.join("\n") || "No workers.",
 				"info",
 			);
@@ -422,7 +343,11 @@ export default function (pi: ExtensionAPI) {
 	// Whether this branch has delegated. Read from the branch so resume and /tree keep it.
 	let delegated = false;
 	const syncDelegated = (_event: unknown, ctx: ExtensionContext) => {
-		const next = ctx.sessionManager.getBranch().some(isDelegation);
+		const branch = ctx.sessionManager.getBranch();
+		const hasSavedWorkers =
+			!requestParent && !!ctx.sessionManager.getSessionFile() && hasWorkerRecords(ctx.sessionManager);
+		if (hasSavedWorkers && ctx.hasUI) getWorkerTeam(pi, ctx);
+		const next = hasSavedWorkers || branch.some(isDelegation);
 		if (next === delegated) return;
 		delegated = next;
 		pi.setActiveTools(pi.getActiveTools());
@@ -491,18 +416,6 @@ export default function (pi: ExtensionAPI) {
 					details: { mode: "single", results: [], usage: emptyUsage(), isError: true },
 				};
 			const team = getWorkerTeam(pi, ctx);
-			const notifyResult = (result: SingleResult, workerId: string) => {
-				const usage = formatUsageStats(result.usage, result.model);
-				pi.sendMessage(
-					{
-						customType: "subagent-result",
-						display: true,
-						content: `Subagent ${workerId} (${result.agent}): ${result.status}\n\n${getResultOutput(result)}${usage ? `\n\nUsage: ${usage}` : ""}`,
-						details: { workerId, result },
-					},
-					{ deliverAs: "followUp", triggerTurn: true },
-				);
-			};
 			let detached = false;
 			const foregroundIds: string[] = [];
 			const completedWhileWaiting: SingleResult[] = [];
@@ -516,7 +429,6 @@ export default function (pi: ExtensionAPI) {
 				update: OnUpdateCallback | undefined,
 				details: (results: SingleResult[]) => SubagentDetails,
 			) => {
-				let firstRun = true;
 				const worker = team.spawn({
 					name,
 					task,
@@ -529,15 +441,15 @@ export default function (pi: ExtensionAPI) {
 							if (!detached) update(partial);
 						}),
 					makeDetails: details,
-					onResult(result, workerId) {
-						if (!firstRun || detached) notifyResult(result, workerId);
+					onResult: notifyResult,
+					onInitialResult(result, workerId) {
+						if (detached) notifyResult(result, workerId);
 						else completedWhileWaiting.push(result);
-						firstRun = false;
 					},
 				});
 				foregroundIds.push(worker.id);
 				const cancel = () => {
-					void team.cancel(worker.id);
+					void team.interrupt(worker.id);
 				};
 				if (runSignal?.aborted) cancel();
 				else runSignal?.addEventListener("abort", cancel, { once: true });
@@ -550,6 +462,20 @@ export default function (pi: ExtensionAPI) {
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
+			const discoveries = new Map([[path.resolve(ctx.cwd), discovery]]);
+			const resolveAgent = (name: string, cwd?: string): ResolvedAgent<AgentConfig> => {
+				const directory = path.resolve(ctx.cwd, cwd ?? ".");
+				let profiles = discoveries.get(directory);
+				if (!profiles) {
+					profiles = discoverAgents(directory, agentScope);
+					discoveries.set(directory, profiles);
+				}
+				return {
+					agent: profiles.agents.find((profile) => profile.name === name),
+					available: profiles.agents,
+					cwd: directory,
+				};
+			};
 			const confirmProjectAgents = params.confirmProjectAgents ?? true;
 
 			const hasChain = (params.chain?.length ?? 0) > 0;
@@ -581,13 +507,18 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			const resolvedChain = (params.chain ?? []).map((step) =>
-				resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd),
-			);
-			const resolvedTasks = (params.tasks ?? []).map((task) =>
-				resolveAgent(ctx.cwd, agentScope, task.agent, task.cwd),
-			);
-			const resolvedSingle = params.agent ? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd) : undefined;
+			const resolvedChain = (params.chain ?? []).map((step) => resolveAgent(step.agent, step.cwd));
+			const resolvedTasks = (params.tasks ?? []).map((task) => resolveAgent(task.agent, task.cwd));
+			const resolvedSingle = params.agent ? resolveAgent(params.agent, params.cwd) : undefined;
+			const snapshots = new Map<number, DispatchDefaults["context"]>();
+			const contextFor = (turn: number) => {
+				let snapshot = snapshots.get(turn);
+				if (!snapshot) {
+					snapshot = captureSubagentContext(turn, ctx);
+					snapshots.set(turn, snapshot);
+				}
+				return snapshot;
+			};
 			const captureDefaults = (
 				selection: {
 					model?: string;
@@ -609,7 +540,7 @@ export default function (pi: ExtensionAPI) {
 					// neither is a choice of the caller, so an explicit model, tier or reasoningEffort still wins.
 					withRating(resolved.agent, rating),
 				),
-				context: captureSubagentContext(selection.turn ?? params.turn, ctx),
+				context: contextFor(selection.turn ?? params.turn ?? 0),
 				extraArgs: ["--subagent-worker", "--planning-worker"],
 			});
 			const tierRequest = (

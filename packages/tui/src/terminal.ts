@@ -107,6 +107,9 @@ export interface Terminal {
 	// Write output to terminal
 	write(data: string): void;
 
+	/** Write a query whose reply must not be mixed into an ongoing paste. */
+	writeQuery?(data: string): void;
+
 	// Get terminal dimensions
 	get columns(): number;
 	get rows(): number;
@@ -178,6 +181,7 @@ export class ProcessTerminal implements Terminal {
 	private keyboardProtocolBufferFlushTimer?: ReturnType<typeof setTimeout>;
 	private stdinBuffer?: StdinBuffer;
 	private stdinDataHandler?: (data: string) => void;
+	private handingOff = false;
 	private progressInterval?: ReturnType<typeof setInterval>;
 	/** Latest program status, kept across stop() so start() can report it again. */
 	private programStatus?: ProgramStatus;
@@ -217,9 +221,30 @@ export class ProcessTerminal implements Terminal {
 		return this._modifyOtherKeysActive;
 	}
 
+	/** Switch renderers in one turn without changing terminal modes or dropping pending input. */
+	handoff<T>(replaceRenderer: () => T): T {
+		if (!this.stdinBuffer) return replaceRenderer();
+		this.handingOff = true;
+		try {
+			return replaceRenderer();
+		} finally {
+			// A renderer that throws before attaching must not leave the terminal in raw mode.
+			if (this.handingOff) {
+				this.handingOff = false;
+				this.stop();
+			}
+		}
+	}
+
 	start(onInput: (data: string) => void, onResize: () => void): void {
+		if (this.resizeHandler) process.stdout.off("resize", this.resizeHandler);
 		this.inputHandler = onInput;
 		this.resizeHandler = onResize;
+		process.stdout.on("resize", onResize);
+		if (this.handingOff) {
+			this.handingOff = false;
+			return;
+		}
 
 		// Save previous state and enable raw mode
 		this.wasRaw = process.stdin.isRaw || false;
@@ -232,9 +257,6 @@ export class ProcessTerminal implements Terminal {
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
 		process.stdout.write("\x1b[?2004h");
 		if (process.platform === "win32") process.stdout.write("\x1b[?1004h");
-
-		// Set up resize handler immediately
-		process.stdout.on("resize", this.resizeHandler);
 
 		// Refresh terminal dimensions - they may be stale after suspend/resume
 		// (SIGWINCH is lost while process is stopped). Unix only, best-effort.
@@ -494,6 +516,7 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	stop(): void {
+		if (this.handingOff) return;
 		if (this.clearProgressInterval()) {
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
@@ -562,6 +585,14 @@ export class ProcessTerminal implements Terminal {
 			fs.writeSync(process.stdout.fd, sequence);
 		} catch {
 			// The terminal may already be gone.
+		}
+	}
+
+	writeQuery(data: string): void {
+		if (this.stdinBuffer?.isPasting) {
+			this.stdinBuffer.once("paste", () => this.write(data));
+		} else {
+			this.write(data);
 		}
 	}
 

@@ -35,7 +35,7 @@ import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
-import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
+import { StartupEditor, shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
 import {
 	APP_NAME,
 	ENV_SESSION_DIR,
@@ -519,7 +519,7 @@ export async function createSessionManager(
 function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
-	hasExistingSession: boolean,
+	hasExistingSession: () => boolean,
 	modelRuntime: ModelRuntime,
 	settingsManager: SettingsManager,
 ): {
@@ -564,7 +564,7 @@ function buildSessionOptions(
 		}
 	}
 
-	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
+	if (!options.model && scopedModels.length > 0 && !hasExistingSession()) {
 		options.model = selectScopedDefault(
 			scopedModels,
 			settingsManager.getDefaultProvider(),
@@ -710,7 +710,7 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(0);
 	}
 
-	let appMode = resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
+	const appMode = resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
 	const shouldTakeOverStdout = appMode !== "interactive" && !isPlainRuntimeMetadataCommand(parsed);
 	if (shouldTakeOverStdout) {
 		takeOverStdout();
@@ -797,6 +797,12 @@ export async function main(args: string[], options?: MainOptions) {
 	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
 	const projectTrustByCwd = new Map<string, boolean>();
 
+	// Migration warnings have their own keypress prompt. A draft must not answer it or vice versa.
+	if (trustPromptMode === "interactive" && deprecationWarnings.length > 0) {
+		await showDeprecationWarnings(deprecationWarnings);
+	}
+	let startupEditor = trustPromptMode === "interactive" ? new StartupEditor(startupSettingsManager) : undefined;
+
 	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
 	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
@@ -840,6 +846,7 @@ export async function main(args: string[], options?: MainOptions) {
 										mode: isInitialRuntime ? trustPromptMode : appMode,
 										settingsManager: startupSettingsManager,
 										hasUI: isInitialRuntime && trustPromptMode === "interactive",
+										startupEditor: isInitialRuntime ? startupEditor : undefined,
 									}),
 								onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
 							});
@@ -895,7 +902,7 @@ export async function main(args: string[], options?: MainOptions) {
 		const { options: sessionOptions, diagnostics: sessionOptionDiagnostics } = buildSessionOptions(
 			parsed,
 			scopedModels,
-			sessionManager.buildSessionContext().messages.length > 0,
+			() => sessionManager.buildSessionContext().messages.length > 0,
 			modelRuntime,
 			settingsManager,
 		);
@@ -931,56 +938,55 @@ export async function main(args: string[], options?: MainOptions) {
 		};
 	};
 	time("createRuntime");
-	const runtime = await createAgentSessionRuntime(createRuntime, {
-		cwd: sessionManager.getCwd(),
-		agentDir,
-		sessionManager,
-	});
-	time("createAgentSessionRuntime");
-	const { services, session, modelFallbackMessage } = runtime;
-	const { settingsManager, modelRuntime, resourceLoader } = services;
-	setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
-	applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
-	configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
+	const prepareStartup = async () => {
+		try {
+			startupEditor?.start();
+			const runtime = await createAgentSessionRuntime(createRuntime, {
+				cwd: sessionManager.getCwd(),
+				agentDir,
+				sessionManager,
+			});
+			time("createAgentSessionRuntime");
+			const { settingsManager, modelRuntime, resourceLoader } = runtime.services;
+			setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
+			applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
+			configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 
-	const startupDiagnostics = deduplicateDiagnostics([...startupSettingsDiagnostics, ...runtime.diagnostics]);
-	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+			const startupDiagnostics = deduplicateDiagnostics([...startupSettingsDiagnostics, ...runtime.diagnostics]);
+			if (parsed.help) {
+				reportDiagnostics(startupDiagnostics);
+				const extensionFlags = resourceLoader
+					.getExtensions()
+					.extensions.flatMap((extension) => Array.from(extension.flags.values()));
+				printHelp(extensionFlags);
+				process.exit(0);
+			}
 
-	if (parsed.help) {
-		reportDiagnostics(startupDiagnostics);
-		const extensionFlags = resourceLoader
-			.getExtensions()
-			.extensions.flatMap((extension) => Array.from(extension.flags.values()));
-		printHelp(extensionFlags);
-		process.exit(0);
-	}
+			if (parsed.listModels !== undefined) {
+				reportDiagnostics(startupDiagnostics);
+				const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
+				await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
+				process.exit(0);
+			}
 
-	if (parsed.listModels !== undefined) {
-		reportDiagnostics(startupDiagnostics);
-		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
-		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
-		process.exit(0);
-	}
-
-	// Read piped stdin content (if any) - skip for RPC mode which uses stdin for JSON-RPC
-	let stdinContent: string | undefined;
-	if (appMode !== "rpc") {
-		stdinContent = await readPipedStdin();
-		if (stdinContent !== undefined && appMode === "interactive") {
-			appMode = "print";
+			// RPC owns stdin for JSON-RPC; an interactive terminal already owns it for the draft.
+			const stdinContent = appMode === "rpc" || appMode === "interactive" ? undefined : await readPipedStdin();
+			time("readPipedStdin");
+			const initial = await prepareInitialMessage(parsed, stdinContent);
+			time("prepareInitialMessage");
+			return { runtime, startupDiagnostics, ...initial };
+		} catch (error) {
+			startupEditor?.stop();
+			throw error;
 		}
-	}
-	time("readPipedStdin");
-
-	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
-	time("prepareInitialMessage");
+	};
+	const { runtime, startupDiagnostics, initialMessage, initialImages } = await prepareStartup();
+	const { session, modelFallbackMessage, services } = runtime;
+	const { settingsManager, modelRuntime } = services;
 	initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
-
-	// Show deprecation warnings in interactive mode
-	if (appMode === "interactive" && deprecationWarnings.length > 0) {
-		await showDeprecationWarnings(deprecationWarnings);
-	}
+	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+	if (hasRuntimeErrors) startupEditor?.stop();
 
 	time("resolveModelScope");
 	if (appMode !== "interactive" || hasRuntimeErrors) {
@@ -1019,19 +1025,29 @@ export async function main(args: string[], options?: MainOptions) {
 		printTimings();
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
-		const interactiveMode = new InteractiveMode(runtime, {
-			migratedProviders,
-			startupDiagnostics,
-			modelFallbackMessage,
-			autoTrustOnReloadCwd,
-			initialMessage,
-			initialImages,
-			initialMessages: parsed.messages,
-			verbose: parsed.verbose,
-			tuiMode: parsed.tuiMode,
-			initialThemeSetting: parsed.useTheme,
-		});
-		if (startupBenchmark) {
+		const startInteractive = async () => {
+			const terminal = startupEditor?.terminal;
+			const initialDraft = startupEditor?.getDraft();
+			startupEditor = undefined;
+			const interactiveMode = new InteractiveMode(runtime, {
+				migratedProviders,
+				startupDiagnostics,
+				modelFallbackMessage,
+				autoTrustOnReloadCwd,
+				initialMessage,
+				initialImages,
+				initialMessages: parsed.messages,
+				verbose: parsed.verbose,
+				tuiMode: parsed.tuiMode,
+				initialThemeSetting: parsed.useTheme,
+				terminal,
+				initialDraft,
+			});
+			if (!startupBenchmark) {
+				printTimings();
+				return interactiveMode.run();
+			}
+
 			await interactiveMode.init();
 			time("interactiveMode.init");
 			// Give the TUI's stdin handler a brief chance to consume terminal query replies
@@ -1047,11 +1063,9 @@ export async function main(args: string[], options?: MainOptions) {
 			if (process.stderr.writableLength > 0) {
 				await new Promise<void>((resolve) => process.stderr.once("drain", resolve));
 			}
-			return;
-		}
-
-		printTimings();
-		await interactiveMode.run();
+		};
+		// The new renderer attaches synchronously before its first initialization await.
+		await (startupEditor ? startupEditor.handoff(startInteractive) : startInteractive());
 	} else {
 		printTimings();
 		const exitCode = await runPrintMode(runtime, {

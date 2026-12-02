@@ -2,21 +2,21 @@
 //
 // A closed panel costs nothing: no component is mounted, and agent events pass through one check. The only git work
 // while closed is capturing the session's starting state, once per session and not at all outside a repository.
-// While open, git refreshes after agent_end and tool_execution_end (debounced), then loads the files' diffs one
+// While open, tracked edit events refresh the saved edit list and live git changes (debounced), then load diffs one
 // process step at a time. Selection prioritizes pending files. Rendering never starts git work.
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
 import type { SettingsManager } from "../../core/settings-manager.ts";
 import { type ChangedFile, type ChangesSnapshot, loadChanges, loadFileDiff } from "./components/git-changes.ts";
 import { type GitRunner, runGit } from "./components/git-runner.ts";
 import type { SessionBaseline } from "./components/session-baseline.ts";
-import { SidePanel, type SidePanelSection } from "./components/side-panel.ts";
+import { SessionEditsSection, SidePanel, type SidePanelSection } from "./components/side-panel.ts";
 import {
 	sidePanelMinColumns,
 	sidePanelPercentFor,
 	sidePanelWidthFor,
 	type TranscriptReservation,
 } from "./components/side-panel-layout.ts";
-import { loadSessionBaseline, type SidePanelSession } from "./side-panel-persistence.ts";
+import { loadSessionBaseline, SessionEditHistory, type SidePanelSession } from "./side-panel-persistence.ts";
 import { type Theme, theme } from "./theme/theme.ts";
 
 export type SidePanelSectionComponent = Component & { dispose?(): void };
@@ -48,6 +48,8 @@ export class SidePanelController {
 	private readonly runGit: GitRunner;
 	private readonly sections = new Map<string, SidePanelSection & { component: SidePanelSectionComponent }>();
 	private panel: SidePanel | undefined;
+	private sessionEdits: SessionEditsSection | undefined;
+	private editHistory = new SessionEditHistory();
 	private handle: OverlayHandle | undefined;
 	private reservation: TranscriptReservation | undefined;
 	private snapshot: ChangesSnapshot | undefined;
@@ -127,11 +129,11 @@ export class SidePanelController {
 				}
 			},
 		});
-		panel.setSections([...this.sections.values()]);
 		this.reservation = reservation;
 		this.panel = panel;
+		this.sessionEdits = new SessionEditsSection();
 		this.handle = ui.showOverlay(panel, createOverlayOptions(getWidth, reservation));
-		ui.requestRender();
+		this.refreshSections();
 		this.requestChanges();
 	}
 
@@ -149,6 +151,7 @@ export class SidePanelController {
 		this.isDiffRequested = false;
 		this.pendingDiffs = [];
 		this.panel = undefined;
+		this.sessionEdits = undefined;
 		this.snapshot = undefined;
 		this.handle?.hide();
 		this.handle = undefined;
@@ -180,9 +183,17 @@ export class SidePanelController {
 
 	/** Restore or capture this session's starting state, then restore the global visibility preference. */
 	beginSession(): void {
-		this.stop();
+		this.endSession();
 		this.baseline = this.loadBaseline();
 		if (this.host.getSettingsManager().getSidePanelEnabled()) this.mountPanel();
+	}
+
+	/** Hide the old session's snapshot and invalidate any baseline still being captured. */
+	endSession(): void {
+		this.stop();
+		this.sessionGeneration++;
+		this.baseline = undefined;
+		this.editHistory = new SessionEditHistory();
 	}
 
 	private loadBaseline(): Promise<SessionBaseline> {
@@ -222,7 +233,9 @@ export class SidePanelController {
 	/** A closed panel renders nothing, so a section change only needs a render while it is open. */
 	private refreshSections(): void {
 		if (!this.panel) return;
-		this.panel.setSections([...this.sections.values()]);
+		const sections = [...this.sections.values()];
+		if (this.sessionEdits) sections.push({ key: "\0session-edits", order: 0, component: this.sessionEdits });
+		this.panel.setSections(sections);
 		this.host.ui.requestRender();
 	}
 
@@ -258,8 +271,14 @@ export class SidePanelController {
 		this.step = { kind: "changes", abort: load };
 		// A panel opened before the baseline is captured waits for it.
 		this.baseline ??= this.loadBaseline();
-		const baseline = await this.baseline;
-		const snapshot = load.signal.aborted ? undefined : await loadChanges(baseline, load.signal, this.runGit);
+		const baseline = this.baseline;
+		const edits = await this.editHistory.update(this.host.getSessionManager(), load.signal);
+		if (!load.signal.aborted && this.panel === panel) {
+			this.sessionEdits?.setEdits(edits);
+			this.host.ui.requestRender();
+		}
+		const saved = await waitForBaseline(baseline, load.signal);
+		const snapshot = saved && !load.signal.aborted ? await loadChanges(saved, load.signal, this.runGit) : undefined;
 		if (this.step?.abort === load) this.step = undefined;
 		// close() aborted this load, or the panel was closed and opened again: drop the result.
 		if (snapshot === undefined || load.signal.aborted || this.panel !== panel) return;
@@ -290,6 +309,28 @@ export class SidePanelController {
 		panel.setDiff(file.path, diff);
 		this.host.ui.requestRender();
 	}
+}
+
+// Baseline capture belongs to the session, not to a panel refresh. Stop waiting on close without stopping capture.
+function waitForBaseline(
+	baseline: Promise<SessionBaseline>,
+	signal: AbortSignal,
+): Promise<SessionBaseline | undefined> {
+	if (signal.aborted) return Promise.resolve(undefined);
+	return new Promise((resolve, reject) => {
+		const onAbort = () => resolve(undefined);
+		signal.addEventListener("abort", onAbort, { once: true });
+		void baseline.then(
+			(saved) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(saved);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
 }
 
 /** Top-right overlay over the transcript area only, which keeps the input box focused. */

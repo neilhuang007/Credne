@@ -3,13 +3,15 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WORKER_FILE_CHANGE_ENTRY } from "../src/core/compaction/transcript-cleaner.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 import { loadChanges, loadFileDiff } from "../src/modes/interactive/components/git-changes.ts";
 import type { GitOutput, GitRunner } from "../src/modes/interactive/components/git-runner.ts";
 import { emptyTreeId } from "../src/modes/interactive/components/session-baseline.ts";
-import { loadSessionBaseline } from "../src/modes/interactive/side-panel-persistence.ts";
+import { loadSessionBaseline, SessionEditHistory } from "../src/modes/interactive/side-panel-persistence.ts";
 
 const directories: string[] = [];
 const baselineId = "a".repeat(40);
@@ -190,6 +192,112 @@ describe("saved session diff baselines", () => {
 	});
 });
 
+function addRecordedWrite(session: SessionManager, path: string, isError = false): void {
+	const tool = fauxToolCall("write", { path, content: "unused" }, { id: "reused-call" });
+	session.appendMessage(fauxAssistantMessage(tool));
+	session.appendMessage({
+		role: "toolResult",
+		toolCallId: tool.id,
+		toolName: tool.name,
+		content: [],
+		isError,
+		timestamp: 0,
+	});
+}
+
+describe("saved session edit paths", () => {
+	it("recovers completed writes and worker edits from disk across branches without opening the named files", async () => {
+		const root = directory();
+		const session = SessionManager.create(root, directory());
+		const branchRoot = session.appendMessage({ role: "user", content: "Make edits", timestamp: 0 });
+		addRecordedWrite(session, "first-branch.txt");
+		session.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, {
+			workerId: "worker-1",
+			path: join(root, "interrupted.txt"),
+		});
+		session.branch(branchRoot);
+		addRecordedWrite(session, "failed.txt", true);
+		const completed = join(root, "worker-report.txt");
+		session.appendCustomMessageEntry("planning-result", "Worker report", true, {
+			result: { workerId: "worker-2", editedFiles: [{ path: completed, ranges: [] }] },
+		});
+		const delegation = fauxToolCall("subagent", { agent: "worker", task: "Edit worker-failed.txt" });
+		session.appendMessage(fauxAssistantMessage(delegation));
+		session.appendMessage({
+			role: "toolResult",
+			toolCallId: delegation.id,
+			toolName: delegation.name,
+			content: [],
+			isError: true,
+			timestamp: 0,
+			details: {
+				results: [
+					{ workerId: "worker-failed", editedFiles: [{ path: join(root, "worker-failed.txt"), ranges: [] }] },
+				],
+			},
+		});
+		session.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: "worker-2", path: completed });
+		session.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: "worker-3", path: "not-absolute.txt" });
+
+		const reopened = SessionManager.open(session.getSessionFile()!);
+		const history = new SessionEditHistory();
+		const signal = new AbortController().signal;
+		const getEntries = vi.spyOn(reopened, "getEntries");
+		expect(await history.update(reopened, signal)).toEqual({
+			paths: ["first-branch.txt", "interrupted.txt", "worker-report.txt", "worker-failed.txt"],
+			hasMore: false,
+		});
+		reopened.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: "worker-4", path: join(root, "continued.txt") });
+		expect((await history.update(reopened, signal)).paths).toEqual([
+			"first-branch.txt",
+			"interrupted.txt",
+			"worker-report.txt",
+			"worker-failed.txt",
+			"continued.txt",
+		]);
+		expect(getEntries).not.toHaveBeenCalled();
+	});
+
+	it("does not attribute copied writes to a fork in another working directory", async () => {
+		const source = SessionManager.create(directory(), directory());
+		addConversation(source);
+		addRecordedWrite(source, "copied.txt");
+		const target = directory();
+		const fork = SessionManager.forkFrom(source.getSessionFile()!, target, directory());
+		expect(fork.getInheritedEntryCount()).toBe(3);
+		addRecordedWrite(fork, "local.txt");
+
+		const reopened = SessionManager.open(fork.getSessionFile()!);
+		expect(reopened.getCwd()).toBe(target);
+		const history = new SessionEditHistory();
+		expect((await history.update(reopened, new AbortController().signal)).paths).toEqual(["local.txt"]);
+	});
+
+	it("starts attributing a legacy fork at a local marker rather than consulting its parent", async () => {
+		const source = SessionManager.create(directory(), directory());
+		addConversation(source);
+		addRecordedWrite(source, "ambiguous.txt");
+		const fork = SessionManager.forkFrom(source.getSessionFile()!, directory(), directory());
+		const file = fork.getSessionFile()!;
+		writeFileSync(file, readFileSync(file, "utf8").replace(/,"inheritedEntryCount":\d+/, ""));
+		rmSync(source.getSessionFile()!);
+
+		const reopened = SessionManager.open(file);
+		expect(reopened.getInheritedEntryCount()).toBeUndefined();
+		await loadSessionBaseline(reopened, () => true);
+		addRecordedWrite(reopened, "new.txt");
+		const resumed = SessionManager.open(file);
+		await loadSessionBaseline(resumed, () => true);
+		const history = new SessionEditHistory();
+		expect((await history.update(resumed, new AbortController().signal)).paths).toEqual(["new.txt"]);
+		expect(
+			resumed
+				.getEntries()
+				.filter((entry) => entry.type === "custom" && entry.customType === "side-panel-edit-origin"),
+		).toHaveLength(1);
+	});
+});
+
 describe("global side panel settings", () => {
 	it("defaults to disabled with an automatic width", () => {
 		const settings = SettingsManager.inMemory();
@@ -257,13 +365,15 @@ describe.skipIf(!gitAvailable)("saved diff baselines with real git", () => {
 		expect(git(root, "write-tree")).toBe(index);
 		expect(git(root, "stash", "list")).toBe("");
 		writeFileSync(join(root, "tracked.txt"), "initial\nBEFORE\nAFTER\n");
+		writeFileSync(join(root, "worker-added.txt"), "new untracked content\n");
 		git(root, "gc", "--prune=now");
 		const resumed = SessionManager.open(session.getSessionFile()!);
 		const restored = await loadSessionBaseline(resumed, () => true);
 		expect(restored).toEqual(baseline);
 		const snapshot = await loadChanges(restored, new AbortController().signal);
 		if (snapshot?.status !== "ready") throw new Error("Expected ready changes");
-		expect(snapshot.files.map((file) => file.path)).toEqual(["tracked.txt"]);
+		expect(snapshot.files.map((file) => file.path)).toEqual(["tracked.txt", "worker-added.txt"]);
+		expect(snapshot.files[1]?.isUntracked).toBe(true);
 		const diff = await loadFileDiff(snapshot, snapshot.files[0]!, new AbortController().signal);
 		if (diff?.status !== "ready") throw new Error("Expected ready diff");
 		expect(diff.rows.filter((row) => row.kind === "added").map((row) => row.text)).toEqual(["AFTER"]);

@@ -23,12 +23,11 @@ import {
 	openSync,
 	readdirSync,
 	readSync,
-	type Stats,
 	statSync,
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
-import { basename, join, resolve } from "path";
+import { join, resolve } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
@@ -49,6 +48,8 @@ export interface SessionHeader {
 	timestamp: string;
 	cwd: string;
 	parentSession?: string;
+	/** Number of initial non-header entries copied from another session. Older forks omit it. */
+	inheritedEntryCount?: number;
 }
 
 export interface NewSessionOptions {
@@ -262,7 +263,9 @@ export type ReadonlySessionManager = Pick<
 	| "buildContextEntries"
 	| "buildSessionProjection"
 	| "getHeader"
+	| "getInheritedEntryCount"
 	| "getEntries"
+	| "createEntryReader"
 	| "getTree"
 	| "getSessionName"
 >;
@@ -811,10 +814,12 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
-	fileStats?: Stats,
-): Promise<SessionInfo | null> {
+	resolvedCwd?: string,
+): Promise<{ info: SessionInfo; mtime: number } | null> {
 	try {
-		const stats = fileStats ?? (await stat(filePath));
+		const stats = await stat(filePath);
+		signal?.throwIfAborted();
+		if (!stats.isFile()) return null;
 		let header: SessionHeader | null = null;
 		let messageCount = 0;
 		let firstMessage = "";
@@ -823,18 +828,21 @@ async function buildSessionInfo(
 		let lastActivityTime: number | undefined;
 
 		// No signal for the stream: leaving the loop early stops readline from listening for the stream's
-		// errors, so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
-		// checks the signal instead, and the stream is destroyed when reading stops, closing its file.
+		// errors, so a later abort would destroy it with an 'error' no listener handles (#11956).
+		// Close readline on abort and let the finally block close the file without emitting an error.
 		const stream = createReadStream(filePath, { encoding: "utf8" });
+		const rl = createInterface({ input: stream, crlfDelay: Infinity });
+		const onAbort = () => rl.close();
+		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			const rl = createInterface({ input: stream, crlfDelay: Infinity });
 			for await (const line of rl) {
 				signal?.throwIfAborted();
 				const entry = parseSessionEntryLine(line);
 				if (!entry) continue;
 
 				if (!header) {
-					if (entry.type !== "session") return null;
+					if (entry.type !== "session" || typeof (entry as { id?: unknown }).id !== "string") return null;
+					if (resolvedCwd && !sessionCwdMatches(getSessionHeaderCwd(entry), resolvedCwd)) return null;
 					header = entry;
 					continue;
 				}
@@ -865,6 +873,7 @@ async function buildSessionInfo(
 				}
 			}
 		} finally {
+			signal?.removeEventListener("abort", onAbort);
 			stream.destroy();
 		}
 		// An abort while readline waited for the end of the file, after the last line.
@@ -883,16 +892,19 @@ async function buildSessionInfo(
 					: stats.mtime;
 
 		return {
-			path: filePath,
-			id: header.id,
-			cwd,
-			name,
-			parentSessionPath,
-			created: new Date(header.timestamp),
-			modified,
-			messageCount,
-			firstMessage: firstMessage || "(no messages)",
-			allMessagesText: allMessages.join(" "),
+			mtime: stats.mtimeMs,
+			info: {
+				path: filePath,
+				id: header.id,
+				cwd,
+				name,
+				parentSessionPath,
+				created: new Date(header.timestamp),
+				modified,
+				messageCount,
+				firstMessage: firstMessage || "(no messages)",
+				allMessagesText: allMessages.join(" "),
+			},
 		};
 	} catch {
 		signal?.throwIfAborted();
@@ -902,93 +914,139 @@ async function buildSessionInfo(
 
 export type SessionListProgress = (
 	loaded: number,
+	/** Number of files discovered so far; may grow while scanning project directories. */
 	total: number,
 	/** Sessions loaded so far, sorted by activity. Present on periodic updates. */
 	partialSessions?: readonly SessionInfo[],
 ) => void;
 
 const MAX_CONCURRENT_SESSION_INFO_LOADS = 10;
-const MAX_CONCURRENT_SESSION_DISCOVERY_LOADS = 64;
+const MAX_CONCURRENT_SESSION_DIRECTORY_READS = 8;
 const CURRENT_SESSION_LIST_PUBLISH_INTERVAL = 10;
 const ALL_SESSION_LIST_PUBLISH_INTERVAL = 100;
 
-interface SessionFileCandidate {
-	path: string;
-	stats?: Stats;
+interface SessionFileBatch {
+	dir: string;
+	dirIndex: number;
+	filenames: string[];
 }
 
-async function mapWithConcurrency<T, R>(
-	items: T[],
-	limit: number,
-	map: (item: T, index: number) => Promise<R>,
-	signal?: AbortSignal,
-): Promise<R[]> {
-	const results = new Array<R>(items.length);
-	let nextIndex = 0;
-	const worker = async (): Promise<void> => {
-		while (nextIndex < items.length) {
-			signal?.throwIfAborted();
-			const index = nextIndex++;
-			results[index] = await map(items[index]!, index);
-		}
+async function readSessionFileBatch(dir: string, dirIndex: number, signal?: AbortSignal): Promise<SessionFileBatch> {
+	try {
+		const entries = await readdir(dir);
+		if (signal?.aborted) return { dir, dirIndex, filenames: [] };
+		const filenames = entries.filter((name) => name.endsWith(".jsonl"));
+		filenames.sort((a, b) => b.localeCompare(a));
+		return { dir, dirIndex, filenames };
+	} catch {
+		return { dir, dirIndex, filenames: [] };
+	}
+}
+
+/** Keep only a bounded window of discovered directories waiting for a transcript reader. */
+async function* discoverSessionFileBatches(dirs: string[], signal?: AbortSignal): AsyncGenerator<SessionFileBatch> {
+	const ready: SessionFileBatch[] = [];
+	let nextDir = 0;
+	let changed = Promise.withResolvers<void>();
+	const startRead = () => {
+		const dirIndex = nextDir++;
+		void readSessionFileBatch(dirs[dirIndex]!, dirIndex, signal).then((batch) => {
+			if (signal?.aborted) return;
+			ready.push(batch);
+			changed.resolve();
+		});
 	};
-	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
-	return results;
+
+	signal?.throwIfAborted();
+	for (let i = 0; i < Math.min(MAX_CONCURRENT_SESSION_DIRECTORY_READS, dirs.length); i++) startRead();
+	for (let remaining = dirs.length; remaining > 0; remaining--) {
+		signal?.throwIfAborted();
+		if (ready.length === 0) {
+			changed = Promise.withResolvers<void>();
+			const onAbort = () => changed.resolve();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				await changed.promise;
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+			}
+		}
+		signal?.throwIfAborted();
+		const batch = ready.shift()!;
+		if (nextDir < dirs.length) startRead();
+		yield batch;
+	}
 }
 
-function sortSessionInfos(sessions: SessionInfo[]): SessionInfo[] {
-	return sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+interface ListedSession {
+	info: SessionInfo;
+	mtime: number;
+	dirIndex: number;
+	filename: string;
 }
 
-function buildSessionInfosWithConcurrency(
-	files: SessionFileCandidate[],
-	onLoaded: (info: SessionInfo | null, index: number) => void,
-	signal?: AbortSignal,
-): Promise<(SessionInfo | null)[]> {
-	return mapWithConcurrency(
-		files,
-		MAX_CONCURRENT_SESSION_INFO_LOADS,
-		async (file, index) => {
-			const info = await buildSessionInfo(file.path, signal, file.stats);
-			onLoaded(info, index);
-			return info;
-		},
-		signal,
-	);
+function sortedSessionInfos(sessions: ListedSession[], scope: "directory" | "all"): SessionInfo[] {
+	return sessions
+		.sort(
+			(a, b) =>
+				b.info.modified.getTime() - a.info.modified.getTime() ||
+				(scope === "all" ? b.mtime - a.mtime : 0) ||
+				b.filename.localeCompare(a.filename) ||
+				a.dirIndex - b.dirIndex,
+		)
+		.map(({ info }) => info);
 }
 
-async function listSessionsFromDir(
-	dir: string,
+async function listSessionInfos(
+	dirs: string[],
+	scope: "directory" | "all",
 	onProgress?: SessionListProgress,
 	signal?: AbortSignal,
+	resolvedCwd?: string,
 ): Promise<SessionInfo[]> {
-	signal?.throwIfAborted();
-	if (!existsSync(dir)) return [];
+	const sessions: ListedSession[] = [];
+	const publishInterval = scope === "all" ? ALL_SESSION_LIST_PUBLISH_INTERVAL : CURRENT_SESSION_LIST_PUBLISH_INTERVAL;
+	let total = 0;
+	let loaded = 0;
+	async function* discoverFiles() {
+		for await (const { dir, dirIndex, filenames } of discoverSessionFileBatches(dirs, signal)) {
+			total += filenames.length;
+			for (const filename of filenames) yield { path: join(dir, filename), dirIndex, filename };
+		}
+	}
+	const files = discoverFiles();
+	const worker = async () => {
+		while (true) {
+			signal?.throwIfAborted();
+			const file = await files.next();
+			if (file.done) return;
+			signal?.throwIfAborted();
+			const { path, dirIndex, filename } = file.value;
+			const result = await buildSessionInfo(path, signal, resolvedCwd);
+			signal?.throwIfAborted();
+			if (result) sessions.push({ ...result, dirIndex, filename });
+			loaded++;
+			// Fill the first viewport as rows finish, then batch updates when the list is larger.
+			const publish =
+				(result && sessions.length <= MAX_CONCURRENT_SESSION_INFO_LOADS) || loaded % publishInterval === 0;
+			onProgress?.(loaded, total, publish ? sortedSessionInfos(sessions, scope) : undefined);
+		}
+	};
 
 	try {
-		const dirEntries = await readdir(dir);
-		const files = dirEntries
-			.filter((file) => file.endsWith(".jsonl"))
-			.sort((a, b) => b.localeCompare(a))
-			.map((file) => ({ path: join(dir, file) }));
-		const total = files.length;
-		const partialSessions: SessionInfo[] = [];
-		let loaded = 0;
-		const results = await buildSessionInfosWithConcurrency(
-			files,
-			(info) => {
-				loaded++;
-				if (info) partialSessions.push(info);
-				const publishPartial =
-					loaded === 1 || loaded % CURRENT_SESSION_LIST_PUBLISH_INTERVAL === 0 || loaded === files.length;
-				onProgress?.(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
-			},
-			signal,
-		);
-		return results.filter((info): info is SessionInfo => info !== null);
+		signal?.throwIfAborted();
+		if (dirs.length === 0) return [];
+		await Promise.all(Array.from({ length: MAX_CONCURRENT_SESSION_INFO_LOADS }, () => worker()));
+		signal?.throwIfAborted();
+		const result = sortedSessionInfos(sessions, scope);
+		if (loaded > 0) onProgress?.(loaded, total, result);
+		signal?.throwIfAborted();
+		return result;
 	} catch {
 		signal?.throwIfAborted();
 		return [];
+	} finally {
+		await files.return(undefined).catch(() => {});
 	}
 }
 
@@ -1086,6 +1144,7 @@ export class SessionManager {
 			timestamp,
 			cwd: this.cwd,
 			parentSession: options?.parentSession,
+			inheritedEntryCount: options?.parentSession === undefined ? undefined : 0,
 		};
 		this.fileEntries = [header];
 		this.byId.clear();
@@ -1551,6 +1610,17 @@ export class SessionManager {
 		return h ? (h as SessionHeader) : null;
 	}
 
+	/** Count the copied prefix, or return undefined when the saved header cannot identify it. */
+	getInheritedEntryCount(): number | undefined {
+		const header = this.getHeader();
+		const count = header?.inheritedEntryCount;
+		if (count === undefined && !header?.parentSession) return 0;
+		// The session header comes from disk. Reject malformed and out-of-range prefix lengths.
+		return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 && count <= this.byId.size
+			? count
+			: undefined;
+	}
+
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
 	getEntryCount(): number {
 		return this.byId.size;
@@ -1563,6 +1633,19 @@ export class SessionManager {
 	 */
 	getEntries(): SessionEntry[] {
 		return this.fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	}
+
+	/** Read the loaded session's entries in write order, including later appends, without copying the transcript. */
+	createEntryReader(): () => SessionEntry | undefined {
+		const entries = this.fileEntries;
+		let index = 0;
+		return () => {
+			while (index < entries.length) {
+				const entry = entries[index++]!;
+				if (entry.type !== "session") return entry;
+			}
+			return undefined;
+		};
 	}
 
 	/**
@@ -1716,15 +1799,6 @@ export class SessionManager {
 		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
 		const newSessionFile = join(this.getSessionDir(), `${fileTimestamp}_${newSessionId}.jsonl`);
 
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: newSessionId,
-			timestamp,
-			cwd: this.cwd,
-			parentSession: this.persist ? previousSessionFile : undefined,
-		};
-
 		// Collect labels for entries in the path
 		const pathEntryIds = new Set(pathWithoutLabels.map((e) => e.id));
 		const labelsToWrite: Array<{ targetId: string; label: string; timestamp: string }> = [];
@@ -1733,6 +1807,16 @@ export class SessionManager {
 				labelsToWrite.push({ targetId, label, timestamp: this.labelTimestampsById.get(targetId)! });
 			}
 		}
+
+		const header: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: newSessionId,
+			timestamp,
+			cwd: this.cwd,
+			parentSession: this.persist ? previousSessionFile : undefined,
+			inheritedEntryCount: pathWithoutLabels.length + labelsToWrite.length,
+		};
 
 		if (this.persist) {
 			// Build label entries
@@ -1896,6 +1980,7 @@ export class SessionManager {
 			timestamp,
 			cwd: resolvedTargetCwd,
 			parentSession: resolvedSourcePath,
+			inheritedEntryCount: sourceEntries.reduce((count, entry) => count + Number(entry.type !== "session"), 0),
 		};
 		// Write the header and all non-header entries through one fd. Reopening the file per entry
 		// is slow where open/close is expensive (e.g. filesystem security monitors).
@@ -1954,13 +2039,7 @@ export class SessionManager {
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
-		const resolvedCwd = resolvePath(cwd);
-		const includeSession = (session: SessionInfo) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
-		const progress: SessionListProgress | undefined = onProgress
-			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
-			: undefined;
-		const sessions = (await listSessionsFromDir(dir, progress, signal)).filter(includeSession);
-		return sortSessionInfos(sessions);
+		return listSessionInfos([dir], "directory", onProgress, signal, filterCwd ? resolvePath(cwd) : undefined);
 	}
 
 	/**
@@ -1992,68 +2071,17 @@ export class SessionManager {
 				: (onProgressOrSignal ?? signal);
 		abortSignal?.throwIfAborted();
 		if (customSessionDir) {
-			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal));
+			return listSessionInfos([customSessionDir], "directory", progress, abortSignal);
 		}
 
 		const sessionsDir = getSessionsDir();
 
 		try {
-			if (!existsSync(sessionsDir)) return [];
 			const entries = await readdir(sessionsDir, { withFileTypes: true });
 			const dirs = entries
 				.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
 				.map((entry) => join(sessionsDir, entry.name));
-
-			const dirFiles = await mapWithConcurrency(
-				dirs,
-				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
-				async (dir) => {
-					try {
-						return (await readdir(dir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(dir, file));
-					} catch {
-						return [];
-					}
-				},
-				abortSignal,
-			);
-			const allFiles = dirFiles.flat();
-			const candidates = await mapWithConcurrency(
-				allFiles,
-				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
-				async (path): Promise<SessionFileCandidate> => {
-					try {
-						return { path, stats: await stat(path) };
-					} catch {
-						return { path };
-					}
-				},
-				abortSignal,
-			);
-			candidates.sort(
-				(a, b) =>
-					(b.stats?.mtimeMs ?? Number.NEGATIVE_INFINITY) - (a.stats?.mtimeMs ?? Number.NEGATIVE_INFINITY) ||
-					basename(b.path).localeCompare(basename(a.path)),
-			);
-
-			const totalFiles = candidates.length;
-			let loaded = 0;
-			let firstCandidateLoaded = false;
-			const partialSessions: SessionInfo[] = [];
-			const results = await buildSessionInfosWithConcurrency(
-				candidates,
-				(info, index) => {
-					loaded++;
-					if (index === 0) firstCandidateLoaded = true;
-					if (info) partialSessions.push(info);
-					const publishPartial =
-						firstCandidateLoaded &&
-						(index === 0 || loaded % ALL_SESSION_LIST_PUBLISH_INTERVAL === 0 || loaded === totalFiles);
-					progress?.(loaded, totalFiles, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
-				},
-				abortSignal,
-			);
-
-			return sortSessionInfos(results.filter((info): info is SessionInfo => info !== null));
+			return await listSessionInfos(dirs, "all", progress, abortSignal);
 		} catch {
 			abortSignal?.throwIfAborted();
 			return [];

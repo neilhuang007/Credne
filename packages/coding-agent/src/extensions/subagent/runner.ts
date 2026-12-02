@@ -6,11 +6,12 @@ import * as path from "node:path";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { type Api, type AssistantMessage, type Message, type Model, type Usage, uuidv7 } from "@earendil-works/pi-ai";
 import { ToolCallArgumentsStream } from "@earendil-works/pi-ai/utils/streaming-json";
+import lockfile from "proper-lockfile";
 import { Value } from "typebox/value";
 import { APP_NAME, getRuntimePackageDir, isBunBinary, USES_BROKER_AUTH } from "../../config.ts";
-import { collectEditedFiles, type EditedFile } from "../../core/compaction/transcript-cleaner.ts";
+import { collectEditedFiles, type EditedFile, editToolPath } from "../../core/compaction/transcript-cleaner.ts";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "../../core/session-manager.ts";
-import { withFileMutationQueue } from "../../core/tools/file-mutation-queue.ts";
+import { resolveToCwd } from "../../core/tools/path-utils.ts";
 import { createUsageTotals, type UsageTotals } from "../../core/usage-totals.ts";
 import type { JsonAgentSessionEvent } from "../../modes/json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "../../modes/rpc/jsonl.ts";
@@ -115,15 +116,23 @@ export interface WorkerSession {
 		signal: AbortSignal | undefined,
 		onUpdate: OnUpdateCallback | undefined,
 		makeDetails: (results: SingleResult[]) => SubagentDetails,
+		onPromptAccepted?: () => void,
 	): Promise<SingleResult>;
 	send(message: string, mode: "steer" | "followUp"): Promise<boolean>;
 	setModel(model: Model<Api>, thinkingLevel: ThinkingLevel): Promise<void>;
 	dispose(): Promise<void>;
 }
 
+interface WorkerStorage {
+	directory: string;
+	inheritedContext: boolean;
+	usage?: UsageTotals;
+}
+
 interface ActiveRun {
 	result: SingleResult;
 	toolArguments: Map<number, ToolCallArgumentsStream>;
+	pendingFileChanges?: Map<string, string>;
 	/** Set while siblings wait for this run's first request to make its prefix readable. */
 	releaseWarmup?: ReleaseWarmup;
 	cacheKey?: string;
@@ -135,6 +144,7 @@ interface ActiveRun {
 	deliveries: number;
 	resolve: (result: SingleResult) => void;
 	update: () => void;
+	onPromptAccepted?: () => void;
 	cleanup: () => void;
 }
 
@@ -164,16 +174,18 @@ export function emptyUsage(): UsageStats {
 /** Sums the usage of several runs. Context size and first request rate belong to one run and are left out. */
 export function aggregateUsage(results: SingleResult[]): UsageStats {
 	const total = emptyUsage();
-	for (const { usage } of results) {
-		total.input += usage.input;
-		total.output += usage.output;
-		total.cacheRead += usage.cacheRead;
-		total.cacheWrite += usage.cacheWrite;
-		total.cost += usage.cost;
-		total.turns += usage.turns;
-	}
-	total.cacheHitRate = cacheHitRate(total);
+	for (const { usage } of results) addRunUsage(total, usage);
 	return total;
+}
+
+export function addRunUsage(total: UsageStats, usage: UsageStats): void {
+	total.input += usage.input;
+	total.output += usage.output;
+	total.cacheRead += usage.cacheRead;
+	total.cacheWrite += usage.cacheWrite;
+	total.cost += usage.cost;
+	total.turns += usage.turns;
+	total.cacheHitRate = cacheHitRate(total);
 }
 
 /**
@@ -184,10 +196,25 @@ export function cacheHitRate(usage: { input: number; cacheRead: number; cacheWri
 	return promptTokens > 0 ? usage.cacheRead / promptTokens : 0;
 }
 
+/** Prepares the private RPC inputs before a durable worker can be registered by its parent. */
+export function prepareWorkerStorage(directory: string, defaults: DispatchDefaults, resolved: ResolvedAgent): void {
+	if (!resolved.agent) return;
+	const files = newWorkerFiles(directory, defaults, resolved.agent, resolved.cwd);
+	fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
+	fs.mkdirSync(directory, { mode: 0o700 });
+	try {
+		for (const [file, content] of files) {
+			fs.writeFileSync(file, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+		}
+	} catch (error) {
+		fs.rmSync(directory, { recursive: true, force: true });
+		throw error;
+	}
+}
+
 /**
- * Creates an isolated worker whose private process and session survive between runs. Of the workers
- * that share `warmup` and a system prompt, one sends its first request alone and the rest wait, up to
- * a cap, until its prefix is readable.
+ * Creates an isolated worker. Its private session survives between runs; durable workers also
+ * reopen it after the process exits. Siblings sharing a cold prefix wait for one to warm it.
  */
 export function createWorkerSession(
 	defaults: DispatchDefaults,
@@ -196,8 +223,10 @@ export function createWorkerSession(
 	channel: WorkerChannel,
 	warmup: PrefixWarmup,
 	onUsage?: OnUsageCallback,
+	storage?: WorkerStorage,
+	onFileChange?: (absolutePath: string) => void,
 ): WorkerSession {
-	return new ProcessWorker(defaults, resolved, agentName, channel, warmup, onUsage);
+	return new ProcessWorker(defaults, resolved, agentName, channel, warmup, onUsage, storage, onFileChange);
 }
 
 /** Runs one disposable worker while preserving the existing single invocation API. */
@@ -230,6 +259,9 @@ export async function runSingleAgent(
 	}
 }
 
+const idleGraceMs = 30_000;
+const maxStderrChars = 64 * 1024;
+
 class ProcessWorker implements WorkerSession {
 	private defaults: DispatchDefaults;
 	private resolved: ResolvedAgent;
@@ -237,22 +269,28 @@ class ProcessWorker implements WorkerSession {
 	private channel: WorkerChannel;
 	private warmup: PrefixWarmup;
 	private onUsage?: OnUsageCallback;
-	private lifetimeUsage = createUsageTotals();
+	private onFileChange?: (absolutePath: string) => void;
+	private lifetimeUsage: UsageTotals;
+	private storage?: WorkerStorage;
+	private unlockSession?: () => Promise<void>;
 	private process?: ChildProcess;
 	private processClosed = true;
 	private tempDir?: string;
 	private initialization?: Promise<void>;
 	private disposal?: Promise<void>;
+	private releasing?: Promise<void>;
+	private idleTimer?: ReturnType<typeof setTimeout>;
+	private closing = false;
 	private disposed = false;
 	private failure?: Error;
 	private active?: ActiveRun;
 	private starting = false;
+	private changingModel = false;
 	private sequence = 0;
 	private pending = new Map<string, PendingRequest>();
 	private stopReading?: () => void;
 	private stderr = "";
 	private closed?: Promise<void>;
-	private resolveClosed?: () => void;
 	private delivery: Promise<unknown> = Promise.resolve();
 
 	constructor(
@@ -262,6 +300,8 @@ class ProcessWorker implements WorkerSession {
 		channel: WorkerChannel,
 		warmup: PrefixWarmup,
 		onUsage?: OnUsageCallback,
+		storage?: WorkerStorage,
+		onFileChange?: (absolutePath: string) => void,
 	) {
 		this.defaults = defaults;
 		this.resolved = resolved;
@@ -269,6 +309,9 @@ class ProcessWorker implements WorkerSession {
 		this.channel = channel;
 		this.warmup = warmup;
 		this.onUsage = onUsage;
+		this.storage = storage;
+		this.onFileChange = onFileChange;
+		this.lifetimeUsage = storage?.usage ? { ...storage.usage } : createUsageTotals();
 	}
 
 	async run(
@@ -277,22 +320,27 @@ class ProcessWorker implements WorkerSession {
 		signal: AbortSignal | undefined,
 		onUpdate: OnUpdateCallback | undefined,
 		makeDetails: (results: SingleResult[]) => SubagentDetails,
+		onPromptAccepted?: () => void,
 	): Promise<SingleResult> {
 		const result = this.createResult(task, step);
 		if (this.starting || this.active) throw new Error("Worker already has an active run");
+		if (this.changingModel) throw new Error("Wait until the worker's model has changed before continuing");
 		if (signal?.aborted)
 			return { ...result, status: "aborted", errorMessage: "Subagent was aborted before starting" };
 		this.starting = true;
+		clearTimeout(this.idleTimer);
 		try {
 			await this.ensureStarted();
 		} catch (error) {
 			// Transport failure retains admission until the child has actually closed.
-			if (this.failure && !this.processClosed) await this.closed;
+			if (this.failure) await this.closed;
+			if (this.storage && !this.process) this.initialization = undefined;
 			return { ...result, status: "failed", errorMessage: errorText(error) };
 		} finally {
 			this.starting = false;
 		}
 		if (signal?.aborted || this.disposed) {
+			this.scheduleIdleRelease();
 			return signal?.aborted
 				? { ...result, status: "aborted", errorMessage: "Subagent was aborted before starting" }
 				: { ...result, status: "failed", errorMessage: "Worker was disposed" };
@@ -304,12 +352,14 @@ class ProcessWorker implements WorkerSession {
 		const active: ActiveRun = {
 			result,
 			toolArguments: new Map(),
+			pendingFileChanges: this.onFileChange ? new Map() : undefined,
 			warmupController: new AbortController(),
 			accepting: true,
 			aborted: false,
 			settled: false,
 			deliveries: 0,
 			resolve: completed.resolve,
+			onPromptAccepted,
 			update: () =>
 				onUpdate?.({
 					content: [{ type: "text", text: getFinalOutput(result.messages) || "(running...)" }],
@@ -323,8 +373,10 @@ class ProcessWorker implements WorkerSession {
 		void this.command({ type: "prompt", message: task })
 			.then((response) => {
 				if (this.active !== active) return;
-				if (response.success && response.command === "prompt" && response.data.disposition === "handled")
+				if (response.success && response.command === "prompt" && response.data.disposition === "handled") {
+					active.onPromptAccepted?.();
 					this.finish("completed");
+				}
 			})
 			.catch((error: unknown) => {
 				if (this.active === active) this.finish("failed", errorText(error));
@@ -333,7 +385,7 @@ class ProcessWorker implements WorkerSession {
 	}
 
 	async send(message: string, mode: "steer" | "followUp"): Promise<boolean> {
-		if (this.starting) await this.initialization?.catch(() => {});
+		if (this.starting) await this.ensureStarted().catch(() => {});
 		const active = this.active;
 		if (!active?.accepting || this.failure || this.disposed) return false;
 		active.deliveries++;
@@ -361,21 +413,32 @@ class ProcessWorker implements WorkerSession {
 
 	async setModel(model: Model<Api>, thinkingLevel: ThinkingLevel): Promise<void> {
 		if (this.starting || this.active) throw new Error("Interrupt the worker and wait before changing its model");
+		if (this.changingModel) throw new Error("Wait until the worker's model has changed before changing it again");
 		if (this.disposed) throw new Error("Worker was disposed");
-		if (this.initialization) {
-			await this.ensureStarted();
-			await this.command({ type: "set_model", provider: model.provider, modelId: model.id });
-			this.defaults.model = `${model.provider}/${model.id}`;
-			try {
-				await this.command({ type: "set_thinking_level", level: thinkingLevel });
-			} catch (error) {
-				const state = await this.command({ type: "get_state" }).catch(() => undefined);
-				if (state?.success && state.command === "get_state") this.defaults.thinkingLevel = state.data.thinkingLevel;
-				throw error;
+		this.changingModel = true;
+		clearTimeout(this.idleTimer);
+		try {
+			if (this.releasing) await this.releasing;
+			if (this.disposed) throw new Error("Worker was disposed");
+			if (this.initialization) {
+				await this.ensureStarted();
+				await this.command({ type: "set_model", provider: model.provider, modelId: model.id });
+				this.defaults.model = `${model.provider}/${model.id}`;
+				try {
+					await this.command({ type: "set_thinking_level", level: thinkingLevel });
+				} catch (error) {
+					const state = await this.command({ type: "get_state" }).catch(() => undefined);
+					if (state?.success && state.command === "get_state")
+						this.defaults.thinkingLevel = state.data.thinkingLevel;
+					throw error;
+				}
 			}
+			this.defaults.model = `${model.provider}/${model.id}`;
+			this.defaults.thinkingLevel = thinkingLevel;
+		} finally {
+			this.changingModel = false;
+			this.scheduleIdleRelease();
 		}
-		this.defaults.model = `${model.provider}/${model.id}`;
-		this.defaults.thinkingLevel = thinkingLevel;
 	}
 
 	dispose(): Promise<void> {
@@ -403,6 +466,7 @@ class ProcessWorker implements WorkerSession {
 		if (this.disposed) return Promise.reject(new Error("Worker was disposed"));
 		if (this.failure)
 			return Promise.reject(new Error(`Worker process stopped and cannot resume: ${this.failure.message}`));
+		if (this.releasing) return this.releasing.then(() => this.ensureStarted());
 		this.initialization ??= this.start();
 		return this.initialization;
 	}
@@ -412,34 +476,48 @@ class ProcessWorker implements WorkerSession {
 			throw new Error(
 				`Unknown agent: ${this.agentName}. Available agents: ${this.resolved.available.map((agent) => agent.name).join(", ") || "none"}`,
 			);
-		// Agent files are an external declaration boundary; an empty body must not select Pi's main prompt.
-		if (!this.resolved.agent.systemPrompt.trim())
-			throw new Error(`Agent ${this.agentName} has an empty system prompt`);
-		this.tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: uuidv7(),
-			timestamp: new Date().toISOString(),
-			cwd: this.resolved.cwd,
-		};
-		const context = this.defaults.context;
-		// The worker starts with an empty session of its own; it never replays the parent's transcript.
-		const sessionPath = path.join(this.tempDir, "session.jsonl");
-		// The agent prompt goes through a file: prompts can exceed the Windows command line limit.
-		const promptPath = path.join(this.tempDir, "agent-prompt.md");
-		const conversationPath = path.join(this.tempDir, "parent-conversation.md");
-		const files: [string, string][] = [
-			[sessionPath, serializeJsonLine(header)],
-			[promptPath, this.resolved.agent.systemPrompt],
-			...(context.mode === "fresh" ? [] : [[conversationPath, context.conversation] as [string, string]]),
-		];
-		await Promise.all(
-			files.map(([file, content]) =>
-				withFileMutationQueue(file, () => fs.promises.writeFile(file, content, { encoding: "utf8", mode: 0o600 })),
-			),
-		);
-		if (this.disposed) throw new Error("Worker was disposed");
+		const directory = this.storage?.directory ?? (await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-")));
+		const { sessionPath, promptPath, conversationPath } = workerFilePaths(directory);
+		const inheritedContext = this.storage?.inheritedContext ?? this.defaults.context.mode !== "fresh";
+		if (this.storage) {
+			// The CLI creates a fresh session for an absent or empty explicit path; never pass it either here.
+			await Promise.all([
+				checkWorkerFile(sessionPath, "transcript"),
+				checkWorkerFile(promptPath, "agent prompt"),
+				...(inheritedContext ? [checkWorkerFile(conversationPath, "inherited context")] : []),
+			]);
+			this.unlockSession = await lockfile
+				.lock(sessionPath, {
+					onCompromised: (error) => this.fail(new Error(`Worker lost its transcript lock: ${error.message}`)),
+				})
+				.catch((error: unknown) => {
+					throw new Error(`Cannot resume worker: cannot lock transcript at ${sessionPath}: ${errorText(error)}`);
+				});
+		} else {
+			this.tempDir = directory;
+			await Promise.all(
+				newWorkerFiles(directory, this.defaults, this.resolved.agent, this.resolved.cwd).map(([file, content]) =>
+					fs.promises.writeFile(file, content, { encoding: "utf8", mode: 0o600, flag: "wx" }),
+				),
+			);
+		}
+		try {
+			if (this.disposed) throw new Error("Worker was disposed");
+			this.launch(this.resolved.agent, sessionPath, promptPath, inheritedContext ? conversationPath : undefined);
+			await this.command({ type: "get_state" });
+		} catch (error) {
+			if (this.process) this.fail(new Error(errorText(error)));
+			else await this.releaseTranscript();
+			throw error;
+		}
+	}
+
+	private launch(
+		agent: SubagentConfig,
+		sessionPath: string,
+		promptPath: string,
+		conversationPath: string | undefined,
+	): void {
 		const args = [
 			"--mode",
 			"rpc",
@@ -451,8 +529,8 @@ class ProcessWorker implements WorkerSession {
 			`--${WORKER_FLAG}`,
 			"--planning-worker",
 		];
-		args.push("--tools", workerTools(this.resolved.agent.tools).join(","));
-		const model = this.defaults.model ?? this.resolved.agent.model;
+		args.push("--tools", workerTools(agent.tools).join(","));
+		const model = this.defaults.model ?? agent.model;
 		if (model) args.push("--model", model);
 		if (this.defaults.thinkingLevel) args.push("--thinking", this.defaults.thinkingLevel);
 		args.push(...(this.defaults.extraArgs ?? []));
@@ -465,41 +543,42 @@ class ProcessWorker implements WorkerSession {
 			env: {
 				...process.env,
 				PI_SUBAGENT_WORKER_ID: this.channel.id,
-				PI_SUBAGENT_AGENT_NAME: this.resolved.agent.name,
+				PI_SUBAGENT_AGENT_NAME: agent.name,
 				// Fresh workers must not inherit a parent's conversation file through their environment.
-				[WORKER_CONVERSATION_ENV]: context.mode === "fresh" ? undefined : conversationPath,
-				[WORKER_COMPACT_FOCUS_ENV]: this.resolved.agent.compact,
+				[WORKER_CONVERSATION_ENV]: conversationPath,
+				[WORKER_COMPACT_FOCUS_ENV]: agent.compact,
 			},
 		});
 		this.process = child;
 		this.processClosed = false;
-		this.closed = new Promise((resolve) => {
-			this.resolveClosed = resolve;
-		});
+		const closed = Promise.withResolvers<void>();
+		this.closed = closed.promise;
 		this.stopReading = attachJsonlLineReader(child.stdout!, (line) => this.handleLine(line));
 		child.stderr?.on("data", (data: Buffer) => {
 			const text = data.toString();
-			this.stderr += text;
-			if (this.active) this.active.result.stderr += text;
+			this.stderr = (this.stderr + text).slice(-maxStderrChars);
+			if (this.active) this.active.result.stderr = (this.active.result.stderr + text).slice(-maxStderrChars);
 		});
 		child.on("message", (message: unknown) => {
-			void this.handleRequest(message);
+			void this.handleRequest(child, message);
 		});
-		child.once("error", (error) => this.fail(error));
-		child.stdin?.on("error", (error) => this.fail(error));
+		child.once("error", (error) => this.handleTransportError(child, error));
+		child.stdin?.on("error", (error) => this.handleTransportError(child, error));
 		child.once("close", (code, signal) => {
+			clearTimeout(this.idleTimer);
 			this.processClosed = true;
 			if (this.active) {
 				this.active.result.exitCode = code;
 				this.active.result.terminationSignal = signal ?? undefined;
 			}
-			this.fail(
-				this.failure ??
-					new Error(`Subagent exited with code ${code}${signal ? ` (${signal})` : ""}. ${this.stderr}`),
-			);
-			this.resolveClosed?.();
+			if (!this.closing || this.disposed) {
+				this.fail(
+					this.failure ??
+						new Error(`Subagent exited with code ${code}${signal ? ` (${signal})` : ""}. ${this.stderr}`),
+				);
+			}
+			void this.releaseTranscript().then(closed.resolve);
 		});
-		await this.command({ type: "get_state" });
 	}
 
 	private command(command: RpcCommand): Promise<RpcResponse> {
@@ -527,7 +606,7 @@ class ProcessWorker implements WorkerSession {
 				},
 			});
 			stdin.write(serializeJsonLine({ ...command, id }), (error) => {
-				if (error) this.fail(error);
+				if (error && !this.closing && this.process?.stdin === stdin) this.fail(error);
 			});
 		});
 	}
@@ -560,6 +639,11 @@ class ProcessWorker implements WorkerSession {
 			return;
 		}
 		if (!active) return;
+		if (event.type === "tool_execution_end") {
+			// Parallel calls report execution completion before the ordered tool-result messages are ready.
+			this.recordFileChange(active, event);
+			return;
+		}
 		if (event.type === "queue_update") {
 			active.result.pendingSteering = event.steering;
 			active.update();
@@ -585,15 +669,37 @@ class ProcessWorker implements WorkerSession {
 		const message = event.message;
 		if (message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult") return;
 		active.result.messages.push(message);
+		if (message.role === "user" && active.onPromptAccepted) {
+			active.onPromptAccepted();
+			active.onPromptAccepted = undefined;
+		}
 		if (message.role === "assistant") {
 			active.result.streamingMessage = undefined;
 			active.toolArguments.clear();
+			const pending = active.pendingFileChanges;
+			if (pending) {
+				for (const part of message.content) {
+					if (part.type !== "toolCall") continue;
+					const filePath = editToolPath(part.name, part.arguments);
+					if (filePath !== undefined) pending.set(part.id, filePath);
+				}
+			}
 			recordAssistant(active.result, message);
 			this.recordBillableUsage(message.usage);
-		} else if (message.role === "toolResult" && message.usage) {
-			this.recordBillableUsage(message.usage, active);
+		} else if (message.role === "toolResult") {
+			this.recordFileChange(active, message);
+			if (message.usage) this.recordBillableUsage(message.usage, active);
 		}
 		active.update();
+	}
+
+	private recordFileChange(active: ActiveRun, result: { toolCallId: string; isError: boolean }): void {
+		const pending = active.pendingFileChanges;
+		if (!pending) return;
+		const filePath = pending.get(result.toolCallId);
+		if (filePath === undefined) return;
+		pending.delete(result.toolCallId);
+		if (!result.isError) this.onFileChange?.(resolveToCwd(filePath, this.resolved.cwd));
 	}
 
 	private recordBillableUsage(usage: Usage, active?: ActiveRun): void {
@@ -612,7 +718,7 @@ class ProcessWorker implements WorkerSession {
 		active.releaseWarmup = undefined;
 	}
 
-	private async handleRequest(message: unknown): Promise<void> {
+	private async handleRequest(child: ChildProcess, message: unknown): Promise<void> {
 		// Child IPC is a wire boundary; sender identity comes only from this channel.
 		if (!Value.Check(workerEnvelopeSchema, message)) return;
 		try {
@@ -621,9 +727,13 @@ class ProcessWorker implements WorkerSession {
 				request.type === "cache_wait" || request.type === "cache_ready"
 					? await this.handleCacheRequest(request)
 					: await this.channel.request(request);
-			this.reply({ type: "pi_worker_response", id: message.id, success: true, data });
+			if (child.connected) child.send({ type: "pi_worker_response", id: message.id, success: true, data }, () => {});
 		} catch (error) {
-			this.reply({ type: "pi_worker_response", id: message.id, success: false, error: errorText(error) });
+			if (child.connected)
+				child.send(
+					{ type: "pi_worker_response", id: message.id, success: false, error: errorText(error) },
+					() => {},
+				);
 		}
 	}
 
@@ -661,11 +771,6 @@ class ProcessWorker implements WorkerSession {
 			throw new Error("Worker cache wait was aborted");
 		}
 		active.releaseWarmup = release;
-	}
-
-	private reply(message: object): void {
-		if (!this.process?.connected) return;
-		this.process.send?.(message, () => {});
 	}
 
 	private async abortRun(): Promise<void> {
@@ -720,7 +825,12 @@ class ProcessWorker implements WorkerSession {
 		active.result.status = active.aborted ? "aborted" : status;
 		active.result.errorMessage = error ?? active.result.errorMessage;
 		active.result.exitCode = status === "completed" ? 0 : active.result.exitCode;
+		this.scheduleIdleRelease();
 		active.resolve(active.result);
+	}
+
+	private handleTransportError(child: ChildProcess, error: Error): void {
+		if (this.process === child && !this.closing) this.fail(error);
 	}
 
 	private fail(error: Error): void {
@@ -735,20 +845,95 @@ class ProcessWorker implements WorkerSession {
 		this.finish("failed", this.failure.message);
 	}
 
+	private scheduleIdleRelease(): void {
+		if (!this.storage || this.disposed || this.failure || this.processClosed) return;
+		this.idleTimer = setTimeout(() => {
+			this.idleTimer = undefined;
+			this.releasing = this.releaseProcess();
+		}, idleGraceMs).unref();
+	}
+
+	private async releaseProcess(): Promise<void> {
+		await this.closeProcess();
+		this.initialization = undefined;
+		this.stderr = "";
+		this.closing = false;
+		this.releasing = undefined;
+	}
+
+	private async closeProcess(): Promise<void> {
+		this.closing = true;
+		const child = this.process;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		if (child && !this.processClosed) {
+			timer = setTimeout(() => child.kill("SIGKILL"), 1000);
+			// RPC treats EOF as graceful shutdown on Windows too; SIGTERM is not catchable there.
+			if (this.storage) child.stdin?.end();
+			else child.kill("SIGTERM");
+		}
+		await this.closed;
+		clearTimeout(timer);
+		this.stopReading?.();
+		this.stopReading = undefined;
+		this.process = undefined;
+		this.closed = undefined;
+	}
+
+	private async releaseTranscript(): Promise<void> {
+		const unlock = this.unlockSession;
+		this.unlockSession = undefined;
+		await unlock?.().catch(() => {});
+	}
+
 	private async stop(): Promise<void> {
 		this.disposed = true;
-		const child = this.process;
-		if (child && !this.processClosed) {
-			const timer = setTimeout(() => child.kill("SIGKILL"), 1000);
-			child.kill("SIGTERM");
-			await this.closed;
-			clearTimeout(timer);
-		}
+		clearTimeout(this.idleTimer);
+		if (this.releasing) await this.releasing;
+		else await this.closeProcess();
 		await this.initialization?.catch(() => {});
-		this.stopReading?.();
 		this.fail(new Error("Worker was disposed"));
 		if (this.tempDir) await fs.promises.rm(this.tempDir, { recursive: true, force: true });
 	}
+}
+
+/** Resolves private launch inputs without opening any files. */
+export function workerFilePaths(directory: string) {
+	return {
+		sessionPath: path.join(directory, "session.jsonl"),
+		// Prompts can exceed the Windows command line limit.
+		promptPath: path.join(directory, "agent-prompt.md"),
+		conversationPath: path.join(directory, "parent-conversation.md"),
+	};
+}
+
+function newWorkerFiles(
+	directory: string,
+	defaults: DispatchDefaults,
+	agent: SubagentConfig,
+	cwd: string,
+): [string, string][] {
+	// Agent files are an external declaration boundary; an empty body must not select Pi's main prompt.
+	if (!agent.systemPrompt.trim()) throw new Error(`Agent ${agent.name} has an empty system prompt`);
+	const { sessionPath, promptPath, conversationPath } = workerFilePaths(directory);
+	const files: [string, string][] = [[promptPath, agent.systemPrompt]];
+	if (defaults.context.mode !== "fresh") files.push([conversationPath, defaults.context.conversation]);
+	const header: SessionHeader = {
+		type: "session",
+		version: CURRENT_SESSION_VERSION,
+		id: uuidv7(),
+		timestamp: new Date().toISOString(),
+		cwd,
+	};
+	// Header last: a worker can be attached only after both of its prompt inputs are ready.
+	files.push([sessionPath, serializeJsonLine(header)]);
+	return files;
+}
+
+async function checkWorkerFile(file: string, name: string): Promise<void> {
+	const entry = await fs.promises.stat(file).catch((error: unknown) => {
+		throw new Error(`Cannot resume worker: ${name} is unavailable at ${file}: ${errorText(error)}`);
+	});
+	if (!entry.isFile() || entry.size === 0) throw new Error(`Cannot resume worker: ${name} is invalid at ${file}`);
 }
 
 function updateStreamingMessage(
