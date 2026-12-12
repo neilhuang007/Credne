@@ -44,6 +44,7 @@ import {
 import { buildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
 import { headersToRecord, providerHeadersToRecord } from "@earendil-works/pi-ai/utils/headers";
 import { getConfiguredCacheRetention } from "@earendil-works/pi-ai/utils/provider-env";
+import { getServerRetryDelayMs } from "@earendil-works/pi-ai/utils/provider-retry";
 import { APP_NAME } from "../../config.ts";
 
 /** Pi API id of broker chat models: the broker's oh-my-pi runtime builds the provider request. */
@@ -168,12 +169,15 @@ interface OmpAssistantMessage {
 	responseId?: string;
 	/** The model that produced the turn, when it is not the requested one. */
 	upstreamModel?: string;
+	serviceTier?: string;
 	usage: OmpUsage;
 	stopReason: OmpStopReason;
 	errorMessage?: string;
 	timestamp: number;
 	/** Controls an Anthropic request declared (tool declaration, effort), replayed so later requests keep its prefix. */
 	requestControls?: JsonObject;
+	/** Broker-reported provenance of reasoning from a prior completed turn. */
+	credneReasoningSource?: "chatgpt";
 	/** Transport-native history of the response, such as OpenAI Responses items, replayed instead of being rebuilt. */
 	providerPayload?: JsonObject;
 }
@@ -209,6 +213,7 @@ interface OmpSampling {
 }
 
 interface OmpOptions extends OmpSampling {
+	serviceTier?: "priority";
 	maxTokens?: number;
 	reasoning?: ThinkingLevel;
 	thinkingBudgets?: ThinkingBudgets;
@@ -312,6 +317,7 @@ async function relay(
 		await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 		if (!response.ok) throw await responseError(response);
 		if (!response.body) throw new Error("The account broker sent an empty response.");
+		decoder.chatgptResponse = response.headers.get("x-credne-reasoning-source") === "chatgpt";
 		for await (const data of readSseData(response.body)) {
 			const frame = parseFrame(data);
 			await options?.onProviderStreamEvent?.(frame, model);
@@ -354,8 +360,12 @@ async function post(
 async function responseError(response: Response): Promise<Error> {
 	const body = (await response.text()).slice(0, MAX_ERROR_BODY_CHARS);
 	const detail = errorBodyMessage(body) ?? body;
+	const status = `${response.status} ${response.statusText}`.trimEnd();
+	const message = detail ? `${status}: ${detail}` : status;
+	// The outer retry policy sees the error text, not the HTTP response.
+	const delayMs = response.status === 429 ? getServerRetryDelayMs(response.headers) : undefined;
 	return new Error(
-		detail ? `${response.status} ${response.statusText}: ${detail}` : `${response.status} ${response.statusText}`,
+		delayMs !== undefined && delayMs > 0 ? `${message}; retry-after-ms=${Math.ceil(delayMs)}` : message,
 	);
 }
 
@@ -444,7 +454,7 @@ function collectToolAdditions(messages: readonly AgentMessage[]): ToolAdditionCa
 	return additions;
 }
 
-function isCompletedTurn(message: AssistantMessage): boolean {
+function isCompletedTurn(message: Pick<AssistantMessage, "stopReason">): boolean {
 	return message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse";
 }
 
@@ -555,10 +565,8 @@ function encodeMessage(message: Message, identify: OmpIdentityLookup): OmpMessag
  * foreign reasoning. Only older turns fall back to the catalog, which can be ambiguous on a mixed pool.
  */
 function encodeAssistant(message: AssistantMessage, identify: OmpIdentityLookup): OmpAssistantMessage {
-	const upstream =
-		message.api === OMP_NATIVE_API
-			? (getOmpTurnIdentity(message) ?? identify(message.provider, message.model))
-			: undefined;
+	const actual = getOmpTurnIdentity(message);
+	const upstream = actual ?? (message.api === OMP_NATIVE_API ? identify(message.provider, message.model) : undefined);
 	const replay = message.api === OMP_NATIVE_API ? message.providerState : undefined;
 	return {
 		role: "assistant",
@@ -572,10 +580,18 @@ function encodeAssistant(message: AssistantMessage, identify: OmpIdentityLookup)
 		stopReason: encodeStopReason(message.stopReason),
 		errorMessage: message.errorMessage,
 		timestamp: message.timestamp,
-		// Send only oh-my-pi's replay fields, never the enclosing Credne state.
+		// Send only explicit replay fields, never the enclosing Credne state. The catalog cannot establish provenance.
 		requestControls: replayObject(replay?.requestControls),
 		providerPayload: replayObject(replay?.providerPayload),
+		credneReasoningSource:
+			replay?.credneReasoningSource === "chatgpt" && isCodexIdentity(actual) && isCompletedTurn(message)
+				? "chatgpt"
+				: undefined,
 	};
+}
+
+function isCodexIdentity(identity: OmpIdentity | undefined): boolean {
+	return identity?.provider === "openai-codex" && identity.api === "openai-codex-responses";
 }
 
 function replayObject(value: JsonValue | undefined): JsonObject | undefined {
@@ -673,6 +689,7 @@ function encodeOptions(
 	return {
 		temperature: base.temperature,
 		...encodeSampling(base.samplingParams),
+		serviceTier: options?.serviceTier === "priority" ? "priority" : undefined,
 		maxTokens: base.maxTokens,
 		reasoning: options?.reasoning,
 		thinkingBudgets: options?.thinkingBudgets,
@@ -758,6 +775,7 @@ function parseFrame(data: string): OmpFrame {
 
 interface DecoderState {
 	model: Model<Api>;
+	chatgptResponse: boolean;
 	/** The turn so far. Every event shares this object, as Pi's own adapters do. */
 	message: AssistantMessage;
 	/** Pi content index of each oh-my-pi content index; undefined where Pi has no block for it. */
@@ -769,6 +787,7 @@ interface DecoderState {
 function createDecoder(model: Model<Api>): DecoderState {
 	return {
 		model,
+		chatgptResponse: false,
 		message: {
 			role: "assistant",
 			content: [],
@@ -952,7 +971,7 @@ function decodeToolCall(call: OmpToolCall): ToolCall {
 function finishTurn(state: DecoderState, final: OmpAssistantMessage, reason: OmpStopReason): void {
 	const { message, model } = state;
 	message.content = final.content.flatMap(decodeBlock);
-	message.usage = decodeUsage(model, final.usage);
+	message.usage = decodeUsage(model, final);
 	message.stopReason = reason;
 	message.responseId = final.responseId;
 	if (final.upstreamModel !== undefined && final.upstreamModel !== model.id) {
@@ -963,6 +982,9 @@ function finishTurn(state: DecoderState, final: OmpAssistantMessage, reason: Omp
 	const { api, provider, requestControls, providerPayload } = final;
 	message.providerState = {
 		ompIdentity: { api, provider },
+		...(state.chatgptResponse && isCodexIdentity(final) && isCompletedTurn(message) && isCompletedTurn(final)
+			? { credneReasoningSource: "chatgpt" }
+			: {}),
 		...(requestControls === undefined ? {} : { requestControls }),
 		...(providerPayload === undefined ? {} : { providerPayload }),
 	};
@@ -983,8 +1005,8 @@ function decodeBlock(block: OmpBlock): AssistantMessage["content"] {
 	}
 }
 
-/** Token counts are oh-my-pi's; the cost is priced from Pi's catalog entry, as for every other Pi adapter. */
-function decodeUsage(model: Model<Api>, usage: OmpUsage): Usage {
+/** Use the broker's tier-adjusted estimate for priority turns and Pi's catalog rates otherwise. */
+function decodeUsage(model: Model<Api>, { usage, serviceTier }: OmpAssistantMessage): Usage {
 	const decoded: Usage = {
 		input: usage.input,
 		output: usage.output,
@@ -996,7 +1018,8 @@ function decodeUsage(model: Model<Api>, usage: OmpUsage): Usage {
 	const { ephemeral1h, ephemeral5m } = usage.cttl ?? {};
 	if (ephemeral1h !== undefined || (ephemeral5m ?? 0) > 0) decoded.cacheWrite1h = ephemeral1h ?? 0;
 	if (usage.reasoningTokens !== undefined) decoded.reasoning = usage.reasoningTokens;
-	calculateCost(model, decoded);
+	if (serviceTier === "priority") decoded.cost = { ...usage.cost, totalFromProvider: false };
+	else calculateCost(model, decoded);
 	return decoded;
 }
 

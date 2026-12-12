@@ -88,7 +88,7 @@ test("provider discovery exposes only enrollable chat methods and requires the b
 			"tavily",
 			"local",
 		])
-			expect(byId.has(id)).toBe(false);
+			expect(byId.has(id), id).toBe(false);
 		for (const [path, provider] of [
 			["/logins", "openrouter"],
 			["/logins", "google-antigravity"],

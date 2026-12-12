@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
 import type { Model } from "../src/types.ts";
+import { RATE_LIMIT_RETRY_MIN_MS } from "../src/utils/retry.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const mockState = vi.hoisted(() => ({
@@ -106,7 +107,7 @@ describe("openai-completions provider retries", () => {
 		const result = consume({ maxRetries: 2, maxRetryDelayMs: 100 });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(mockState.requestOptions).toHaveLength(1);
-		await vi.advanceTimersByTimeAsync(99);
+		await vi.advanceTimersByTimeAsync(RATE_LIMIT_RETRY_MIN_MS - 1);
 		expect(mockState.requestOptions).toHaveLength(1);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(mockState.requestOptions).toHaveLength(2);

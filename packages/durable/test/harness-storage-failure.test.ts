@@ -299,13 +299,16 @@ describe("a failed Storage call", () => {
 
 	it("fails only the call for an invalid request", async () => {
 		const { harness, root, reports } = await started(new MemoryStorage());
-		const entry = await root.commit((tx) => tx.appendEntry(root.id, { kind: "note" }), context);
+		const entry = await root.commit(async (tx) => {
+			const first = await tx.appendEntry(root.id, { kind: "note" });
+			await tx.appendEntry(root.id, { kind: "note" });
+			return first;
+		}, context);
+		const ascending = await root.entries({ order: "ascending" }, 1, undefined, context);
+		expect(ascending.next).toBeDefined();
 		const requests: (() => Promise<unknown>)[] = [
 			() => root.entries({}, 10, { after: "x" }, context),
-			async () => {
-				const page = await root.entries({ order: "ascending" }, 1, undefined, context);
-				return root.entries({ order: "descending" }, 1, page.next ?? { after: 1, order: "ascending" }, context);
-			},
+			() => root.entries({ order: "descending" }, 1, ascending.next, context),
 			() => root.commit((tx) => tx.scanEntries({ conversationId: 999_999 as never }, 10), context),
 			// `pi.live` keeps no history.
 			() => harness.snapshotAsOf(LiveDoc as never, root.id, entry.id, context),
@@ -357,12 +360,14 @@ describe("a failed Storage call", () => {
 	it("ends an abort that joins a run ignoring its signal, and a reentrant report finds the Session failed", async () => {
 		const release = deferred();
 		const entered = deferred();
+		const interrupted = deferred();
 		const Stubborn = defineTask<null, { phase: "work" }, null>({
 			name: "test.stubborn",
 			version: 1,
 			initial: () => ({ phase: "work" }),
 			phases: {
-				work: async () => {
+				work: async (_task, runtime) => {
+					runtime.signal.addEventListener("abort", () => interrupted.resolve(), { once: true });
 					entered.resolve();
 					await release.promise;
 				},
@@ -396,8 +401,8 @@ describe("a failed Storage call", () => {
 		await held.entered;
 		held.release();
 		// The abort mark commits and the abort joins the run, which ignores its signal; then the Session fails.
+		await interrupted.promise;
 		const failure = new Error("disk gone");
-		await new Promise((resolve) => setTimeout(resolve, 5));
 		storage.failNextCommit(failure);
 		await expect(root.commit((tx) => tx.appendEntry(root.id, { kind: "note" }), context)).rejects.toBe(failure);
 		await expect(aborting).rejects.toMatchObject({ name: "SessionFailed", cause: failure });

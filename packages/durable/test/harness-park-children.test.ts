@@ -11,6 +11,7 @@ import {
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import {
+	type ConversationId,
 	defineSignal,
 	defineTask,
 	defineTool,
@@ -103,6 +104,20 @@ async function parkedNested(harness: Harness, count: number): Promise<Map<string
 	return parked;
 }
 
+/** Wait for the parent to commit the exact set of children it still needs. */
+async function waitForChildren(harness: Harness, conversationId: ConversationId, children: readonly TaskId[]) {
+	await waitFor(async () => {
+		const parentTaskId = (await harness.snapshot(LiveDoc, conversationId, context))?.tools?.[0]?.taskId;
+		if (parentTaskId === undefined) return false;
+		const state = (await harness.getTask(parentTaskId, context))?.state;
+		return (
+			state?.status === "waiting" &&
+			state.on.length === children.length &&
+			children.every((id) => state.on.includes(id))
+		);
+	});
+}
+
 describe("nested calls without waiting", () => {
 	it("park on their handles with policy any and collect the results by key across wakes", async () => {
 		const setup = chatSetup();
@@ -138,16 +153,18 @@ describe("nested calls without waiting", () => {
 		const { harness, root } = await open(setup);
 		const submission = await root.submit({ type: "input", content: "go" }, context);
 		const parked = await parkedNested(harness, 2);
-		await waitFor(() => !harness.wake().active);
-		await harness.signal(parked.get("c1/b")!, Done, "done", { text: "bee" }, context);
-		await waitFor(async () => (await harness.snapshot(LiveDoc, root.id, context))?.tools?.[0]?.status === "waiting");
-		await harness.signal(parked.get("c1/a")!, Done, "done", { text: "ay" }, context);
+		const firstChild = parked.get("c1/a")!;
+		const secondChild = parked.get("c1/b")!;
+		await waitForChildren(harness, root.id, [firstChild, secondChild]);
+		expect(await harness.signal(secondChild, Done, "done", { text: "bee" }, context)).toBe("delivered");
+		await waitForChildren(harness, root.id, [firstChild]);
+		expect(await harness.signal(firstChild, Done, "done", { text: "ay" }, context)).toBe("delivered");
 		expect((await submission.wait(context)).status).toBe("done");
 		expect(text(results(await allEntries(root))[0])).toBe("x: ay + y: bee");
 		expect(wakes).toEqual([
 			undefined,
-			{ reason: "tasks", ended: [parked.get("c1/b")] },
-			{ reason: "tasks", ended: [parked.get("c1/a")] },
+			{ reason: "tasks", ended: [secondChild] },
+			{ reason: "tasks", ended: [firstChild] },
 		]);
 		await harness.close(context);
 	});
@@ -251,9 +268,10 @@ describe("children after a restart", () => {
 		let opened = await open(setup, await openNodeSqliteStorage(path));
 		const submissionId = (await opened.root.submit({ type: "input", content: "go" }, context)).id;
 		const parked = await parkedNested(opened.harness, 1);
+		const child = parked.get("c1/a")!;
+		await waitForChildren(opened.harness, opened.root.id, [child]);
 		await opened.harness.close(context);
 		opened = await open(setup, await openNodeSqliteStorage(path));
-		const child = parked.get("c1/a")!;
 		await waitFor(() => !opened.harness.wake().active);
 		// Not abandoned: its owner was parked, not cut off while running.
 		expect((await opened.harness.getTask(child, context))?.abortRequested).toBe(false);

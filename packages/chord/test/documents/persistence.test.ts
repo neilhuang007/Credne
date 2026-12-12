@@ -127,6 +127,10 @@ describe("loads", () => {
 			checkpointWhen: () => false,
 		});
 		await expect(load("a", Bad, context)).rejects.toThrow("migrate() from version 1 does not match");
+		expect(await load("a", V1, context)).toMatchObject({
+			value: { title: "x" },
+			stored: { version: 1, revision: 1 },
+		});
 	});
 
 	it("refuse a stored version newer than the code's and the same version with another fingerprint (D9)", async () => {
@@ -274,6 +278,9 @@ describe("staged writes", () => {
 		expect(ids).toEqual([stored!.id + 1, stored!.id + 2]);
 		expect(storedAfter(again)).toEqual({ id: stored!.id + 2, revision: 1, version: 1, deltasSinceBase: 0 });
 		expect((await outboxKinds()).at(-1)).toEqual(["document.retire", "document.create", "document.create"]);
+		expect(await load("a", Note, context)).toMatchObject({ value: { n: 3 }, stored: { id: ids[1] } });
+		expect(await load("b", Note, context)).toMatchObject({ value: { n: 2 }, stored: { id: ids[0] } });
+		expect(await load("c", Note, context)).toBeUndefined();
 	});
 
 	it("serialize at staging: a value JSON cannot encode fails there, never in the step (rule 8)", () => {
@@ -304,7 +311,7 @@ describe("host-keyed documents", () => {
 			undefined,
 		);
 		expect((await hosted.read("session|S1", context))?.record.host).toBe("session|S1");
-		expect((await notes.read("session|S2", context))?.record.host).toBeUndefined();
+		expect((await notes.read("session|S2", context))!.record.host).toBeUndefined();
 	});
 });
 
@@ -326,9 +333,17 @@ describe("the host discriminator", () => {
 		);
 		const found = await hosted.find("session|S1", context);
 		expect(() => hosted.checkHost(found!.host, Note)).toThrow("stored with string keys");
-		expect(() => notes.checkHost("session|S1", Note)).toThrow(
+		expect(notes.decode(stored!, Note, context).value).toEqual({ title: "plain", n: 0 });
+
+		const note = track({ title: "hosted", n: 0 }).beginChange();
+		note.state.n = 2;
+		const writes: StagedWrite[] = [];
+		hosted.stage("session|S2", Note, undefined, { prepared: note.prepare(), retires: false }, writes);
+		await store.commit(writes, { admit: () => true, adopt: () => {} }, context);
+		await expect(load("session|S2", Note, context)).rejects.toThrow(
 			"stored with addresses of session, declared with string keys",
 		);
-		expect(notes.decode(stored!, Note, context).value).toEqual({ title: "plain", n: 0 });
+		const hostedRecord = await hosted.read("session|S2", context);
+		expect(hosted.decode(hostedRecord!, Note, context).value).toEqual({ title: "hosted", n: 2 });
 	});
 });

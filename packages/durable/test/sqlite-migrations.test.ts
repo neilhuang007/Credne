@@ -67,7 +67,7 @@ describe("durable SQLite migrations", () => {
 			database.run(
 				"INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (6, 1, 'test.task', 'sleeping', 0, 0, '{}')",
 			),
-		).rejects.toThrow();
+		).rejects.toThrow("CHECK constraint failed");
 		await database.close();
 
 		const storage = await openNodeSqliteStorage(path);
@@ -82,6 +82,7 @@ describe("durable SQLite migrations", () => {
 			await migrated.run(
 				"INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (6, 1, 'test.task', 'sleeping', 0, 0, '{}')",
 			);
+			expect(await migrated.get("SELECT status FROM tasks WHERE id = 6")).toEqual({ status: "sleeping" });
 			const indexes = await migrated.all<{ name: string }>(
 				"SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tasks' ORDER BY name",
 			);
@@ -143,7 +144,7 @@ describe("durable SQLite migrations", () => {
 				statements: ["CREATE TABLE migration_probe (value TEXT) STRICT", "THIS IS NOT SQL"],
 			},
 		];
-		await expect(applySqliteMigrations(database, failedMigrations)).rejects.toThrow();
+		await expect(applySqliteMigrations(database, failedMigrations)).rejects.toThrow('near "THIS": syntax error');
 		expect(await database.get("SELECT version FROM durable_schema WHERE singleton = 1")).toEqual({
 			version: CURRENT_SQLITE_SCHEMA_VERSION,
 		});
@@ -158,6 +159,8 @@ describe("durable SQLite migrations", () => {
 			{ version: nextVersion, statements: ["CREATE TABLE migration_probe (value TEXT) STRICT"] },
 		];
 		await applySqliteMigrations(database, successfulMigrations);
+		await database.run("INSERT INTO migration_probe (value) VALUES ('retried')");
+		expect(await database.get("SELECT value FROM migration_probe")).toEqual({ value: "retried" });
 		expect(await database.get("SELECT version FROM durable_schema WHERE singleton = 1")).toEqual({
 			version: nextVersion,
 		});

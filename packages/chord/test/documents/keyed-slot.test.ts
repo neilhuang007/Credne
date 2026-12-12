@@ -6,7 +6,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
 import { keyed, local, obj, str } from "../../src/contracts/index.ts";
 import { ChordError } from "../../src/data/index.ts";
-import { defineState, type KeyedHandle, type SingletonHandle } from "../../src/documents/index.ts";
+import {
+	defineState,
+	type JsonObject,
+	type KeyedHandle,
+	type SingletonHandle,
+	type StateDefinition,
+} from "../../src/documents/index.ts";
 import type { ChangedDocument, KeyedSlot } from "../../src/documents/keyed-slot.ts";
 import { RETENTION_MS } from "../../src/documents/residency.ts";
 import type { StoreSelf } from "../../src/host/index.ts";
@@ -26,6 +32,7 @@ import {
 	instancesOf,
 	loaded,
 	memoryStore,
+	metered,
 	rejection,
 	restartable,
 	storeRestartable,
@@ -199,13 +206,16 @@ describe("keys and the text rules", () => {
 		]) {
 			expect(await rejection(use())).toMatchObject({ code: "invalid", reason: "args" });
 		}
-		await notes().retire("x\uD800", context);
-		expect(await keysOf(notes())).toEqual([]);
 		await host.close(context);
-		// The store has the key as memory had it.
+		// A fresh host has to find the key and its full value in the store.
 		const again = await persisted(store);
-		expect(await again.notes().get("x\uFFFD", context)).toBeUndefined();
+		expect(await again.notes().get("x\uFFFD", context)).toEqual({ title: "two!" });
+		await again.notes().retire("x\uD800", context);
+		expect(await keysOf(again.notes())).toEqual([]);
 		await again.host.close(context);
+		const reader = await persisted(store);
+		expect(await reader.notes().get("x\uFFFD", context)).toBeUndefined();
+		await reader.host.close(context);
 	});
 
 	it("in memory too: one key per spelling, NUL refused", async () => {
@@ -220,15 +230,13 @@ describe("keys and the text rules", () => {
 		await host.close(context);
 	});
 
-	it("the empty key is a key: listed first, also on a later page", async () => {
+	it("lists the empty key first and the remaining keys across page boundaries", async () => {
 		const store = await freshStore();
 		const entries: Record<string, string> = { "": "empty" };
 		for (let i = 0; i < 120; i++) entries[`k${String(i).padStart(3, "0")}`] = "x";
 		await seed(store, entries);
 		const { host, notes } = await persisted(store);
-		const keys = await keysOf(notes());
-		expect(keys.length).toBe(121);
-		expect(keys[0]).toBe("");
+		expect(await keysOf(notes())).toEqual(Object.keys(entries));
 		expect(await notes().get("", context)).toEqual({ title: "empty" });
 		await host.close(context);
 	});
@@ -446,7 +454,9 @@ describe("cold keyed loads on the line", () => {
 		const seq = store.lastSeq;
 		await notes().retire("z", context);
 		expect(store.lastSeq).toBe(seq);
-		await notes().retire("a", context);
+		const { counts, context: counting } = await metered();
+		await notes().retire("a", counting);
+		expect(counts()["chord.store.loads"] ?? 0).toBe(0);
 		expect(store.lastSeq).toBe(seq + 1);
 		expect(await notes().get("a", context)).toBeUndefined();
 		await host.close(context);
@@ -468,16 +478,8 @@ describe("cold keyed loads on the line", () => {
 				persist: true,
 				checkpointWhen: () => false,
 			});
-			const writer = await storeRestartable(
-				objects,
-				(_, self) => {
-					void self
-						.state(Other)
-						.change("a", (draft) => void Object.assign(draft, { title: "kept", n: "1" }), context);
-				},
-				{ store },
-			);
-			await flushed();
+			const writer = await keyedOwner(store, Other);
+			await writer.handle.change("a", (draft) => void Object.assign(draft, { title: "kept", n: "1" }), context);
 			await writer.host.close(context);
 			const { host, notes, errors, reference } = await persisted(store);
 			expect(await rejection(notes().retire("a", context))).toMatchObject({
@@ -486,10 +488,8 @@ describe("cold keyed loads on the line", () => {
 			expect(errors.map(({ kind }) => kind)).toEqual(["object_failed"]);
 			expect(reference.state.value).toMatchObject({ kind: "failed", cause: { kind: "broken" } });
 			await host.close(context);
-			const reader = await storeRestartable(objects, (_, self) => void self.state(Other), { store });
-			expect(await store.read((executor) => executor.all("SELECT key FROM chord_documents"), context)).toEqual([
-				{ key: "a" },
-			]);
+			const reader = await keyedOwner(store, Other);
+			expect(await reader.handle.get("a", context)).toEqual({ title: "kept", n: "1" });
 			await reader.host.close(context);
 		},
 	);
@@ -504,19 +504,14 @@ describe("cold keyed loads on the line", () => {
 			persist: true,
 			checkpointWhen: () => false,
 		});
-		const writer = await storeRestartable(
-			objects,
-			(_, self) =>
-				void self.state(Newer).change(
-					"a",
-					(draft) => {
-						draft.title = "kept";
-					},
-					context,
-				),
-			{ store },
+		const writer = await keyedOwner(store, Newer);
+		await writer.handle.change(
+			"a",
+			(draft) => {
+				draft.title = "kept";
+			},
+			context,
 		);
-		await flushed();
 		await writer.host.close(context);
 		const { host, notes, errors, reference, fail, retry } = await persisted(store);
 		// The find's read is held past the seal: the retirement resumes on a cut transaction.
@@ -540,6 +535,9 @@ describe("cold keyed loads on the line", () => {
 		expect(reference.state.value).toEqual({ kind: "live" });
 		expect(errors.filter(({ kind }) => kind === "object_failed")).toHaveLength(1);
 		await host.close(context);
+		const reader = await keyedOwner(store, Newer);
+		expect(await reader.handle.get("a", context)).toEqual({ title: "kept" });
+		await reader.host.close(context);
 	});
 
 	it("a sealed handle reads cached documents; a cold read is refused released", async () => {
@@ -780,6 +778,19 @@ describe("eviction", () => {
 		await host.close(context);
 	});
 });
+
+/** Creates a host whose owner can read its stored keyed documents at the given definition. */
+async function keyedOwner<T extends JsonObject>(store: ChordStore, definition: StateDefinition<T, true, true>) {
+	let handle: KeyedHandle<T> | undefined;
+	const { host } = await storeRestartable(
+		objects,
+		(_, self) => {
+			handle = self.state(definition);
+		},
+		{ store },
+	);
+	return { host, handle: handle! };
+}
 
 /** Holds `store`'s next read after the backend returned its result, until `open()`. */
 function holdNextRead(store: ChordStore): { readonly reached: Promise<void>; open(): void } {

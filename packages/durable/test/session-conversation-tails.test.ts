@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { idFromNumber } from "../src/ids.ts";
 import { ConversationTails, type HeadMarker } from "../src/session/conversation-tails.ts";
 import type { ConversationId, EntryId, EntryRecord, StorageWrite } from "../src/types.ts";
@@ -44,7 +44,10 @@ describe("conversation tails", () => {
 		]);
 		expect(await tails.latest(conversation(2), never)).toBeUndefined();
 		expect(await tails.marker(conversation(2), undefined, never)).toBeUndefined();
-		expect(await tails.latest(conversation(3), async () => entryId(4))).toBe(4);
+		const readFork = vi.fn(async () => entryId(4));
+		expect(await tails.latest(conversation(3), readFork)).toBe(4);
+		expect(readFork).toHaveBeenCalledTimes(1);
+		expect(await tails.latest(conversation(3), never)).toBe(4);
 	});
 
 	it("answers a cutoff from the newest marker only at or after it", async () => {

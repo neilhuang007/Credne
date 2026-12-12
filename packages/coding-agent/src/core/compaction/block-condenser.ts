@@ -3,7 +3,13 @@
 // steps share for asking a chat model, once, about many items at once, or in a conversation of their own: a request
 // without a usable reply is retried once after a wait, and each step puts a text of its own in place of a reply that
 // fails again; and the helper that appends a compaction's custom instructions to a system prompt.
-import { type AssistantMessage, type Context, contentText } from "@earendil-works/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	contentText,
+	MAX_RETRY_TIMER_MS,
+	retryDelayMs,
+} from "@earendil-works/pi-ai";
 import { sleep } from "../../utils/sleep.ts";
 import type { Block } from "./slicer.ts";
 
@@ -182,8 +188,7 @@ async function runEach<Item, Result>(
 	return results;
 }
 
-// Rate limits and overloads last for seconds, so an immediate retry tends to meet the same condition.
-const retryDelayMs = 5_000;
+const retryPolicy = { baseDelayMs: 5_000 };
 
 /**
  * Asks a chat model with one user message and returns the reply read for use, retried as {@link tryRequest} retries it.
@@ -210,7 +215,7 @@ export interface Unusable {
 
 /**
  * Sends one request and returns its reply as `read` reads it. A request without a usable reply, because it was rejected
- * or `read` finds the reply unusable, is sent once more after a wait, and the second reply is returned whatever it is.
+ * or `read` finds the reply unusable, is sent once more after a wait unless the delay cannot be scheduled.
  * Rejects only with the abort reason, at once and without a retry, once `signal` aborts.
  */
 export async function tryRequest<Read extends { ok: true } | Unusable>(
@@ -223,8 +228,11 @@ export async function tryRequest<Read extends { ok: true } | Unusable>(
 	// An abort cancels the compaction; it is not a failure to retry.
 	signal?.throwIfAborted();
 	if (first.ok) return first;
+	const delayMs = retryDelayMs(retryPolicy, 1, first.reason);
+	// An overflowing timer would fire immediately, well before the requested delay.
+	if (delayMs > MAX_RETRY_TIMER_MS) return first;
 	// The wait ends at once on an abort, which is rethrown with its reason on the next line.
-	await sleep(retryDelayMs, signal).catch(() => undefined);
+	await sleep(delayMs, signal).catch(() => undefined);
 	signal?.throwIfAborted();
 	const second = await attemptRequest(context, read, complete, signal);
 	signal?.throwIfAborted();

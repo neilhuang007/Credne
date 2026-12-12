@@ -245,7 +245,8 @@ describe("Session transaction tables", () => {
 			session.commit((tx) => tx.createConversation({ ownership: { kind: "task", taskId: missingTaskId } }), context),
 		).rejects.toThrow("Conversation owner task 999 does not exist");
 
-		let rejectedChildId: ConversationId | undefined;
+		const conversationsBefore = await storage.scanConversations({}, 10, undefined, context);
+		const tasksBefore = await storage.scanTasks({ conversationId: parentId }, 10, undefined, context);
 		await expect(
 			session.commitWith(async (tx) => {
 				const supervisorId = await tx.createTask(
@@ -253,7 +254,7 @@ describe("Session transaction tables", () => {
 					{ path: "aborting" },
 					{ ownership: { kind: "conversation" }, conversationId: parentId },
 				);
-				rejectedChildId = (await tx.createConversation({ ownership: { kind: "task", taskId: supervisorId } })).id;
+				await tx.createConversation({ ownership: { kind: "task", taskId: supervisorId } });
 				tx.setTask({
 					id: supervisorId,
 					conversationId: parentId,
@@ -266,9 +267,8 @@ describe("Session transaction tables", () => {
 				});
 			}, context),
 		).rejects.toThrow("is abort-marked");
-		expect(rejectedChildId).toBeDefined();
-		if (rejectedChildId === undefined) throw new Error("Expected a rejected child ID");
-		expect(await storage.conversation(rejectedChildId, context)).toBeUndefined();
+		expect(await storage.scanConversations({}, 10, undefined, context)).toEqual(conversationsBefore);
+		expect(await storage.scanTasks({ conversationId: parentId }, 10, undefined, context)).toEqual(tasksBefore);
 
 		await expect(
 			session.commitWith(async (tx) => {
@@ -290,6 +290,8 @@ describe("Session transaction tables", () => {
 				});
 			}, context),
 		).rejects.toThrow("is terminal");
+		expect(await storage.scanConversations({}, 10, undefined, context)).toEqual(conversationsBefore);
+		expect(await storage.scanTasks({ conversationId: parentId }, 10, undefined, context)).toEqual(tasksBefore);
 
 		const terminalOwnerId = await createTask(session, parentId);
 		await session.commitWith(async (tx) => {
@@ -334,24 +336,26 @@ describe("Session transaction tables", () => {
 		const { session, storage } = openTestSession();
 		const conversationId = await createConversation(session);
 		const taskId = await createTask(session, conversationId);
-		await session.commitWith(async (tx) => {
-			const task = (await tx.task(taskId))!;
+		const original = (await storage.task(taskId, context))!;
+		await session.commitWith((tx) => {
 			tx.setTask({
-				id: task.id,
-				conversationId: task.conversationId,
-				kind: task.kind,
-				version: task.version,
-				input: task.input,
-				background: task.background,
-				abortRequested: task.abortRequested,
-				state: { status: "running", checkpoint: { phase: "next", step: 2 } },
+				...original,
+				state: { status: "pending", checkpoint: { phase: "start" } },
 				memos: { choice: "b" },
 			});
 		}, context);
-		expect(await storage.task(taskId, context)).toMatchObject({
+		expect((await storage.task(taskId, context))?.memos).toEqual({ choice: "b" });
+
+		const replacement: AnyTask = {
+			...original,
 			state: { status: "running", checkpoint: { phase: "next", step: 2 } },
-			memos: { choice: "b" },
-		});
+		};
+		await session.commitWith((tx) => {
+			tx.setTask(replacement);
+		}, context);
+		const stored = await storage.task(taskId, context);
+		expect(stored).toMatchObject(replacement);
+		expect(stored).not.toHaveProperty("memos");
 	});
 
 	it("creates a task and then its document in one transaction without ReadAfterWrite", async () => {

@@ -12,7 +12,7 @@ At startup, on model change and while you type, Credne asks the route's `prewarm
 
 With session affinity enabled, the broker prefers the account that served the conversation, subject to subscription priority and failover. Connection settings that apply to the hop between oh-my-pi and the provider (timeouts, retries, WebSocket preferences) are oh-my-pi's to decide and are not sent. Costs in the footer and the accounts panel are priced from Pi's catalog entry for the model and the token counts oh-my-pi reports.
 
-Optional prompt-cache warming is separate from opening a connection. For brokered sessions, Credne refreshes only a pinned Claude request with no reasoning budget and evidence of a cache write at a known lifetime. A confirmed one-hour entry is not refreshed on a five-minute timer. Unknown lifetimes, pools and Codex are skipped. A failed refresh or cache miss stops further refreshes until the next real request. With `cacheRetention: "none"`, Credne skips warming and sibling admission; oh-my-pi 19.1.0 still places its own built-in marker on Claude subscription requests.
+Optional prompt-cache warming is separate from opening a connection. For brokered sessions, Credne refreshes only a pinned Claude request with no reasoning budget and evidence of a cache write at a known lifetime. A confirmed one-hour entry is not refreshed on a five-minute timer. Unknown lifetimes, pools and Codex are skipped. A failed refresh or cache miss stops further refreshes until the next real request. With `cacheRetention: "none"`, Credne skips warming and sibling admission; oh-my-pi 19.5.1 still places its own built-in marker on Claude subscription requests.
 
 ## Setup
 
@@ -46,6 +46,8 @@ Escape in the method menu returns to the family menu; Escape there cancels. `/ac
 OpenAI API keys are registered as `openai-api` accounts with kind `api-key`. They use the official OpenAI API and never authenticate through Codex. Their family pool is `pool:openai`; ChatGPT subscription accounts stay in `pool:codex`.
 
 The broker rejects a second account with the same API key (including keys in `config.yaml`) or the same name. Signing in again to a subscription that is already in the broker renews its sign-in, keeps its `disabled` setting and reports that no account was added. A subscription and an API key are separate accounts with separate limits.
+
+If automatic renewal fails because a subscription login has expired, Credne offers to sign in again. You can decline and run `/accounts login` later. Choose the same account in the browser. Credne keeps the account ID, label and settings. After signing in, use `/continue` to retry an interrupted request.
 
 For browser sign-in, Credne opens the page and also shows the link, so you can open it yourself. If oh-my-pi asks you to acknowledge a subscription sign-in risk, Credne shows its warning and waits for explicit confirmation before opening the browser. Declining cancels sign-in. The redirect is normally received automatically. If the browser shows an error after sign-in, or Credne runs on another machine than the browser, copy the full redirect URL from the browser and paste it into the prompt. Sign-in times out after five minutes.
 
@@ -90,11 +92,15 @@ A pool exists as soon as one enabled account belongs to its family, so `pool:cla
 
 Pools try eligible subscription accounts before ordinary API keys. For example, if a ChatGPT subscription and an OpenAI API key both offer the selected GPT model, `pool:all` uses the subscription first. When the subscription is rate-limited, the pool can use the key and incur API charges. Once the subscription is eligible again, it takes priority even if the key served the previous turn. Claude subscriptions and Anthropic API keys follow the same rule. The configured routing strategy and session affinity choose between accounts within each group.
 
+After a provider returns HTTP 429, the broker waits at least 15 seconds before retrying that request, including on a different account. A longer `Retry-After` applies to the account that sent it. An error with no next attempt returns without waiting.
+
 Priority does not change the model or override a deliberate billing choice: `pool:openai` uses OpenAI API keys, and a pinned account never switches to a sibling. Pin a subscription if you want an error rather than API-key fallback. The footer shows which account served the last chat request.
 
 ### Subscription models
 
-A pool can only prefer a subscription for models the subscription lists. The broker reads each Claude and ChatGPT subscription's model list from the provider with that account's own sign-in, using oh-my-pi's discovery: ChatGPT's Codex model list and Anthropic's `/v1/models`. It does this when the broker starts and at most every 15 minutes after that, whenever Credne asks for the account's models. Until the first read finishes, an account serves oh-my-pi's bundled list, and a pool request waits for the read before it chooses an account. Without this, a model newer than the bundled list (for example a new GPT release that both a ChatGPT plan and an OpenAI key offer) would always go to the billed key. A failed read keeps the current list and is retried after a minute. API-key accounts keep the list read when the key was added.
+The broker reads subscription models from the provider at startup. On demand it refreshes subscriptions and API keys that support model discovery. It shares concurrent reads for each account and reuses a successful list for 15 minutes. A failed read keeps the last list and allows another attempt after a minute. Explicit model lists in `config.yaml` stay fixed. Discovery never repeats a paid enrollment check.
+
+For example, when a new Astra version appears on your account, `/model astra` selects the newest version available to you. An exact model choice stays in effect while it is available. When a saved version disappears, Credne looks for another version of that family on the same provider.
 
 Opening `/model` refreshes the account list from a running broker, so newly discovered models appear without starting a new session. Listing models never starts the broker.
 
@@ -134,7 +140,7 @@ The classifier is registered with the other models of the account from the catal
 
 ## Jev (TypeSafe) accounts
 
-Jev is TypeSafe's classifier model. Credne uses it to rate delegated tasks for the [subagent tier classifier](subagents.md#tier-classifier), ahead of `gpt-6-luna`. Add a TypeSafe API key with `/accounts add jev` (or `/accounts add typesafe`): name the account, then paste the key. The broker checks the key against TypeSafe's model list before it stores the account.
+Jev is TypeSafe's classifier model. Credne uses it to rate delegated tasks for the [subagent tier classifier](subagents.md#tier-classifier) and to decide whether a context file is related to a prompt for the [relevance gate](configuration.md#relevance-gate), ahead of `gpt-6-luna`. Add a TypeSafe API key with `/accounts add jev` (or `/accounts add typesafe`): name the account, then paste the key. The broker checks the key against TypeSafe's model list before it stores the account.
 
 A TypeSafe account has no chat models, so it never adds models to a model list or to `pool:all`. It offers the Jev models its key lists as classifiers, which appear in `ctx.modelRegistry.getAvailableOfType("classifier")` and work with `classify()`:
 
@@ -157,6 +163,7 @@ Jev is part of the intended setup, but Credne works without it. At session start
 | `/accounts switch [account]` | Switch this session and remember the account or pool for new sessions. The current model stays if the account offers it. Other running sessions are not affected. |
 | `/accounts default [account]` | Same as `/accounts switch`. |
 | `/accounts add [kind]` | Add an account. See "Adding accounts". |
+| `/accounts login [account]` | Sign in again to an existing subscription. |
 | `/accounts remove [account]` | Remove a broker-managed account and delete its stored credential. Interactive mode asks for confirmation. |
 | `/accounts enable\|disable [account]` | Turn an account on or off without removing it. |
 | `/accounts reset [account]` | Clear the broker's cooldown for an account, for example after its usage window has reset. |
@@ -202,7 +209,9 @@ The footer shows the account of the current session:
 
 ## Switching accounts mid-session
 
-The conversation history is kept when you switch accounts, and the next request continues it. Credne sends the whole history, including earlier reasoning with its signatures, and oh-my-pi decides what the target can accept. Providers sign or encrypt reasoning for the account and model that produced it, so another account or model cannot replay it as is. oh-my-pi then replays that reasoning as plain text or leaves it out. Visible text, tool calls and tool results are kept unchanged. Inside a pool the same rule applies when the conversation moves to another account or an account rejects reasoning from another account.
+Switching accounts keeps the original transcript, including signed and encrypted reasoning. When you move from a ChatGPT subscription to an OpenAI API key on the same model, the broker tries to replay eligible encrypted reasoning on the official OpenAI Responses endpoint. For example, if OpenAI accepts the item, the turn continues on the API key. If OpenAI refuses it as `invalid_encrypted_content`, the API adapter retries once on that same key without the encrypted items, keeping available summaries, messages, tool calls and results. Credne never decrypts the item or replaces the original in the transcript.
+
+This handoff applies to leading reasoning that accompanies an answer or tool call on a completed turn marked by the broker as coming from the official ChatGPT endpoint. Rebuild and restart the broker and update the CLI before generating the ChatGPT turn. Older unmarked turns, different models, custom API endpoints and the reverse switch (API key to ChatGPT) keep their normal replay behavior.
 
 oh-my-pi recognizes its own earlier turns by the provider and API it resolved for the model, for example `anthropic` and `anthropic-messages`. New broker turns record the provider and API that actually produced the response. For example, a turn served by ChatGPT through `pool:all` keeps its Codex identity even when an OpenAI API key also offers that model. On replay oh-my-pi can recognize compatible history without guessing from the pool name. For older turns Credne falls back to `catalog.json` when the route has an unambiguous identity.
 

@@ -1,4 +1,5 @@
 import {
+	decodePrintableKey,
 	Editor,
 	type EditorOptions,
 	type EditorTheme,
@@ -33,6 +34,7 @@ export class CustomEditor extends Editor {
 	public onSpaceHold?: (end: AbortSignal) => void;
 	public readonly wantsKeyRelease = true;
 	private dictation?: Dictation;
+	private dictationHold?: AbortSignal;
 	private spacePress?: { timer: NodeJS.Timeout; hold?: AbortController };
 	public actionHandlers: Map<AppKeybinding, () => unknown> = new Map();
 
@@ -141,7 +143,11 @@ export class CustomEditor extends Editor {
 		return this.dictation?.preview;
 	}
 
-	startDictation(onDone: (result: DictationResult) => void, target: DictationTarget = defaultDictationTarget()): void {
+	startDictation(
+		onDone: (result: DictationResult) => void,
+		target: DictationTarget = defaultDictationTarget(),
+		hold?: AbortSignal,
+	): void {
 		if (this.dictation) throw new Error("Dictation is already active.");
 		const cursor = this.getCursor();
 		this.dictation = new Dictation(
@@ -151,10 +157,12 @@ export class CustomEditor extends Editor {
 			() => this.tui.requestRender(),
 			(result) => {
 				this.dictation = undefined;
+				this.dictationHold = undefined;
 				this.tui.requestRender();
 				onDone(result);
 			},
 		);
+		this.dictationHold = hold;
 		this.tui.requestRender();
 	}
 
@@ -194,7 +202,7 @@ export class CustomEditor extends Editor {
 		const read = this.tui.terminal.beginSpacePress?.();
 		if (!read) return false;
 		// Below Windows' minimum typematic delay (250 ms), so a hold wins before hardware repeats.
-		const threshold = performance.now() + 200;
+		const threshold = performance.now() + 180;
 		const timer = setInterval(() => {
 			const press = this.spacePress;
 			if (!press) return;
@@ -216,16 +224,34 @@ export class CustomEditor extends Editor {
 			if (space) this.endSpacePress("release");
 			return; // The base editor would otherwise insert printable release events.
 		}
-		if (this.dictation) {
-			if (!isKeyRepeat(data)) {
-				if (this.keybindings.matches(data, "tui.select.cancel")) this.cancelDictation();
-				else if (
-					this.keybindings.matches(data, "app.editor.dictate") ||
-					this.keybindings.matches(data, "tui.input.tab")
-				)
-					this.finishDictation();
+		const dictation = this.dictation;
+		if (dictation) {
+			if (this.keybindings.matches(data, "tui.select.cancel")) {
+				if (!isKeyRepeat(data)) this.cancelDictation();
+				return;
 			}
-			return;
+			if (this.keybindings.matches(data, "app.editor.dictate") || this.keybindings.matches(data, "tui.input.tab")) {
+				if (!isKeyRepeat(data)) this.finishDictation();
+				return;
+			}
+			const hold = this.spacePress?.hold;
+			if (
+				space ||
+				!hold ||
+				hold.signal !== this.dictationHold ||
+				!dictation.isStarting ||
+				!(
+					/^[^\p{Cc}]/u.test(data) ||
+					decodePrintableKey(data) !== undefined ||
+					data.startsWith("\x1b[200~") ||
+					this.keybindings.matches(data, "app.clipboard.pasteImage")
+				)
+			) {
+				return;
+			}
+			// Keep polling until release so repeats of the discarded Space press stay suppressed.
+			hold.abort("discard");
+			dictation.cancel();
 		}
 		if (this.spacePress) {
 			if (this.spacePress.hold) {

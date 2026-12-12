@@ -1,5 +1,5 @@
 // Hosted web search on a Claude or ChatGPT subscription, sent by oh-my-pi's own search providers (omp-search/).
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { normalizeAnthropicBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { type Account, HttpError } from "./accounts.ts";
 import { searchAnthropic } from "./omp-search/anthropic.ts";
@@ -62,11 +62,13 @@ export async function searchOnModel(
 	model: Model<Api>,
 	search: SearchRequest,
 	signal: AbortSignal,
+	fetch: FetchImpl,
 ): Promise<ScopedResponse> {
 	const params: SearchParams = {
 		query: search.query,
 		systemPrompt: webSearchSystemPrompt,
 		signal,
+		fetch,
 		timeoutMs: DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000,
 		authStorage: account.storage,
 		// The broker stores Anthropic's base with `/v1`; OMP's catalog model, which its search reads, has none.

@@ -127,7 +127,11 @@ In fullscreen mode, these actions control the transcript and take precedence ove
 | `app.suspend` | `ctrl+z` (None on Windows) | Suspend to background |
 | `app.editor.dictate` | `f4` | Set up or start local dictation (`/dictate`); while recording, press again or Tab to insert the transcript, or Escape to discard it |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`externalEditor`, `$VISUAL`, `$EDITOR`, Notepad on Windows, or `nano` elsewhere) |
-| `app.clipboard.pasteImage` | `ctrl+v` (`alt+v`, `ctrl+v` on Windows and WSL) | Paste files on macOS, images, or text from clipboard |
+| `app.clipboard.pasteImage` | `alt+v`, `ctrl+v` | Read the clipboard to attach images or paste file paths or plain text |
+
+To send a screenshot from PowerShell, copy it with `Win+Shift+S`, then press `Alt+V` in the Credne prompt. The draft shows a quoted image path even if the terminal cannot display pictures. Leave the quoted path in the draft to send the image, or delete it before submitting to leave the image out.
+
+Images copied from Windows Explorer or macOS Finder use their original file paths without making another copy. Repeated pastes of the same screenshot reuse one temporary file in the current session. Other copied files are pasted as paths.
 
 On native Windows, `app.suspend` has no default because Windows terminals do not support Unix job control. If you assign it manually, Pi shows a status message instead of suspending. WSL uses the normal `ctrl+z` and `fg` behavior.
 

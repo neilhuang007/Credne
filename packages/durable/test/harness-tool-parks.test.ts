@@ -22,9 +22,11 @@ import {
 	MemoryStorage,
 	type Storage,
 	type TaskId,
+	type ToolExecutionResult,
 	type ToolPark,
 	type ToolRegistration,
 	ToolResultEntry,
+	ToolTask,
 	type WakeReason,
 	wrapTool,
 } from "@earendil-works/pi-durable";
@@ -33,7 +35,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ExecutionEnv } from "../src/env/index.ts";
 import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";
 import { allEntries, type ChatSetup, chatSetup, openChat, waitFor } from "./chat-support.ts";
-import { addTask, addTool } from "./harness-support.ts";
+import { addHooks, addTask, addTool } from "./harness-support.ts";
 import { context } from "./session-support.ts";
 import { aborted, abortedWith, completed, deferred } from "./task-support.ts";
 
@@ -193,9 +195,13 @@ describe("parking on a signal", () => {
 		opened = await open(setup, await openNodeSqliteStorage(path));
 		await waitFor(() => !opened.harness.wake().active);
 		expect(runs).toHaveLength(1);
-		await opened.harness.signal(id, Done, "done", { text: "later" }, context);
+		expect(await opened.harness.signal(id, Done, "done", { text: "later" }, context)).toBe("delivered");
 		expect((await (await opened.harness.submission(submissionId, context))!.wait(context)).status).toBe("done");
-		expect(runs).toHaveLength(2);
+		expect(runs).toEqual([
+			{ wake: undefined, checkpoint: undefined },
+			{ wake: { reason: "signal", signal: Done.name, key: "done" }, checkpoint: { build: 1 } },
+		]);
+		expect(text(results(await allEntries(opened.root))[0])).toBe("later|<harness>\n[info] run 1\n</harness>");
 		await opened.harness.close(context);
 	});
 });
@@ -299,9 +305,20 @@ describe("invalid parks", () => {
 		};
 		for (const [name, returned] of Object.entries(parks)) {
 			const setup = chatSetup();
+			const hooked: ToolExecutionResult[] = [];
+			addHooks(setup.registry, ToolTask, {
+				afterTool: (_call, result) => {
+					hooked.push(result);
+					return undefined;
+				},
+			});
+			let taskId: TaskId | undefined;
 			addTool(
 				setup.registry,
-				tool(name, async () => returned as never),
+				tool(name, async (_args, api) => {
+					taskId = api.taskId;
+					return returned as never;
+				}),
 			);
 			setup.faux.setResponses([call(name), DONE]);
 			const { harness, root } = await open(setup);
@@ -310,8 +327,13 @@ describe("invalid parks", () => {
 			const [result] = results(await allEntries(root));
 			expect(result!.isError).toBe(true);
 			expect(text(result)).toContain(`Tool ${name} returned an invalid park`);
-			const id = (await slotOf(harness))?.taskId;
-			expect(id).toBeUndefined();
+			expect(hooked).toMatchObject([{ isError: true, diagnostics: [{ code: "invalid_park" }] }]);
+			if (taskId === undefined) throw new Error(`Expected task for ${name}`);
+			expect((await harness.getTask(taskId, context))?.state).toMatchObject({
+				status: "terminal",
+				outcome: { status: "failed", error: { message: `Tool ${name} returned an invalid park` } },
+			});
+			expect(await slotOf(harness)).toBeUndefined();
 			await harness.close(context);
 		}
 	});

@@ -73,6 +73,7 @@ import {
 	MissingSessionCwdError,
 } from "./core/session-cwd.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
+import { pinSessionStorage, type SessionStoragePin } from "./core/session-storage-maintenance.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
@@ -84,7 +85,7 @@ import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
-import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
+import { isLocalPath, normalizePath, pathsEqual, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -428,6 +429,7 @@ export async function createSessionManager(
 	cwd: string,
 	sessionDir: string | undefined,
 	settingsManager: SettingsManager,
+	beforeOpen?: (path: string) => void,
 ): Promise<SessionManager> {
 	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
 		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
@@ -448,6 +450,7 @@ export async function createSessionManager(
 			case "path":
 			case "local":
 			case "global":
+				beforeOpen?.(resolved.path);
 				return forkSessionOrExit(resolved.path, cwd, sessionDir, parsed.sessionId);
 
 			case "not_found":
@@ -462,6 +465,7 @@ export async function createSessionManager(
 		switch (resolved.type) {
 			case "path":
 			case "local":
+				beforeOpen?.(resolved.path);
 				return openSessionOrExit(resolved.path, sessionDir);
 
 			case "global": {
@@ -471,6 +475,7 @@ export async function createSessionManager(
 					console.log(chalk.dim("Aborted."));
 					process.exit(0);
 				}
+				beforeOpen?.(resolved.path);
 				return forkSessionOrExit(resolved.path, cwd, sessionDir);
 			}
 
@@ -491,6 +496,7 @@ export async function createSessionManager(
 				console.log(chalk.dim("No session selected"));
 				process.exit(0);
 			}
+			beforeOpen?.(selectedPath);
 			return SessionManager.open(selectedPath, sessionDir);
 		} finally {
 			stopThemeWatcher();
@@ -498,12 +504,13 @@ export async function createSessionManager(
 	}
 
 	if (parsed.continue) {
-		return SessionManager.continueRecent(cwd, sessionDir);
+		return SessionManager.continueRecent(cwd, sessionDir, beforeOpen);
 	}
 
 	if (parsed.sessionId) {
 		const existingSession = findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
 		if (existingSession) {
+			beforeOpen?.(existingSession.path);
 			return SessionManager.open(existingSession.path, sessionDir);
 		}
 		console.error(
@@ -615,6 +622,23 @@ export interface MainOptions {
 }
 
 export async function main(args: string[], options?: MainOptions) {
+	let pin: SessionStoragePin | undefined;
+	let pinnedPath: string | undefined;
+	const protectStartupFile = (file?: string) => {
+		if (file && pinnedPath && pathsEqual(file, pinnedPath)) return;
+		const previous = pin;
+		pin = file ? pinSessionStorage(getAgentDir(), file) : undefined;
+		pinnedPath = file;
+		previous?.release();
+	};
+	try {
+		return await runMain(args, options, protectStartupFile);
+	} finally {
+		pin?.release();
+	}
+}
+
+async function runMain(args: string[], options: MainOptions | undefined, protectStartupFile: (file?: string) => void) {
 	resetTimings();
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	setThemeJsonValidator(validateThemeJson);
@@ -752,7 +776,8 @@ export async function main(args: string[], options?: MainOptions) {
 		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
 		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
 		startupSettingsManager.getSessionDir();
-	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
+	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager, protectStartupFile);
+	protectStartupFile(sessionManager.getSessionFile());
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
@@ -769,6 +794,7 @@ export async function main(args: string[], options?: MainOptions) {
 				// Fork like `--session <id>` from another project, so the choice sticks without rewriting history (#11060).
 				case "fork":
 					sessionManager = forkSessionOrExit(sessionFile, cwd, sessionDir);
+					protectStartupFile(sessionManager.getSessionFile());
 					break;
 				case undefined:
 					process.exit(0);
@@ -946,6 +972,7 @@ export async function main(args: string[], options?: MainOptions) {
 				agentDir,
 				sessionManager,
 			});
+			protectStartupFile();
 			time("createAgentSessionRuntime");
 			const { settingsManager, modelRuntime, resourceLoader } = runtime.services;
 			setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());

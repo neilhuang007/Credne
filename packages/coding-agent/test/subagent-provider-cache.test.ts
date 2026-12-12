@@ -238,7 +238,9 @@ describe("worker Anthropic cache payloads", () => {
 		expect(child.requests).toHaveLength(0);
 	});
 
-	it("keeps the reference checkpoint on later growing requests", async () => {
+	it("renews the shared prefix without waiting again on a worker's later request", async ({ onTestFinished }) => {
+		const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+		onTestFinished(() => clock.mockRestore());
 		const selected = model("anthropic-messages");
 		const child = worker(selected);
 		const wire = transport(selected.api);
@@ -251,6 +253,7 @@ describe("worker Anthropic cache payloads", () => {
 			maxRetries: 0,
 		};
 		const reply = await anthropicStream(selected, initial, options).result();
+		clock.mockReturnValue(24 * 60_000);
 		await anthropicStream(
 			selected,
 			normalizeContext({
@@ -266,7 +269,12 @@ describe("worker Anthropic cache payloads", () => {
 		expect(payload.messages?.at(-1)?.content).toEqual([
 			{ type: "text", text: "Continue.", cache_control: { type: "ephemeral" } },
 		]);
-		expect(child.requests.map((request) => request.type)).toEqual(["cache_wait", "cache_ready"]);
+		const admission = child.requests[0];
+		if (admission.type !== "cache_wait") throw new Error("Missing first request admission");
+		expect(child.requests.slice(1)).toEqual([
+			{ type: "cache_ready", key: admission.key, startedAt: 0 },
+			{ type: "cache_ready", key: admission.key, startedAt: 24 * 60_000 },
+		]);
 	});
 });
 

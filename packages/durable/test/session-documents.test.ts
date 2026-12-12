@@ -1,4 +1,4 @@
-import type { Draft } from "@earendil-works/chord/delta";
+import { applyImmutable, type Draft } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
 	type ConversationId,
@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
 import { idFromNumber } from "../src/ids.ts";
+import { SessionImpl } from "../src/session/session.ts";
 import {
 	context,
 	createConversation,
@@ -209,12 +210,16 @@ describe("Session document transactions", () => {
 			live.items.unshift(first);
 		}, context);
 		await flush();
-		const writes = storage.commits.at(-1)!;
-		expect(writes[0]).toMatchObject({ type: "document.change", content: { kind: "delta" } });
+		const [change] = storage.commits.at(-1)!;
+		if (change?.type !== "document.change" || change.content.kind !== "delta") {
+			throw new Error("Expected a stored document delta");
+		}
 		const after = (await session.snapshot(LiveDoc, conversationId, context))!;
 		expect(after).toEqual(before);
 		expect(after).not.toBe(before);
-		expect(documentValues(publications.at(-1)!)[0]!.ops.length).toBeGreaterThan(0);
+		expect(change.content.ops.length).toBeGreaterThan(0);
+		expect(applyImmutable(before, change.content.ops)).toEqual(after);
+		expect(documentValues(publications.at(-1)!)[0]!.ops).toEqual(change.content.ops);
 	});
 
 	it("revokes escaped drafts when the callback settles", async () => {
@@ -668,9 +673,13 @@ describe("Session document transactions", () => {
 		await queued;
 		expect(await admittedSnapshot).toBeUndefined();
 		await closed;
-		const stored = await storage
-			.findDocument({ kind: "test.live", scope: { kind: "conversation", conversationId } }, "current", context)
-			.catch((error: unknown) => error);
-		expect(stored).toBeInstanceOf(Error);
+		const address = { kind: LiveDoc.definition.kind, scope: { kind: "conversation", conversationId } } as const;
+		await expect(storage.findDocument(address, "current", context)).rejects.toThrow("closed");
+		const reopened = new SessionImpl(storage.reopen());
+		try {
+			expect(await reopened.snapshot(LiveDoc, conversationId, context)).toMatchObject({ message: "queued" });
+		} finally {
+			await reopened.close(context);
+		}
 	});
 });

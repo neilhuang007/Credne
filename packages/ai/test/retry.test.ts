@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
-import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall, retryDelayMs } from "../src/utils/retry.ts";
+import {
+	isRetryableAssistantError,
+	MAX_RETRY_TIMER_MS,
+	RATE_LIMIT_RETRY_MIN_MS,
+	type RetryPolicy,
+	retryAssistantCall,
+	retryDelayMs,
+} from "../src/utils/retry.ts";
 
 const openAIExplicitRetryMessage =
 	"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
@@ -204,6 +211,32 @@ describe("retryDelayMs", () => {
 		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 5000 }, 5)).toBe(5000);
 		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 0 }, 5)).toBe(0);
 	});
+
+	it.each(["HTTP 429: retry later", "ChatGPT rate limit: retry later", "Too Many Requests", "rate_limit_exceeded"])(
+		"enforces the rate-limit retry floor even under a lower cap: %s",
+		(errorMessage) => {
+			expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 5000 }, 5, errorMessage)).toBe(
+				RATE_LIMIT_RETRY_MIN_MS,
+			);
+			expect(retryDelayMs({ baseDelayMs: 2000 }, 5, errorMessage)).toBe(32_000);
+		},
+	);
+
+	it("honors a longer rate-limit hint even under a lower backoff cap", () => {
+		const policy = { baseDelayMs: 2000, maxAgentDelayMs: 5000 };
+		expect(retryDelayMs(policy, 1, "HTTP 429: retry later; retry-after-ms=30000")).toBe(30_000);
+		expect(retryDelayMs(policy, 1, "HTTP 429: retry later; retry-after-ms=1000")).toBe(RATE_LIMIT_RETRY_MIN_MS);
+	});
+
+	it("ignores rate-limit hints for other retryable errors", () => {
+		const errorMessage = "HTTP 503: request req_a429b failed; retry-after-ms=30000";
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 1, errorMessage)).toBe(2000);
+	});
+
+	it("does not retry a rate-limit hint that would overflow the timer", () => {
+		const errorMessage = `HTTP 429: retry later; retry-after-ms=${MAX_RETRY_TIMER_MS + 1}`;
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
 });
 
 describe("retryAssistantCall", () => {
@@ -341,17 +374,20 @@ describe("retryAssistantCall", () => {
 
 	it("aborts backoff sleep via signal, returns an aborted message, and emits onRetryFinished(false)", async () => {
 		const controller = new AbortController();
-		const produce = vi.fn(async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" }));
-		const policy: RetryPolicy = { enabled: true, maxRetries: 5, baseDelayMs: 10_000 };
+		const errorMessage = "HTTP 429: retry later";
+		const produce = vi.fn(async () => fauxAssistantMessage("", { stopReason: "error", errorMessage }));
+		const policy: RetryPolicy = { enabled: true, maxRetries: 5, baseDelayMs: 10_000, maxAgentDelayMs: 5000 };
+		const onRetryScheduled = vi.fn();
 		const onRetryFinished = vi.fn();
-		const p = retryAssistantCall(produce, policy, controller.signal, { onRetryFinished });
-		// Let one error call resolve and the first backoff sleep start, then abort.
-		await vi.waitFor(() => expect(produce).toHaveBeenCalled());
+		const p = retryAssistantCall(produce, policy, controller.signal, { onRetryScheduled, onRetryFinished });
+		await vi.waitFor(() =>
+			expect(onRetryScheduled).toHaveBeenCalledWith(1, 5, RATE_LIMIT_RETRY_MIN_MS, errorMessage),
+		);
 		controller.abort();
 		const res = await p;
 		expect(res.stopReason).toBe("aborted");
 		expect(res.errorMessage).toBeUndefined();
 		expect(produce).toHaveBeenCalledTimes(1);
-		expect(onRetryFinished).toHaveBeenCalledWith(false, 1, "terminated");
+		expect(onRetryFinished).toHaveBeenCalledWith(false, 1, errorMessage);
 	});
 });

@@ -9,6 +9,7 @@
 - Added `probabilities` to classifier score answers: the probability of each level, lowest level first. `openai-decisions` and `llama-cpp-classify` always report it; System One services (`typesafe-system-one`, `cloudflare-workers-ai-system-one`) report it when their response carries it, and the field is absent otherwise.
 - Added `AssistantMessage.providerState`: opaque state the API that produced a response records on it and reads back from later requests over the same transcript. Other APIs ignore it.
 - Added the optional `prewarm(model, options)` method of `ProviderStreams` and `Provider` (`ConnectionPrewarmOptions`), which opens or keeps alive the connection of a model ahead of its next request without sending an inference request.
+- Added `serviceTier` to simple stream options so callers can request priority processing with OpenAI Responses and Codex Responses.
 
 ### Changed
 
@@ -26,6 +27,8 @@
 - Fixed non-strict Anthropic tool schemas dropping the root `additionalProperties`, so the model was not told that extra arguments are forbidden ([#12067](https://github.com/earendil-works/pi/issues/12067))
 
 - The Codex adapter now routes shared prompt-cache keys consistently over HTTP and WebSocket without sharing request IDs or conversation state.
+
+- Model request retries now wait at least 15 seconds after HTTP 429 rate limits.
 
 ### Removed
 

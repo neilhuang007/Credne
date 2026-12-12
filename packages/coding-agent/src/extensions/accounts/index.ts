@@ -5,9 +5,16 @@ import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types
 import { isToolCallEventType } from "../../core/extensions/types.ts";
 import { resolveToCwd } from "../../core/tools/path-utils.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
-import { TYPESAFE_PROVIDER } from "./catalog.ts";
-import { BrokerClient, type BrokerQuotaWindow, locateBrokerBinary } from "./client.ts";
-import { ACCOUNT_SUBCOMMANDS, type AccountCommandDeps, runAccountCommand, showModels } from "./commands.ts";
+import { findAliasRowOfModel, resolveAliasRow } from "../subagent/model-aliases.ts";
+import { accountDisplayName, accountProviderId, TYPESAFE_PROVIDER } from "./catalog.ts";
+import { type BrokerAccount, BrokerClient, type BrokerQuotaWindow, locateBrokerBinary } from "./client.ts";
+import {
+	ACCOUNT_SUBCOMMANDS,
+	type AccountCommandDeps,
+	runAccountCommand,
+	showModels,
+	signInAgain,
+} from "./commands.ts";
 import { ADD_ARGUMENTS } from "./enrollment.ts";
 import { AccountRegistry } from "./registry.ts";
 
@@ -105,6 +112,55 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 		},
 	);
 	const deps: AccountCommandDeps = { pi, client, registry };
+	const prompted = new Set<string>();
+	let prompting = false;
+	let failedTurn = false;
+	let lastLoginCheck = 0;
+
+	// A cached model can disappear between restoring the session and reading the provider's live list.
+	const recoverRetiredModel = async (ctx: ExtensionContext): Promise<void> => {
+		const current = ctx.model;
+		if (!current || !ctx.hasUI || process.env.PI_OFFLINE) return;
+		const spec = registry.provider(current.provider);
+		if (!spec || spec.disabled || spec.models.some((model) => model.id === current.id)) return;
+		const row = findAliasRowOfModel(current.id);
+		if (!row || !ctx.isIdle()) return;
+		const choices = ctx.scopedModels.length
+			? spec.models.filter((candidate) =>
+					ctx.scopedModels.some(({ model }) => model.provider === current.provider && model.id === candidate.id),
+				)
+			: spec.models;
+		const replacement = resolveAliasRow(row, choices);
+		if (replacement && (await pi.setModel(replacement, { persist: false }))) {
+			ctx.ui.notify(`${current.id} is unavailable. Using ${replacement.id} on ${spec.name}.`, "info");
+		}
+	};
+
+	const offerLogin = async (ctx: ExtensionContext, accounts: BrokerAccount[]): Promise<void> => {
+		if (!ctx.hasUI || prompting || process.env.PI_OFFLINE) return;
+		lastLoginCheck = Date.now();
+		const expired = accounts.filter(
+			(account) => account.kind === "oauth" && !account.disabled && account.lastError?.code === "login_required",
+		);
+		for (const account of accounts) if (!expired.includes(account)) prompted.delete(account.key);
+		const pending = expired.filter((entry) => !prompted.has(entry.key));
+		const account = pending.find((entry) => accountProviderId(entry.id) === ctx.model?.provider) ?? pending[0];
+		if (!account) return;
+		prompted.add(account.key);
+		prompting = true;
+		const generation = sessionGeneration;
+		try {
+			await withErrors(ctx, async () => {
+				const accepted = await ctx.ui.confirm(
+					"Sign in again?",
+					`${accountDisplayName(account)} needs a new login. You can also use /accounts login later.`,
+				);
+				if (accepted && generation === sessionGeneration) await signInAgain(deps, ctx, account);
+			});
+		} finally {
+			prompting = false;
+		}
+	};
 
 	// Jev rates delegated tasks, but a harness without it still works, so this only warns, once per process.
 	let hasWarnedAboutJev = false;
@@ -121,11 +177,14 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 		// Refresh only from an already running broker: opening a session must not start it.
 		void (async () => {
 			if (!(await client.connectExisting()) || generation !== sessionGeneration || !statusContext) return;
-			await registry.sync(statusContext);
+			const accounts = await registry.sync(statusContext);
 			// The user may have selected another model or left the session while the catalog was loading.
 			if (generation !== sessionGeneration || !statusContext) return;
 			showCurrentAccount(statusContext);
 			warnIfNoJevAccount(statusContext);
+			await recoverRetiredModel(statusContext);
+			if (generation !== sessionGeneration || !statusContext) return;
+			await offerLogin(statusContext, accounts);
 		})().catch(() => {});
 	});
 
@@ -138,7 +197,27 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 		if (model.provider !== previousModel?.provider || model.id !== previousModel.id) servingAccountKey = undefined;
 		showCurrentAccount(ctx);
 	});
-	pi.on("agent_settled", (_event, ctx) => showCurrentAccount(ctx));
+	pi.on("agent_end", ({ messages }) => {
+		const last = messages.at(-1);
+		failedTurn = last?.role === "assistant" && last.stopReason === "error";
+	});
+	pi.on("agent_settled", ({ aborted }, ctx) => {
+		showCurrentAccount(ctx);
+		if (aborted || !ctx.hasUI || process.env.PI_OFFLINE || !registry.provider(ctx.model?.provider ?? "")) return;
+		if (!failedTurn && Date.now() - lastLoginCheck < USAGE_REFRESH_MS) return;
+		// Pool failover can hide a rejected subscription even when the final answer succeeded.
+		const generation = sessionGeneration;
+		const refreshModel = failedTurn;
+		const status = refreshModel
+			? registry.sync(ctx, AbortSignal.timeout(15_000))
+			: client.listAccounts(AbortSignal.timeout(USAGE_TIMEOUT_MS));
+		void status
+			.then(async (accounts) => {
+				if (refreshModel && generation === sessionGeneration) await recoverRetiredModel(ctx);
+				if (generation === sessionGeneration && ctx.isIdle()) await offerLogin(ctx, accounts);
+			})
+			.catch(() => {});
+	});
 
 	// The accounts home holds credentials, including unused legacy files. Keep it out of model context.
 	// Shell tools run as the same OS user and are not covered; see broker/README.md.
@@ -158,7 +237,7 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 	});
 
 	pi.registerCommand("accounts", {
-		description: "Account for this session: status, list, switch, default, add, remove, enable, disable, reset",
+		description: "Manage accounts, sign in again, or choose the account for this session",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const [subcommand, ...rest] = prefix.split(/\s+/);
 			if (rest.length === 0) {
@@ -178,6 +257,11 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 						}))
 					: registry
 							.providers()
+							.filter(
+								(spec) =>
+									subcommand !== "login" ||
+									(spec.target.type === "account" && registry.isSubscriptionAccount(spec.target.key)),
+							)
 							.filter((spec) => spec.id.toLowerCase().includes(query) || spec.name.toLowerCase().includes(query))
 							.map((spec) => ({ value: `${subcommand} ${spec.id}`, label: spec.id, description: spec.name }));
 			return items.length > 0 ? items : null;

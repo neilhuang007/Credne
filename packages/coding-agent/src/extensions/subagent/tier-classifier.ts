@@ -13,6 +13,7 @@ import {
 	type ThinkingLevel,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import { selectClassifier } from "../../core/classifier-selection.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
@@ -92,7 +93,6 @@ const chatMaxTokens = 100;
 const maxTaskChars = 16_000;
 const maxObjectiveChars = 2_000;
 const maxMessageChars = 200;
-const lunaClassifierId = "gpt-6-luna";
 // The first flat object of a reply: the expected answer has no nested braces.
 const flatObjectPattern = /\{[^{}]*\}/g;
 
@@ -316,26 +316,6 @@ async function rateWithClassifier(
 	} finally {
 		deadline.clear();
 	}
-}
-
-/** The available classifier model to use: a Jev model, then `gpt-6-luna`, then any other; undefined when none is available. */
-export async function selectClassifier(
-	registry: ModelRegistry,
-	signal: AbortSignal,
-): Promise<ClassifierRef | undefined> {
-	try {
-		const available = await registry.getAvailableOfType("classifier", undefined, { signal });
-		return available.toSorted((a, b) => classifierRank(a) - classifierRank(b))[0];
-	} catch {
-		// A credential lookup that fails or runs into the deadline means no classifier for this call.
-		return undefined;
-	}
-}
-
-function classifierRank(model: ClassifierRef): number {
-	const id = model.id.toLowerCase();
-	if (id.includes("jev")) return 0;
-	return id === lunaClassifierId ? 1 : 2;
 }
 
 async function classifyRequest(request: TierRequest, call: ClassifierCall): Promise<TierOverride | undefined> {

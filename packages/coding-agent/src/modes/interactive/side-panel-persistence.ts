@@ -1,6 +1,6 @@
 // Restores session edit history and the retained Git baseline from the saved transcript.
 import { createHash } from "node:crypto";
-import { isAbsolute, normalize } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
 	editToolPath,
@@ -13,7 +13,7 @@ import { findGitPaths } from "../../core/footer-data-provider.ts";
 import type { SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { resolveToCwd } from "../../core/tools/path-utils.ts";
 import { getCwdRelativePath, getPathComparisonKey, pathsEqual } from "../../utils/paths.ts";
-import { sanitizeDisplayText } from "./components/git-changes.ts";
+import { type ChangesSnapshot, sanitizeDisplayText } from "./components/git-changes.ts";
 import { type GitRunner, runGit } from "./components/git-runner.ts";
 import { captureBaseline, emptyTreeId, type SessionBaseline } from "./components/session-baseline.ts";
 
@@ -41,13 +41,24 @@ const scanChunkSize = 1024;
 export class SessionEditHistory {
 	private readEntry?: () => SessionEntry | undefined;
 	private remainingInherited?: number;
-	private readonly seen = new Set<string>();
-	private readonly paths: string[] = [];
+	private readonly paths = new Map<string, string>();
 	private hasMore = false;
 
-	async update(session: SidePanelSession, signal: AbortSignal): Promise<RecordedSessionEdits> {
+	async update(
+		session: SidePanelSession,
+		signal: AbortSignal,
+		changes?: ChangesSnapshot,
+	): Promise<RecordedSessionEdits> {
 		if (!this.hasMore) await this.scan(session, signal);
-		return { paths: this.paths, hasMore: this.hasMore };
+		if (changes?.status !== "ready" || changes.files.length === 0) {
+			return { paths: [...this.paths.values()], hasMore: this.hasMore };
+		}
+		const listed = new Set(changes.files.map((file) => getPathComparisonKey(join(changes.root, file.path))));
+		const paths: string[] = [];
+		for (const [key, label] of this.paths) {
+			if (!listed.has(key)) paths.push(label);
+		}
+		return { paths, hasMore: this.hasMore };
 	}
 
 	private async scan(session: SidePanelSession, signal: AbortSignal): Promise<void> {
@@ -125,14 +136,13 @@ export class SessionEditHistory {
 		// Older workers could list relative paths. Leave those as reported rather than guessing the worker's CWD.
 		const absolute = isAbsolute(path);
 		const key = absolute ? getPathComparisonKey(path) : path;
-		if (this.seen.has(key)) return;
-		if (this.seen.size === maxSessionEditPaths) {
+		if (this.paths.has(key)) return;
+		if (this.paths.size === maxSessionEditPaths) {
 			this.hasMore = true;
 			return;
 		}
-		this.seen.add(key);
 		const label = absolute ? (getCwdRelativePath(path, cwd) ?? normalize(path)) : path;
-		this.paths.push(sanitizeDisplayText(label));
+		this.paths.set(key, sanitizeDisplayText(label));
 	}
 }
 
@@ -204,7 +214,9 @@ export async function loadSessionBaseline(
 	if (baseline.status !== "ready" || !isCurrentSession() || session.getSessionId() !== sessionId) return baseline;
 	try {
 		if (baseline.base !== emptyTreeId) {
-			const key = createHash("sha256").update(sessionId).digest("hex");
+			const key = createHash("sha256")
+				.update(`${sessionId}\0${getPathComparisonKey(baseline.root)}`)
+				.digest("hex");
 			const retained = await run(
 				["update-ref", `refs/credne/session-baselines/${key}`, baseline.base],
 				baseline.root,
@@ -235,13 +247,15 @@ export async function loadSessionBaseline(
 }
 
 function restoreBaseline(entries: readonly SessionEntry[], cwd: string, sessionId: string): ReadyBaseline | undefined {
+	let root: string | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type !== "custom" || entry.customType !== baselineEntryType) continue;
 		const baseline = parseBaseline(entry.data, sessionId);
 		if (!baseline) continue;
-		const repository = findGitPaths(cwd);
-		return repository && pathsEqual(repository.repoDir, baseline.root) ? baseline : undefined;
+		root ??= findGitPaths(cwd)?.repoDir;
+		if (!root) return undefined;
+		if (pathsEqual(root, baseline.root)) return baseline;
 	}
 	return undefined;
 }

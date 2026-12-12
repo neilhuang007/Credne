@@ -1,7 +1,9 @@
 // The `web_search` tool: hosted search on a Claude or ChatGPT subscription, sent by the broker through oh-my-pi.
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, type Model, RATE_LIMIT_RETRY_MIN_MS } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import { WEB_SEARCH_USAGE_ENTRY } from "../../core/session-usage.ts";
+import { sleep } from "../../utils/sleep.ts";
 import {
 	ACCOUNT_PROVIDER_PREFIX,
 	ALL_POOL,
@@ -28,6 +30,12 @@ export interface SearchResult {
 	sources: SearchSource[];
 	/** What oh-my-pi's query post-filter changed, such as sources removed outside a domain filter. */
 	notes: string[];
+	usage?: {
+		inputTokens?: number;
+		outputTokens?: number;
+		totalTokens?: number;
+		searchRequests?: number;
+	};
 }
 
 /**
@@ -59,10 +67,25 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 				servingAccount(ctx),
 				deadline,
 			)) {
+				// Only wait when another subscription can actually retry the search.
+				if (limited) await sleep(RATE_LIMIT_RETRY_MIN_MS, deadline);
 				const answer = await searchAccount(client, account.key, { modelId, sessionId, query: trimmed }, deadline);
 				if (answer.type === "limited") {
 					limited = new Error(answer.message);
 					continue;
+				}
+				// The broker reports tokens and request counts, not a dollar amount. Record the
+				// receipt separately so calls nested under another tool are counted as well.
+				if (ctx.sessionManager.getSessionId() === sessionId) {
+					const { provider, model, usage } = answer.result;
+					pi.appendEntry(WEB_SEARCH_USAGE_ENTRY, {
+						provider,
+						model,
+						input: usage?.inputTokens,
+						output: usage?.outputTokens,
+						totalTokens: usage?.totalTokens,
+						searchRequests: usage?.searchRequests,
+					});
 				}
 				return {
 					content: [{ type: "text" as const, text: formatResults(trimmed, answer.result) }],
@@ -178,9 +201,18 @@ function brokerError(payload: unknown): string | undefined {
 	return optionalText(field(field(payload, "error"), "message"));
 }
 
+function optionalCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function parseResult(payload: unknown): SearchResult {
 	const rawSources = field(payload, "sources");
 	const rawNotes = field(payload, "notes");
+	const rawUsage = field(payload, "usage");
+	const inputTokens = optionalCount(field(rawUsage, "inputTokens"));
+	const outputTokens = optionalCount(field(rawUsage, "outputTokens"));
+	const totalTokens = optionalCount(field(rawUsage, "totalTokens"));
+	const searchRequests = optionalCount(field(rawUsage, "searchRequests"));
 	const sources = (Array.isArray(rawSources) ? rawSources : []).flatMap((source): SearchSource[] => {
 		const url = optionalText(field(source, "url"));
 		const parsed = url ? URL.parse(url) : null;
@@ -197,6 +229,12 @@ function parseResult(payload: unknown): SearchResult {
 		model: optionalText(field(payload, "model")),
 		answer: optionalText(field(payload, "answer"))?.slice(0, 16_000),
 		sources,
+		...(inputTokens !== undefined ||
+		outputTokens !== undefined ||
+		totalTokens !== undefined ||
+		searchRequests !== undefined
+			? { usage: { inputTokens, outputTokens, totalTokens, searchRequests } }
+			: {}),
 		notes: (Array.isArray(rawNotes) ? rawNotes : [])
 			.flatMap((note) => (typeof note === "string" && note ? [note.slice(0, 500)] : []))
 			.slice(0, 10),

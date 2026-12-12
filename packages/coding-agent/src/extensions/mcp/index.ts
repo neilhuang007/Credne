@@ -412,22 +412,25 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const current = new Set<string>();
 			// Like Codex, all tools whose names sanitize to the same name get the hash suffix, so which
 			// one would keep the plain name does not depend on the order of the list.
-			const plain = [...new Set(connection.tools.map((tool) => tool.name))].map((tool) =>
-				createMcpToolName(server, tool),
-			);
+			const plain = new Set<string>();
+			const collisions = new Set<string>();
+			for (const tool of new Set(connection.tools.map((tool) => tool.name))) {
+				const name = createMcpToolName(server, tool);
+				if (plain.has(name)) collisions.add(name);
+				plain.add(name);
+			}
 			const assignName = (tool: string, owner: string) => {
 				const name = createMcpToolName(server, tool, (candidate) => {
 					const existing = toolOwners.get(candidate);
 					return (
-						(existing !== undefined && existing !== owner) ||
-						current.has(candidate) ||
-						plain.indexOf(candidate) !== plain.lastIndexOf(candidate)
+						(existing !== undefined && existing !== owner) || current.has(candidate) || collisions.has(candidate)
 					);
 				});
 				toolOwners.set(name, owner);
 				current.add(name);
 				return name;
 			};
+			const changes: ToolDefinition<TSchema, McpToolDetails>[] = [];
 			for (const tool of connection.tools) {
 				const definition = createMcpToolDefinition({
 					server,
@@ -454,24 +457,27 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					readableResources: () => resourceServers().some((current) => current.name === server),
 				});
 				definitions.set(definition.name, definition);
-				pi.registerTool(definition);
+				changes.push(definition);
 			}
 			serverTools.set(server, current);
 			// Tools cannot be unregistered, so tools the server dropped are re-registered as hidden. When
 			// the server offers them again they are registered with their configured exposure above.
 			for (const name of previous) {
 				const definition = definitions.get(name);
-				if (!current.has(name) && definition) pi.registerTool({ ...definition, exposure: "hidden" });
+				if (!current.has(name) && definition) changes.push({ ...definition, exposure: "hidden" });
 			}
+			pi.registerTools(changes);
 			syncResourceTools();
 		};
 
 		/** Make a disabled server's tools unreachable. */
 		const hideTools = (server: string) => {
+			const changes: ToolDefinition<TSchema, McpToolDetails>[] = [];
 			for (const name of serverTools.get(server) ?? []) {
 				const definition = definitions.get(name);
-				if (definition) pi.registerTool({ ...definition, exposure: "hidden" });
+				if (definition) changes.push({ ...definition, exposure: "hidden" });
 			}
+			pi.registerTools(changes);
 			serverTools.set(server, new Set());
 			syncResourceTools();
 		};
@@ -498,7 +504,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const wasDirect = resourceToolsExposure === "direct";
 			resourceToolsExposure = next;
 			const resourceDefinitions = createMcpResourceToolDefinitions({ exposure: next, servers: resourceServers });
-			for (const definition of resourceDefinitions) pi.registerTool(definition);
+			pi.registerTools(resourceDefinitions);
 			if (wasDirect) {
 				const names = new Set(resourceDefinitions.map((definition) => definition.name));
 				pi.setActiveTools(pi.getActiveTools().filter((name) => !names.has(name)));

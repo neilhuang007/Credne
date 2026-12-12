@@ -20,6 +20,7 @@ import type { SubagentContextSnapshot } from "./context.ts";
 import type { ModelChoice } from "./dispatch.ts";
 import { PrefixWarmup, type ReleaseWarmup } from "./prefix-warmup.ts";
 import { type WorkerChannel, type WorkerRequest, workerEnvelopeSchema } from "./worker-channel.ts";
+import { encodeWorkerConversation } from "./worker-conversation.ts";
 import { WORKER_COMPACT_FOCUS_ENV, WORKER_CONVERSATION_ENV, WORKER_FLAG } from "./worker-prompt.ts";
 import { workerTools } from "./worker-tools.ts";
 
@@ -199,7 +200,7 @@ export function cacheHitRate(usage: { input: number; cacheRead: number; cacheWri
 /** Prepares the private RPC inputs before a durable worker can be registered by its parent. */
 export function prepareWorkerStorage(directory: string, defaults: DispatchDefaults, resolved: ResolvedAgent): void {
 	if (!resolved.agent) return;
-	const files = newWorkerFiles(directory, defaults, resolved.agent, resolved.cwd);
+	const { files } = newWorkerFiles(workerFilePaths(directory), defaults, resolved.agent, resolved.cwd);
 	fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
 	fs.mkdirSync(directory, { mode: 0o700 });
 	try {
@@ -268,6 +269,7 @@ class ProcessWorker implements WorkerSession {
 	private agentName: string;
 	private channel: WorkerChannel;
 	private warmup: PrefixWarmup;
+	private cacheAdmission?: Extract<WorkerRequest, { type: "cache_wait" }>;
 	private onUsage?: OnUsageCallback;
 	private onFileChange?: (absolutePath: string) => void;
 	private lifetimeUsage: UsageTotals;
@@ -477,14 +479,17 @@ class ProcessWorker implements WorkerSession {
 				`Unknown agent: ${this.agentName}. Available agents: ${this.resolved.available.map((agent) => agent.name).join(", ") || "none"}`,
 			);
 		const directory = this.storage?.directory ?? (await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-")));
-		const { sessionPath, promptPath, conversationPath } = workerFilePaths(directory);
-		const inheritedContext = this.storage?.inheritedContext ?? this.defaults.context.mode !== "fresh";
+		const paths = workerFilePaths(directory);
+		const { sessionPath, promptPath } = paths;
+		let conversationPath: string | undefined;
 		if (this.storage) {
 			// The CLI creates a fresh session for an absent or empty explicit path; never pass it either here.
-			await Promise.all([
+			[, , conversationPath] = await Promise.all([
 				checkWorkerFile(sessionPath, "transcript"),
 				checkWorkerFile(promptPath, "agent prompt"),
-				...(inheritedContext ? [checkWorkerFile(conversationPath, "inherited context")] : []),
+				this.storage.inheritedContext
+					? checkWorkerFile(paths.conversationPath, "inherited context", paths.compressedConversationPath)
+					: undefined,
 			]);
 			this.unlockSession = await lockfile
 				.lock(sessionPath, {
@@ -495,15 +500,17 @@ class ProcessWorker implements WorkerSession {
 				});
 		} else {
 			this.tempDir = directory;
+			const prepared = newWorkerFiles(paths, this.defaults, this.resolved.agent, this.resolved.cwd);
+			conversationPath = prepared.conversationPath;
 			await Promise.all(
-				newWorkerFiles(directory, this.defaults, this.resolved.agent, this.resolved.cwd).map(([file, content]) =>
+				prepared.files.map(([file, content]) =>
 					fs.promises.writeFile(file, content, { encoding: "utf8", mode: 0o600, flag: "wx" }),
 				),
 			);
 		}
 		try {
 			if (this.disposed) throw new Error("Worker was disposed");
-			this.launch(this.resolved.agent, sessionPath, promptPath, inheritedContext ? conversationPath : undefined);
+			this.launch(this.resolved.agent, sessionPath, promptPath, conversationPath);
 			await this.command({ type: "get_state" });
 		} catch (error) {
 			if (this.process) this.fail(new Error(errorText(error)));
@@ -743,6 +750,12 @@ class ProcessWorker implements WorkerSession {
 		const active = this.active;
 		if (!active || active.aborted) throw new Error("Worker cache request has no active run");
 		if (request.type === "cache_ready") {
+			if (
+				this.cacheAdmission?.key === request.key &&
+				this.cacheAdmission.sharedKey &&
+				request.startedAt !== undefined
+			)
+				this.warmup.touchShared(this.cacheAdmission.sharedKey, request.startedAt);
 			if (active.cacheKey === request.key) this.endWarmup(active, true);
 			return null;
 		}
@@ -753,6 +766,7 @@ class ProcessWorker implements WorkerSession {
 			active.warmupController = new AbortController();
 			active.warmupAdmission = undefined;
 		}
+		this.cacheAdmission = request;
 		active.cacheKey = request.key;
 		active.warmupAdmission ??= this.waitForCache(active, request);
 		await active.warmupAdmission;
@@ -856,6 +870,7 @@ class ProcessWorker implements WorkerSession {
 	private async releaseProcess(): Promise<void> {
 		await this.closeProcess();
 		this.initialization = undefined;
+		this.cacheAdmission = undefined;
 		this.stderr = "";
 		this.closing = false;
 		this.releasing = undefined;
@@ -898,25 +913,31 @@ class ProcessWorker implements WorkerSession {
 
 /** Resolves private launch inputs without opening any files. */
 export function workerFilePaths(directory: string) {
+	const conversationPath = path.join(directory, "parent-conversation.md");
 	return {
 		sessionPath: path.join(directory, "session.jsonl"),
 		// Prompts can exceed the Windows command line limit.
 		promptPath: path.join(directory, "agent-prompt.md"),
-		conversationPath: path.join(directory, "parent-conversation.md"),
+		conversationPath,
+		compressedConversationPath: `${conversationPath}.zst`,
 	};
 }
 
 function newWorkerFiles(
-	directory: string,
+	paths: ReturnType<typeof workerFilePaths>,
 	defaults: DispatchDefaults,
 	agent: SubagentConfig,
 	cwd: string,
-): [string, string][] {
+): { files: [string, string | Buffer][]; conversationPath: string | undefined } {
 	// Agent files are an external declaration boundary; an empty body must not select Pi's main prompt.
 	if (!agent.systemPrompt.trim()) throw new Error(`Agent ${agent.name} has an empty system prompt`);
-	const { sessionPath, promptPath, conversationPath } = workerFilePaths(directory);
-	const files: [string, string][] = [[promptPath, agent.systemPrompt]];
-	if (defaults.context.mode !== "fresh") files.push([conversationPath, defaults.context.conversation]);
+	const files: [string, string | Buffer][] = [[paths.promptPath, agent.systemPrompt]];
+	let conversationPath: string | undefined;
+	if (defaults.context.mode !== "fresh") {
+		const compressed = encodeWorkerConversation(defaults.context);
+		conversationPath = compressed ? paths.compressedConversationPath : paths.conversationPath;
+		files.push([conversationPath, compressed ?? defaults.context.conversation]);
+	}
 	const header: SessionHeader = {
 		type: "session",
 		version: CURRENT_SESSION_VERSION,
@@ -925,15 +946,20 @@ function newWorkerFiles(
 		cwd,
 	};
 	// Header last: a worker can be attached only after both of its prompt inputs are ready.
-	files.push([sessionPath, serializeJsonLine(header)]);
-	return files;
+	files.push([paths.sessionPath, serializeJsonLine(header)]);
+	return { files, conversationPath };
 }
 
-async function checkWorkerFile(file: string, name: string): Promise<void> {
-	const entry = await fs.promises.stat(file).catch((error: unknown) => {
+async function checkWorkerFile(file: string, name: string, fallback?: string): Promise<string> {
+	let entry: fs.Stats;
+	try {
+		entry = await fs.promises.stat(file);
+	} catch (error) {
+		if (fallback && (error as NodeJS.ErrnoException).code === "ENOENT") return checkWorkerFile(fallback, name);
 		throw new Error(`Cannot resume worker: ${name} is unavailable at ${file}: ${errorText(error)}`);
-	});
+	}
 	if (!entry.isFile() || entry.size === 0) throw new Error(`Cannot resume worker: ${name} is invalid at ${file}`);
+	return file;
 }
 
 function updateStreamingMessage(

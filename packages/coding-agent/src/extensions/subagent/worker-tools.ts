@@ -2,6 +2,7 @@
 
 const defaultAgentTools = ["read", "bash", "edit", "write", "tool_search"];
 const messagingTools = ["list_agents", "send_agent_message"];
+const sharedToolOrder = [...messagingTools, ...defaultAgentTools];
 const mainOnlyTools = new Set([
 	"subagent",
 	"steer_agent",
@@ -25,10 +26,12 @@ const mainOnlyTools = new Set([
 	"read_mcp_resource",
 ]);
 
-/** Returns sorted agent tools plus messaging; MCP tools must be discovered with tool_search. */
+/** Puts messaging and allowed standard tools first so different profiles have a stable common prefix. */
 export function workerTools(tools: string[] | undefined): string[] {
 	const selected = (tools ?? defaultAgentTools).filter(
 		(name) => !mainOnlyTools.has(name) && !name.startsWith("mcp__") && !name.includes("*"),
 	);
-	return [...new Set([...selected, ...messagingTools])].sort();
+	const remaining = new Set([...messagingTools, ...selected]);
+	const shared = sharedToolOrder.filter((name) => remaining.delete(name));
+	return [...shared, ...[...remaining].sort()];
 }

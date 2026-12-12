@@ -59,6 +59,20 @@ export type ServedByListener = (providerId: string, accountKey: string, modelId:
 
 type AccountProvider = Provider & Pick<AccountProviderSpec, "upstream" | "poolAccounts">;
 
+/** Whether this model routes to OpenAI's Responses or ChatGPT Codex service, including through a broker pool. */
+export function supportsOpenAIFastMode(model: Model<Api>, provider: AccountProvider | undefined): boolean {
+	const upstream = model.api === OMP_NATIVE_API ? upstreamIdentity(provider?.upstream, model.id) : model;
+	if (upstream) {
+		return (
+			(upstream.provider === "openai" && upstream.api === "openai-responses") ||
+			(upstream.provider === "openai-codex" && upstream.api === "openai-codex-responses")
+		);
+	}
+	// A pool can serve the same ID on either a ChatGPT subscription or an OpenAI API key.
+	const member = provider?.poolAccounts?.find((account) => account.models.some((entry) => entry.id === model.id));
+	return member !== undefined && sharedRouteFamily(familyOf(member.provider)) === "openai";
+}
+
 /** Identifies the upstream prompt-cache mechanism even when a pool has no single upstream adapter. */
 export function brokerPromptCacheKind(
 	provider: AccountProvider | undefined,

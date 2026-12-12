@@ -13,6 +13,21 @@ For programmatic creation, persistence, and tree navigation, see the [`SessionMa
 
 By default, `<session-id>` is a UUID. Callers can supply a custom ID through the SDK or `--session-id`. For `<path>`, Pi removes the leading path separator and replaces `/`, `\\`, and `:` with `-`.
 
+## Storage tiers on Windows
+
+On local NTFS, the harness can change **how Windows stores the bytes** without changing the JSONL file, its path, or the conversation tree. This is separate from `/compact`, which changes the context sent to the model. Time is measured from the transcript's last write, not its creation date.
+
+| Whole-file storage tier | Main transcript | Private worker transcript |
+| --- | --- | --- |
+| Ordinary NTFS compression, suitable for appends | Under 24 hours | Under 1 hour |
+| XPRESS4K | 24 hours to 7 days | 1 hour to 1 day |
+| XPRESS16K | 7 to 30 days | 1 to 7 days |
+| LZX, the densest tier | 30 days or more | 7 days or more |
+
+A runtime that opens a managed main session schedules a low-priority pass after 30 seconds, then about every 15 minutes while the harness is running. A pass stops after 12 changed transcripts or after finishing the file that takes it to 128 MiB of changed content. Main and worker files share the budget. Pinned main sessions and workers with a transcript lock marker are skipped; maintenance never steals a worker lock. Files below 64 KiB stay in the ordinary NTFS tier. The pass only visits the agent directory's `sessions` and private `subagents` stores. It does not rewrite external `--session` files or exports.
+
+Opening an older transcript for reading needs no import. When the conversation is written again, Windows releases its denser encoding; that write starts its age clock again. The first write after a long idle period can take longer than an ordinary append. Whole-file tiering requires local NTFS and permission to run the bundled Windows PowerShell helper. Unsupported filesystems and restricted environments keep their existing storage behavior.
+
 ## Deleting Sessions
 
 Sessions can be removed by deleting their `.jsonl` files under `~/.pi/agent/sessions/`.
@@ -45,6 +60,8 @@ For TypeScript definitions in your project, inspect `node_modules/@earendil-work
 A `message` entry stores an [`AgentMessage`](message-types.md). Message content blocks, roles, usage, and message timestamps are defined in [Message Types](message-types.md).
 
 Session entry timestamps are ISO 8601 strings. The nested message timestamp is a Unix timestamp in milliseconds.
+
+Large worker and planning report `details` may be stored as `packedWorkerReportDetails: { codec, bytes, data }`. `data` is base64-encoded zstd (`zstd-base64-v1`) or, in earlier files, deflate (`deflate-base64-v1`); `bytes` is the length of the original UTF-8 JSON. The harness packs only 8 KiB–16 MiB details when the envelope saves at least 10%. Message content, IDs, and usage remain readable JSON. Use `parseSessionEntries()` or `SessionManager.open()` to recover the full details, or export the branch as JSONL.
 
 ## Entry Base
 

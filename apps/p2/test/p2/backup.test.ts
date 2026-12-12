@@ -135,23 +135,33 @@ describe("backup to a folder (fake provider)", () => {
 });
 
 describe("without backup", () => {
-	it("keeps no outbox in the stores", async () => {
-		const previous = process.env.P2_BACKUP_DIR;
+	it("keeps no outbox in the server's existing store", async (t) => {
+		const { P2_BACKUP, P2_BACKUP_DIR } = process.env;
+		delete process.env.P2_BACKUP;
 		delete process.env.P2_BACKUP_DIR;
+		t.after(() => {
+			if (P2_BACKUP !== undefined) process.env.P2_BACKUP = P2_BACKUP;
+			if (P2_BACKUP_DIR !== undefined) process.env.P2_BACKUP_DIR = P2_BACKUP_DIR;
+		});
 		const fixture = await startFixture();
+		t.after(() => fixture.close());
+		const backup = await fixture.server.host.get(Backup, {}, BACKGROUND_CONTEXT);
 		try {
-			const backup = await fixture.server.host.get(Backup, {}, BACKGROUND_CONTEXT);
 			assert.equal(backup.device.value, null);
-			backup.release();
 		} finally {
-			await fixture.close();
-			if (previous !== undefined) process.env.P2_BACKUP_DIR = previous;
+			backup.release();
 		}
-		const store = await openStore(
-			sqliteBackend(await openNodeSqliteDatabase(join(fixture.dataDir, "server", "store.sqlite"))),
-			BACKGROUND_CONTEXT,
-		);
+		const sessions = await holdIn(fixture.browser(), Sessions, {}, "owner");
+		await sessions.create({ cwd: fixture.workspace, title: "Not backed up" }, BACKGROUND_CONTEXT);
+		sessions.release();
+
+		// Stop the writer before reopening, but keep the fixture directory until the assertions are done.
+		await fixture.server.close();
+		const path = join(fixture.dataDir, "server", "store.sqlite");
+		assert.ok(existsSync(path), "reopen the server's store, not a new SQLite file");
+		const store = await openStore(sqliteBackend(await openNodeSqliteDatabase(path)), BACKGROUND_CONTEXT);
 		try {
+			assert.ok(store.lastSeq > 0, "the store contains committed data");
 			assert.equal(store.outbox, undefined);
 		} finally {
 			await store.close(BACKGROUND_CONTEXT);

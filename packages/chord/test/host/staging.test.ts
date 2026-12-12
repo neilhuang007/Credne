@@ -172,22 +172,47 @@ describe("staging: recorded declarations decide the fate", () => {
 		const store = await memoryStore();
 		const V1 = defineTable("items", { version: 1, columns: { id: str(), name: str() }, key: ["id"] });
 		const V2 = evolveTable(V1, (t) => t.rename("name", "title"));
+		const Items = local("app.items", {
+			version: 1,
+			params: {},
+			members: { write: method(str()), read: method(undefined, str()) },
+		});
+		const original = () =>
+			defineFacet((h) =>
+				h.serve(Items, (_, self) => {
+					const items = self.table(V1);
+					return {
+						write: async (name, ctx) => {
+							await self.tx((tx) => tx.put(items, { id: "one", name }), ctx);
+							return null;
+						},
+						read: async (ctx) => (await items.get({ id: "one" }, ctx))!.name,
+					};
+				}),
+			);
+		const migrated = defineFacet((h) =>
+			h.serve(Items, (_, self) => {
+				const items = self.table(V2);
+				return {
+					write: async (title, ctx) => {
+						await self.tx((tx) => tx.put(items, { id: "one", title }), ctx);
+						return null;
+					},
+					read: async (ctx) => (await items.get({ id: "one" }, ctx))!.title,
+				};
+			}),
+		);
 		const host = createHost({ store, onError: () => {} });
-		await host.load([{ name: "@test/app", facet: serveStore("v1", (self) => self.table(V1)) }], context);
-		await host.get(Store, {}, context);
-		const same = await host.reload(
-			[{ name: "@test/app", facet: serveStore("v2", (self) => self.table(V1)) }],
-			context,
-		);
-		expect(same.objects).toEqual([{ object: "app.store", kind: "restarted" }]);
-		await flushed();
-		const newer = await host.reload(
-			[{ name: "@test/app", facet: serveStore("v3", (self) => self.table(V2)) }],
-			context,
-		);
-		expect(newer.objects).toEqual([{ object: "app.store", kind: "restarted" }]);
-		await flushed();
-		expect(store.table(tableSqlName("app.store", "items"))?.version).toBe(2);
+		await host.load([{ name: "@test/app", facet: original() }], context);
+		const items = await host.get(Items, {}, context);
+		await items.write("existing item", context);
+		const same = await host.reload([{ name: "@test/app", facet: original() }], context);
+		expect(same.objects).toEqual([{ object: "app.items", kind: "restarted" }]);
+		expect(await items.read(context)).toBe("existing item");
+		const newer = await host.reload([{ name: "@test/app", facet: migrated }], context);
+		expect(newer.objects).toEqual([{ object: "app.items", kind: "restarted" }]);
+		expect(await items.read(context)).toBe("existing item");
+		expect(store.table(tableSqlName("app.items", "items"))?.version).toBe(2);
 		await host.close(context);
 		await store.close(context);
 	});

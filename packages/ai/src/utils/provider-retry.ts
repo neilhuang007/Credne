@@ -1,3 +1,4 @@
+import { isRateLimitErrorMessage, MAX_RETRY_TIMER_MS, RATE_LIMIT_RETRY_MIN_MS } from "./retry.ts";
 import { isSubscriptionUsageLimit } from "./usage-limit.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
@@ -41,33 +42,41 @@ function isRetryableProviderError(error: ProviderError): boolean {
 function validateServerRetryDelayMs(
 	delayMs: number,
 	maxRetryDelayMs: number | undefined,
-	providerErrorMessage: string,
+	error: ProviderError,
 ): number {
-	const maxDelayMs = maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+	const cap = maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+	const maxDelayMs = error.status === 429 ? Math.min(cap > 0 ? cap : MAX_RETRY_TIMER_MS, MAX_RETRY_TIMER_MS) : cap;
 	if (maxDelayMs > 0 && delayMs > maxDelayMs) {
-		throw new Error(
-			`Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxDelayMs / 1000)}s). ${providerErrorMessage}`,
-		);
+		const message = `Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxDelayMs / 1000)}s). ${error.message}`;
+		throw new Error(error.status === 429 ? `HTTP 429: ${message}; retry-after-ms=${Math.ceil(delayMs)}` : message);
 	}
 	return delayMs;
 }
 
-function getRetryDelayMs(error: ProviderError, retryIndex: number, maxRetryDelayMs: number | undefined): number {
-	const retryAfterMs = error.headers?.get("retry-after-ms");
+/** Reads the provider's retry delay from millisecond, seconds, or HTTP date headers. */
+export function getServerRetryDelayMs(headers: Headers | undefined): number | undefined {
+	const retryAfterMs = headers?.get("retry-after-ms");
 	if (retryAfterMs) {
 		const value = Number.parseFloat(retryAfterMs);
-		if (Number.isFinite(value)) return validateServerRetryDelayMs(value, maxRetryDelayMs, error.message);
+		if (Number.isFinite(value)) return value;
 	}
 
-	const retryAfter = error.headers?.get("retry-after");
+	const retryAfter = headers?.get("retry-after");
 	if (retryAfter) {
 		const seconds = Number.parseFloat(retryAfter);
 		const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000;
-		if (Number.isFinite(delayMs)) return validateServerRetryDelayMs(delayMs, maxRetryDelayMs, error.message);
+		if (Number.isFinite(delayMs)) return delayMs;
 	}
+	return undefined;
+}
 
-	const exponentialDelay = Math.min(0.5 * 2 ** retryIndex, 8) * 1000;
-	return exponentialDelay * (1 - Math.random() * 0.25);
+function getRetryDelayMs(error: ProviderError, retryIndex: number, maxRetryDelayMs: number | undefined): number {
+	const serverDelayMs = getServerRetryDelayMs(error.headers);
+	const delayMs =
+		serverDelayMs === undefined
+			? Math.min(0.5 * 2 ** retryIndex, 8) * 1000 * (1 - Math.random() * 0.25)
+			: validateServerRetryDelayMs(serverDelayMs, maxRetryDelayMs, error);
+	return error.status === 429 ? Math.max(RATE_LIMIT_RETRY_MIN_MS, delayMs) : delayMs;
 }
 
 function createAbortError(): Error {
@@ -104,7 +113,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * request AbortSignal, so callers must invoke the SDK with `maxRetries: 0` and
  * wrap the request with this helper. Provider-requested delays above
  * `maxRetryDelayMs` fail immediately (60 seconds by default); set it to zero to
- * disable the limit.
+ * disable the limit. A retried HTTP 429 always waits at least 15 seconds.
  */
 export async function retryProviderRequest<T>(
 	request: () => Promise<T>,
@@ -124,8 +133,28 @@ export async function retryProviderRequest<T>(
 				if (isSubscriptionUsageLimit(error.message)) throw error;
 				throw new Error(`Subscription usage limit reached: ${error.message}`, { cause: error });
 			}
-			if (retriesRemaining <= 0 || !isRetryableProviderError(error)) throw error;
-			if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
+			if (
+				!isRetryableProviderError(error) ||
+				(error.status !== undefined && options.noRetryStatuses?.includes(error.status))
+			)
+				throw error;
+			if (retriesRemaining <= 0) {
+				if (error.status === 429) {
+					const message = isRateLimitErrorMessage(error.message) ? error.message : `HTTP 429: ${error.message}`;
+					const serverDelayMs = getServerRetryDelayMs(error.headers);
+					if (serverDelayMs !== undefined && serverDelayMs > 0) {
+						throw Object.assign(
+							new Error(`${message}; retry-after-ms=${Math.ceil(serverDelayMs)}`, { cause: error }),
+							{
+								status: error.status,
+								headers: error.headers,
+							},
+						);
+					}
+					error.message = message;
+				}
+				throw error;
+			}
 
 			const retryIndex = maxRetries - retriesRemaining;
 			retriesRemaining--;

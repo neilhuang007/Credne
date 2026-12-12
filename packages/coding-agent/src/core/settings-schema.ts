@@ -183,15 +183,35 @@ const CodemodeSettingsSchema = Type.Object({
 	),
 });
 
-function tierClassifierMode(options?: TSchemaOptions) {
+/** How a classifier's answer or a background review is used: not made, recorded only, or recorded and acted on. */
+function classifierMode(options?: TSchemaOptions) {
 	return Type.Union([Type.Literal("off"), Type.Literal("shadow"), Type.Literal("apply")], options);
 }
 
-const TierClassifierModeSchema = tierClassifierMode();
+const TierClassifierModeSchema = classifierMode();
+
+const ContextFilesGateModeSchema = classifierMode();
+
+const ContextFilesSettingsSchema = Type.Object({
+	relevanceGate: Type.Optional(
+		classifierMode({
+			description:
+				'Asks a classifier model, after a run\'s first turn that used tools, whether each context file the model does not have yet is related to the task. "shadow" sends every file with the prompt and records the answers. "apply" holds the files back until the answers, then sends every file the classifier is not confident is unrelated; a run that uses no tools gets none of them. Without a classifier model every file is sent with the prompt.',
+			default: SETTINGS_DEFAULTS.contextFiles.relevanceGate,
+		}),
+	),
+	upkeep: Type.Optional(
+		classifierMode({
+			description:
+				'Once a run has used tools, at most once a day per project, a background worker on the light-tier model of the current account checks the project\'s context files against the codebase and the recent sessions. "shadow" records its report of what it would correct or remove. "apply" also lets it edit the context files of the project and the documentation it comes across (README.md files and Markdown files under a docs directory). Without a light-tier model nothing runs. "off" stops only the automatic runs; /dream runs it at any time.',
+			default: SETTINGS_DEFAULTS.contextFiles.upkeep,
+		}),
+	),
+});
 
 const SubagentSettingsSchema = Type.Object({
 	tierClassifier: Type.Optional(
-		tierClassifierMode({
+		classifierMode({
 			description:
 				'Rates how demanding each delegated task is before it is dispatched, with a classifier model or, when none is available, with the light-tier chat model of the current account. "shadow" records the rating and dispatches as usual. "apply" also uses the rated tier in place of the tier of the agent profile when the classifier is confident.',
 			default: SETTINGS_DEFAULTS.subagents.tierClassifier,
@@ -431,6 +451,7 @@ export const SettingsSchema = Type.Object(
 		warnings: Type.Optional(WarningSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		subagents: Type.Optional(SubagentSettingsSchema),
+		contextFiles: Type.Optional(ContextFilesSettingsSchema),
 		sessionDir: Type.Optional(
 			Type.String({
 				description: "Custom session storage directory, in the same format as the --session-dir CLI flag.",
@@ -544,6 +565,7 @@ export interface WarningSettings extends Static<typeof WarningSettingsSchema> {}
 export type CodemodeMode = Static<typeof CodemodeModeSchema>;
 export interface CodemodeSettings extends Static<typeof CodemodeSettingsSchema> {}
 export type TierClassifierMode = Static<typeof TierClassifierModeSchema>;
+export type ContextFilesGateMode = Static<typeof ContextFilesGateModeSchema>;
 export type DefaultProjectTrust = NonNullable<SettingsInput["defaultProjectTrust"]>;
 export type QuietStartup = NonNullable<SettingsInput["quietStartup"]>;
 export type TransportSetting = NonNullable<SettingsInput["transport"]>;

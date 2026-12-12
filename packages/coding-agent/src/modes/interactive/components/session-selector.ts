@@ -278,7 +278,8 @@ class SessionList implements Component, Focusable {
 	private allSessions: SessionInfo[] = [];
 	private filteredSessions: FlatSessionNode[] = [];
 	private selectedIndex: number = 0;
-	private selectionTouched = false;
+	private preserveSelection = false;
+	private selectLatestWhileLoading = false;
 	// Session to select once it appears, while a progressive reload has not yet delivered it
 	private pendingSelectedPath?: string;
 	private searchInput: Input;
@@ -370,17 +371,35 @@ class SessionList implements Component, Focusable {
 		this.pathKeys.clear();
 	}
 
+	enterScope(scope: SessionScope): void {
+		this.selectLatestWhileLoading = scope === "all";
+	}
+
 	/**
 	 * @param partial true when more sessions are still loading; a selected session missing from a
 	 * partial list stays the selection target until it arrives
 	 */
 	setSessions(sessions: SessionInfo[], showCwd: boolean, partial = false): void {
-		const pendingPath = this.selectionTouched ? this.pendingSelectedPath : undefined;
-		const selectedPath = this.selectionTouched ? (pendingPath ?? this.getSelectedSessionPath()) : undefined;
+		const selectedPath = this.preserveSelection
+			? (this.pendingSelectedPath ?? this.getSelectedSessionPath())
+			: undefined;
 		this.allSessions = sessions;
 		this.showCwd = showCwd;
 		this.filterSessions(this.searchInput.getValue());
-		if (!this.selectionTouched) {
+		if (this.selectLatestWhileLoading) {
+			this.selectedIndex = 0;
+			let latestActivity = -Infinity;
+			for (const [index, { session }] of this.filteredSessions.entries()) {
+				const activity = session.modified.getTime();
+				if (activity > latestActivity) {
+					latestActivity = activity;
+					this.selectedIndex = index;
+				}
+			}
+			this.preserveSelection = this.filteredSessions.length > 0;
+			this.pendingSelectedPath = undefined;
+			this.selectLatestWhileLoading = partial;
+		} else if (!this.preserveSelection) {
 			this.selectedIndex = 0;
 		} else if (selectedPath) {
 			const selectedIndex = this.filteredSessions.findIndex((node) => node.session.path === selectedPath);
@@ -498,8 +517,7 @@ class SessionList implements Component, Focusable {
 
 			// Right side: message count and age
 			const age = formatSessionDate(session.modified);
-			const msgCount = String(session.messageCount);
-			let rightPart = `${msgCount} ${age}`;
+			let rightPart = session.isPreview ? `≥${session.messageCount} ~${age}` : `${session.messageCount} ${age}`;
 			if (this.showCwd && session.cwd) {
 				rightPart = `${shortenHomePath(session.cwd)} ${rightPart}`;
 			}
@@ -664,8 +682,9 @@ class SessionList implements Component, Focusable {
 
 	private moveSelection(offset: number): void {
 		if (this.filteredSessions.length === 0) return;
+		this.selectLatestWhileLoading = false;
 		this.selectedIndex = Math.max(0, Math.min(this.filteredSessions.length - 1, this.selectedIndex + offset));
-		this.selectionTouched = true;
+		this.preserveSelection = true;
 		this.pendingSelectedPath = undefined;
 	}
 
@@ -674,8 +693,9 @@ class SessionList implements Component, Focusable {
 		this.searchInput.handleInput(keyData);
 		const query = this.searchInput.getValue();
 		if (before === query) return;
+		this.selectLatestWhileLoading = false;
 		this.filterSessions(query);
-		this.selectionTouched = this.getSelectedSessionPath() !== undefined;
+		this.preserveSelection = this.getSelectedSessionPath() !== undefined;
 		this.pendingSelectedPath = undefined;
 	}
 }
@@ -1083,6 +1103,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		const sessions = this.scope === "current" ? this.currentSessions : this.allSessions;
 		const loading = (this.scope === "current" ? this.currentLoad : this.allLoad) !== null;
 		this.header.setScope(this.scope);
+		this.sessionList.enterScope(this.scope);
 		this.setLoading(loading);
 		this.sessionList.setSessions(sessions ?? [], this.scope === "all", loading || sessions === null);
 		this.requestRender();

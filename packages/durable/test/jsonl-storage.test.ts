@@ -402,6 +402,7 @@ describe("Pico JsonlStorage publication and recovery", () => {
 			context,
 		);
 		expect(await readLines(join(directory, `task-${taskId}.jsonl`))).toHaveLength(2);
+		await storage.close(context);
 
 		const reopened = await openStorage(directory);
 		expect(await reopened.task(taskId, context)).toEqual(pendingTask(taskId, "second"));
@@ -427,6 +428,7 @@ describe("Pico JsonlStorage publication and recovery", () => {
 		const partial = await readFile(join(directory, `task-${taskId}.jsonl`));
 		expect(partial.at(-1)).not.toBe(0x0a);
 		expect([...partial].filter((byte) => byte === 0x0a)).toHaveLength(1);
+		await storage.close(context);
 
 		const reopened = await openStorage(directory);
 		expect(await reopened.task(taskId, context)).toBeUndefined();
@@ -435,11 +437,13 @@ describe("Pico JsonlStorage publication and recovery", () => {
 
 	it("poisons the storage when an append fails after its batches applied, before a waiting read goes on (review)", async () => {
 		const directory = await tempDirectory();
+		const entered = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		class FailingJoin extends NodeExecutionEnv {
 			fail = false;
 			override async joinPath(parts: string[], callContext: Context): Promise<Result<string, FileError>> {
 				if (!this.fail) return super.joinPath(parts, callContext);
+				entered.resolve();
 				await gate.promise;
 				return err(new FileError("unknown", "injected path resolution failure"));
 			}
@@ -462,11 +466,12 @@ describe("Pico JsonlStorage publication and recovery", () => {
 			() => {},
 			context,
 		);
-		// Started while the batches are in memory and the append waits.
-		const read = storage.conversation(conversationId, context);
+		const failedCommit = expect(committing).rejects.toThrow("poisoned");
+		await entered.promise;
+		// Start the read after the commit entered the failing filesystem operation.
+		const failedRead = expect(storage.conversation(conversationId, context)).rejects.toThrow("poisoned");
 		gate.resolve();
-		await expect(committing).rejects.toThrow("poisoned");
-		await expect(read).rejects.toThrow("poisoned");
+		await Promise.all([failedCommit, failedRead]);
 		await storage.close(context);
 		const reopened = await openStorage(directory);
 		expect(await reopened.conversation(conversationId, context)).toBeUndefined();
@@ -1071,11 +1076,12 @@ describe("Pico JsonlStorage publication and recovery", () => {
 				{
 					type: "document.create",
 					record: sessionDocument(documentId),
-					content: { kind: "base", version: 1, value: { text: "kept" } },
+					content: { kind: "base", version: 1, value: { text: "kept €" } },
 				},
 			],
 			context,
 		);
+		await storage.close(context);
 		const sidecarPath = join(directory, `doc-${documentId}.jsonl`);
 		const mainPath = join(directory, "main.jsonl");
 		const sidecarSize = (await stat(sidecarPath)).size;
@@ -1087,6 +1093,7 @@ describe("Pico JsonlStorage publication and recovery", () => {
 		const reopened = await openStorage(directory);
 		expect((await stat(sidecarPath)).size).toBe(sidecarSize);
 		expect((await stat(mainPath)).size).toBe(mainSize);
+		expect((await reopened.document(documentId, "current", context))?.value).toEqual({ text: "kept €" });
 		expect(
 			await commitWrites(
 				reopened,
@@ -1250,7 +1257,8 @@ describe("Pico JsonlStorage publication and recovery", () => {
 describe("JsonlStorage batches", () => {
 	it("appends a batch's markers in one write and recovers a shorter prefix from a torn one", async () => {
 		const directory = await tempDirectory();
-		const storage = await openStorage(directory);
+		const env = new InstrumentedEnv({ cwd: directory });
+		const storage = await openStorage(directory, env);
 		await createRoot(storage);
 		const documentId = await storage.mintId<DocumentId>();
 		await commitWrites(
@@ -1279,11 +1287,13 @@ describe("JsonlStorage batches", () => {
 				content: { kind: "delta", version: 1, ops: [["s", ["n"], index + 1]] },
 			},
 		]);
+		env.clear();
 		// Reads wait for the append: a read started while it runs sees every batch durable.
 		const result = storage.commit(batches, () => {}, context);
 		const read = storage.entry(entries[2]!, context);
 		expect(await result).toEqual({ stored: 3 });
-		expect(await read).toBeDefined();
+		expect((await read)?.commitSeq).toBe(5);
+		expect(env.operations.filter((operation) => operation === "append:main.jsonl")).toEqual(["append:main.jsonl"]);
 		const main = await readFile(mainPath, "utf8");
 		const markers = main
 			.slice(before)
@@ -1307,6 +1317,7 @@ describe("JsonlStorage batches", () => {
 			context,
 		);
 		expect(seq).toBe(5);
+		await reopened.close(context);
 		const again = await openStorage(directory);
 		expect((await again.document(documentId, "current", context))?.value).toEqual({ n: 9 });
 	});

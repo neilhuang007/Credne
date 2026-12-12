@@ -1,6 +1,6 @@
 # credne-broker
 
-Credne keeps its CLI and agent loop on Node. One Bun daemon per accounts home owns shared provider credentials and requests. It uses the unmodified `@oh-my-pi/pi-ai` 19.1.0 auth storage, OAuth providers, model catalog, and auth gateway.
+Credne keeps its CLI and agent loop on Node. One Bun daemon per accounts home owns shared provider credentials and requests. It uses the unmodified `@oh-my-pi/pi-ai` 19.5.1 auth storage, OAuth providers, model catalog, and auth gateway.
 
 All Credne instances discover the same daemon through `broker.json`. They do not start separate provider cores. Chat history, tools, and agent loops remain in each CLI session.
 
@@ -23,7 +23,7 @@ Credne finds the executable through `PI_ACCOUNTS_BROKER`, its package `bin` dire
 | --- | --- | --- |
 | `--home` | `$PI_CODING_AGENT_DIR/accounts` or `~/.pi/agent/accounts` | Shared accounts home |
 | `--idle-timeout` | `30m` | Exit after inactivity; `0` disables idle exit |
-| `--max-concurrency-per-account` | `0` | In-flight inference limit per account; `0` is unlimited |
+| `--max-concurrency-per-account` | `0` | Default in-flight inference limit per account; `0` is unlimited |
 | `--anthropic-base-url` | `https://api.anthropic.com` | Anthropic API-key endpoint |
 | `--openai-base-url` | `https://api.openai.com` | OpenAI API-key endpoint |
 | `--typesafe-base-url` | `https://api.typesafe.ai` | TypeSafe API-key endpoint |
@@ -48,7 +48,7 @@ OMP owns every provider request. The broker chooses the account and observes the
 
 Problem: a request that the broker reshaped could differ from what OMP itself sends. A rewritten cache marker or a dropped signature would then fail only through the broker, and OMP's own recovery would never see it.
 
-Credne sends OMP pi-native requests to OMP’s auth gateway router. Claude requests always use the client’s original pi-native bytes. The only optional change to the conversation layout is for eligible first-party OpenAI models: the broker can represent newly discovered tools as native `additional_tools` history items instead of adding them to the start of the conversation. All provider-wire conversion remains with OMP. OMP resolves the account's credential and refreshes it on expiry and after a 401, reshapes the context for the provider, signs and compresses Claude requests, retries, and recovers from rejected thinking signatures. Provider bodies and responses pass through unchanged.
+Credne sends OMP pi-native requests to OMP’s auth gateway router. Claude requests always use the client’s original pi-native bytes. For eligible first-party OpenAI models the broker can represent newly discovered tools as native `additional_tools` history items. On a ChatGPT subscription → OpenAI API-key switch it can also offer same-model encrypted reasoning as a native reasoning item without adopting the source response ID or any other account-bound state. Only turns marked from a successful, official ChatGPT response qualify. OMP’s Responses adapter handles an explicit encrypted-content refusal by rebuilding the request without those items on the same account. All provider-wire conversion remains with OMP. OMP resolves the account's credential and refreshes it on expiry and after a 401, reshapes the context for the provider, signs and compresses Claude requests, retries, and recovers from rejected thinking signatures. Provider bodies and responses pass through unchanged.
 
 The broker's only seam is the router's `fetch`. It calls OMP's own default transport for the model: Claude Code's HTTP/1.1 TLS profile for Anthropic Messages, plain `fetch` for everything else, under OMP's User-Agent, extra CA and proxy layers. It returns the answer untouched and records its status and `Retry-After`. An Anthropic 400 that reports an empty credit balance is recorded as a 402 with a one-hour cooldown; OMP still sees the 400.
 
@@ -96,6 +96,8 @@ Beyond the legacy account IDs above, `/providers` lists supported OMP provider I
 
 Subscription login supports browser redirects, manual callback submission, status, and cancellation. Callbacks must match the pending redirect destination and state. Signing in to an existing identity renews its credential but reports that no account was added. Its disabled setting remains.
 
+A rejected subscription that needs a fresh login reports `lastError.code` as `login_required`. Pass its `accountKey` to `/logins` to renew that specific account. The broker checks the returning identity before updating the stored credential. A successful renewal keeps the existing account and clears the error.
+
 ### Read-only user configuration
 
 Edit `config.yaml` and restart to change its accounts. Enable, disable, and delete return 409 for config accounts. Cooldown reset still works.
@@ -120,6 +122,35 @@ api-keys:
 
 The broker accepts literal model names and custom headers that do not override credentials or transport controls. Unsupported options such as a proxy, model alias, provider prefix, or weighted routing stop startup with a diagnostic instead of silently changing which account or upstream serves a request. Back up `config.yaml` before adapting it; the broker does not edit it.
 
+### Opt-in account limits
+
+When several sessions use the same broker, `routing.account-limits` can pace their inference requests before they reach the provider. Without entries, there is no broker-side request pacing and the daemon uses its existing `--max-concurrency-per-account` setting.
+
+First add the OAuth or API-key account and start the broker. Use the `url` and `token` in `<home>/broker.json` to make an authenticated `GET /credne/v1/accounts` request. Copy the matching account's **`id`** into `config.yaml`, not its `label`, base64url `key`, or `X-Credne-Account` value. The IDs below are examples; replace them with your own.
+
+```yaml
+routing:
+  account-limits:
+    "claude-legacy.json":
+      requests-per-minute: 30
+      max-concurrency: 2
+    "claude:apikey:8de1fc2e6baf":
+      requests-per-minute: 20
+      shared-budget: work-organization
+    "claude:apikey:9769269db720":
+      requests-per-minute: 20
+      max-concurrency: 1
+      shared-budget: work-organization
+```
+
+`requests-per-minute` is a required positive integer, at most 9,007,199,254,740,991. Starts are spaced evenly rather than released in bursts. Each account has its own rate budget unless it names a nonempty `shared-budget`; use a shared budget only when those accounts draw from the same quota. Accounts with the same budget name must have the same rate. `max-concurrency`, when set, must be a positive integer within the same range and always limits each account separately, even within a shared budget. If omitted, the daemon flag still applies.
+
+Pacing HTTP inference includes chat retries, paid judge calls, and hosted search, but not authentication, model discovery, or connection prewarming. Use the final upstream URL for an opted-in account: the broker does not follow inference redirects because the redirected send would escape pacing. Each rate budget and each account concurrency limit can have at most 64 waiting requests, with at most 8 per session so one session cannot take all the places. Each opted-in wait lasts at most 30 seconds before the broker can refuse it locally. Optional cache refreshes never queue; they can skip when there is no immediate capacity. Pacing does not rewrite request bytes or insert cache markers. Provider token quotas still apply, and the broker does not coordinate with other machines or clients that call the provider directly.
+
+After the first paced activity, authenticated `GET /credne/v1/accounts` includes `admission` counters for the account: `sends` counts dispatched inference attempts, `rateLimitEvents` counts upstream HTTP 429 responses, and `waitMs` is cumulative time spent waiting for admission in the broker, rounded to milliseconds. These counters are kept in memory only, not written to disk. To evaluate an opt-in rollout, compare those counters with existing provider-reported cache reads in inference usage; the broker does not infer cache hits from the queue.
+
+Configuration is read at startup, not watched. Installing an upgrade does not automatically enable pacing or restart the daemon. To reload the file, send authenticated `POST /credne/v1/shutdown` to the running daemon using the discovery URL and token, then let Credne start it again on demand or run it with the same `--home` and flags. This stops the shared broker for every attached client and clears its in-memory pacing state.
+
 ## IPC v1
 
 Read URL, token, and PID from `<home>/broker.json`. Supply `Authorization: Bearer <token>` or `x-api-key: <token>`. Account keys are base64url encodings of IDs.
@@ -128,7 +159,7 @@ Read URL, token, and PID from `<home>/broker.json`. Supply `Authorization: Beare
 | --- | --- |
 | `GET /health` | Backend, versions, PID, start time, account count |
 | `POST /shutdown` | Stop shared daemon |
-| `GET /accounts` | Credential-free account descriptions |
+| `GET /accounts` | Credential-free account descriptions and optional in-memory admission counters |
 | `GET /accounts/{key}/models` | Account model descriptions: ID, kind, limits, cost, and the OMP `provider` and `api` the account's router resolves the model to |
 | `GET /accounts/{key}/usage` | Normalized live subscription windows and credits |
 | `POST /accounts/{key}/disable`, `/enable` | Change account state |
@@ -136,7 +167,7 @@ Read URL, token, and PID from `<home>/broker.json`. Supply `Authorization: Beare
 | `DELETE /accounts/{key}` | Remove account and credential |
 | `GET /providers` | List supported provider IDs, names, and enrollment methods. |
 | `POST /api-keys` `{provider,name,key}` | Validate and add a key for an advertised API-key provider. |
-| `POST /logins` `{provider}` | Start an advertised OAuth flow. Show any `riskWarning` before continuing. Device-code flows supply a verification URL and user code. |
+| `POST /logins` `{provider, accountKey?}` | Start an advertised OAuth flow. Show any `riskWarning` before continuing. Device-code flows supply a verification URL and user code. |
 | `POST /logins/{state}/acknowledge` `{"answer":"yes"}` | Continue only after the user accepts the displayed warning. If they decline, cancel with `DELETE /logins/{state}`. |
 | `GET /logins/{state}` | `wait`, `ok`, or `error`; optional account/error |
 | `POST /logins/{state}/callback` `{redirectUrl}` | Submit complete browser redirect |

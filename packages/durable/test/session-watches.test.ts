@@ -598,7 +598,8 @@ describe("Session document watches", () => {
 			state.items.splice(0, 1);
 		}, context);
 		await flush();
-		expect(replica).toEqual(watch.value);
+		expect(replica).toEqual({ value: 3, items: ["b"], retained: { label: "stable" } });
+		expect(watch.value).toEqual(replica);
 		await watch.stop();
 	});
 

@@ -390,6 +390,8 @@ export type ProviderImagesOptions = ImagesOptions & Record<string, unknown>;
 export interface SimpleStreamOptions extends StreamOptions {
 	/** Provider-neutral tool selection for simple requests. When omitted, adapters use provider-specific behavior. */
 	toolChoice?: ToolChoice;
+	/** Requested service tier for OpenAI Responses and Codex Responses. Other adapters ignore it. */
+	serviceTier?: OpenAIResponsesOptions["serviceTier"];
 	reasoning?: ThinkingLevel;
 	/** Ask a capable provider to return a durable handle and continue the request asynchronously. */
 	deferred?: boolean | { window?: "15m" | "1h" | "24h" };

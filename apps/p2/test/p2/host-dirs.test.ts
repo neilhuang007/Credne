@@ -35,11 +35,17 @@ test("lays out the server's and each session's directory, private, with the outb
 	assert.equal(session.outbox, undefined);
 	await server.close(context);
 	await session.close(context);
-	const mode = (path: string) => statSync(path).mode & 0o777;
-	assert.equal(mode(serverDirectory(data)), 0o700);
-	assert.equal(mode(sessionDirectory(data, "s1")), 0o700);
-	assert.equal(mode(hostStore(sessionDirectory(data, "s1"))), 0o600);
-	assert.equal(mode(hostStore(serverDirectory(data))), 0o600);
+	for (const directory of [serverDirectory(data), sessionDirectory(data, "s1")]) {
+		const dir = statSync(directory);
+		const file = statSync(hostStore(directory));
+		assert.ok(dir.isDirectory(), directory);
+		assert.ok(file.isFile(), hostStore(directory));
+		// Windows stat masks do not report POSIX owner/group/other permissions.
+		if (process.platform !== "win32") {
+			assert.equal(dir.mode & 0o777, 0o700, directory);
+			assert.equal(file.mode & 0o777, 0o600, hostStore(directory));
+		}
+	}
 });
 
 test("refuses a data directory in the old layout", (t) => {
@@ -60,6 +66,11 @@ test("turns off the outbox of a store that had one", async (t) => {
 	assert.notEqual(before.outbox, undefined);
 	await before.close(context);
 	const after = await openHostStore(sessionDirectory(data, "s1"), { outbox: false }, context);
-	assert.equal(after.outbox, undefined);
 	await after.close(context);
+	const reopened = await openHostStore(sessionDirectory(data, "s1"), {}, context);
+	try {
+		assert.equal(reopened.outbox, undefined, "the disabled setting survives reopening without an override");
+	} finally {
+		await reopened.close(context);
+	}
 });

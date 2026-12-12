@@ -86,8 +86,8 @@ const APP_KEYBINDINGS = {
 		description: "Restore queued messages",
 	},
 	"app.clipboard.pasteImage": {
-		defaultKeys: windowsKeybindings ? ["alt+v", "ctrl+v"] : "ctrl+v",
-		description: "Paste files on macOS, images, or text from clipboard",
+		defaultKeys: ["alt+v", "ctrl+v"],
+		description: "Paste clipboard images, text, or file paths from Explorer or Finder",
 	},
 	"app.sidePanel.toggle": { defaultKeys: [], description: "Toggle the side panel" },
 	// alt+up is the dequeue key outside Windows, so the panel moves to ctrl+alt there.

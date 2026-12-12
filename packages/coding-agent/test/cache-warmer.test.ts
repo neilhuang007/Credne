@@ -186,6 +186,23 @@ describe("cache warming", () => {
 		warmer.cancel();
 	});
 
+	it("records an oversized cache hit and stops replaying that request", async () => {
+		vi.useFakeTimers();
+		const usage = { ...warmUsage, output: 500, totalTokens: 600 };
+		const { warmer, calls, warmedEntries } = fakeRuntime({
+			result: async (model) => ({ ...response(model), usage }),
+		});
+		warmer.start(request(), current);
+		await vi.advanceTimersByTimeAsync(540_000);
+
+		expect(calls).toHaveLength(1);
+		expect(warmedEntries).toMatchObject([{ kind: "cache_warm", usage }]);
+		expect(warmer.status).toMatchObject({ state: "inactive", reason: "cache refresh exceeded its output limit" });
+		warmer.start(request(), current);
+		expect(warmer.status.state).toBe("scheduled");
+		warmer.cancel();
+	});
+
 	it("does not issue refreshes after their safe deadline", async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(0);

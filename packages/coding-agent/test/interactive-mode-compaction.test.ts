@@ -267,6 +267,7 @@ describe("InteractiveMode compaction events", () => {
 				followUp: vi.fn().mockResolvedValue(undefined),
 			},
 			isExtensionCommand: vi.fn().mockReturnValue(false),
+			getClipboardImageAttachments: Reflect.get(InteractiveMode.prototype, "getClipboardImageAttachments"),
 			updatePendingMessagesDisplay: vi.fn(),
 			showError: vi.fn(),
 		};

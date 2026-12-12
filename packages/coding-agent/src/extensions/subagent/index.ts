@@ -25,6 +25,7 @@ import type {
 	ExtensionContext,
 	NormalizedBuildSystemPromptOptions,
 } from "../../core/extensions/types.ts";
+import { SUBAGENT_COMMUNICATION } from "../../core/main-agent-prompt.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { formatReadLineRange } from "../../core/tools/render-utils.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "../../core/tools/truncate.ts";
@@ -353,12 +354,15 @@ export default function (pi: ExtensionAPI) {
 		pi.setActiveTools(pi.getActiveTools());
 	};
 	// Re-runs the loadout hooks and lists the active delegation tools (see revealTools).
-	const listDelegationTools = () => revealTools(pi, DELEGATION_TOOLS, "Here are the relevant tools for subagents:");
+	const delegationGuidance = () => {
+		const listing = revealTools(pi, DELEGATION_TOOLS, "Here are the relevant tools for subagents:");
+		return requestParent ? listing : [listing, SUBAGENT_COMMUNICATION].filter(Boolean).join("\n\n");
+	};
 	// Sets the closing section that re-sends the listing, which a compaction removed from context with
 	// the first delegation's result. The tools are revealed already, so the re-run hooks change nothing.
 	const resendTools = (options: NormalizedBuildSystemPromptOptions) => {
-		const listing = listDelegationTools();
-		if (listing) options.closingSections.subagent_tools = listing;
+		const guidance = delegationGuidance();
+		if (guidance) options.closingSections.subagent_tools = guidance;
 	};
 	pi.on("session_start", syncDelegated);
 	pi.on("session_tree", syncDelegated);
@@ -380,7 +384,7 @@ export default function (pi: ExtensionAPI) {
 		let revealed: string | undefined;
 		if (!delegated) {
 			delegated = true;
-			revealed = listDelegationTools();
+			revealed = delegationGuidance();
 		}
 		// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
 		const isError = event.toolName === "subagent" && (event.details as SubagentDetails | undefined)?.isError;
@@ -397,11 +401,11 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
 			"Bundled agents: explorer (read-only codebase search), worker (multi-step tasks), critic (review of finished changes), crazy (extremely hard problems and deep research). User and project definitions can override these names.",
-			"The harness picks each agent's model and reasoning effort from its tier, so a call needs only agent and task. Set tier, model or reasoningEffort only to override that: tier when a task is clearly easier or harder than its agent assumes, model or reasoningEffort when the user asks for one. search_models lists what the account serves when a named model does not resolve.",
+			"The harness picks each agent's model and reasoning effort from its tier, so a call needs only agent and task. Set tier, model or reasoningEffort only to override that: tier when a task is clearly easier or harder than its agent assumes, model or reasoningEffort when the user asks for one.",
 			"Use background: true for independent work while you continue, then receive each result automatically. Use foreground execution when your next step needs the result immediately.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			"Relevant subagent tools will be declared after your first call.",
-			"Overrides and turn apply at the top level or per task or chain step. turn: 0 starts fresh with only the task, -1 also gives the subagent a copy of the conversation so far with tool outputs shortened, and a positive turn number gives that copy up to a checkpoint from get_subagent_context, including task completions or reviewed milestones. The copy is captured at submission. Use list_agents, send_agent_message, interrupt_agent, continue_agent, steer_agent, and change_agent_model to coordinate workers by ID. change_agent_model changes an idle or interrupted worker's model without losing its conversation; interrupt active workers first.",
+			"Overrides and turn apply at the top level or per task or chain step. turn: 0 starts fresh with only the task, -1 also gives the subagent a copy of the conversation so far with tool outputs shortened, and a positive turn number gives that copy up to a checkpoint from get_subagent_context, including task completions or reviewed milestones. The copy is captured at submission.",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
@@ -415,6 +419,67 @@ export default function (pi: ExtensionAPI) {
 					content: [{ type: "text", text: "Subagent workers cannot delegate further tasks." }],
 					details: { mode: "single", results: [], usage: emptyUsage(), isError: true },
 				};
+			const hasChain = (params.chain?.length ?? 0) > 0;
+			const hasTasks = (params.tasks?.length ?? 0) > 0;
+			const hasSingle = Boolean(params.agent && params.task);
+			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
+			const agentScope: AgentScope = params.agentScope ?? "user";
+			let modelChoices: ModelChoice[] | undefined;
+			const makeDetails =
+				(mode: SubagentDetails["mode"], forceError = false) =>
+				(results: SingleResult[]): SubagentDetails => ({
+					mode,
+					...(modelChoices && { modelChoices }),
+					results,
+					usage: aggregateUsage(results),
+					isError: forceError || results.some(isFailedResult),
+				});
+			const dispatchError = (
+				text: string,
+				failedMode: SubagentDetails["mode"] = mode,
+			): AgentToolResult<SubagentDetails> => ({
+				content: [{ type: "text", text }],
+				details: makeDetails(failedMode, true)([]),
+			});
+
+			if (Number(hasChain) + Number(hasTasks) + Number(hasSingle) !== 1) {
+				const { agents } = discoverAgents(ctx.cwd, agentScope);
+				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
+				return dispatchError(
+					`Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
+					"single",
+				);
+			}
+			// These requests cannot start, so do not ask a classifier to rate them.
+			if (params.background && hasChain)
+				return dispatchError("Background execution supports single and parallel modes only.");
+			if (params.tasks && params.tasks.length > MAX_PARALLEL_TASKS)
+				return dispatchError(`Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`);
+			if (params.background && signal?.aborted) return dispatchError("Background dispatch cancelled.");
+
+			const discovery = discoverAgents(ctx.cwd, agentScope);
+			const agents = discovery.agents;
+			const discoveries = new Map([[path.resolve(ctx.cwd), discovery]]);
+			const resolveAgent = (name: string, cwd?: string): ResolvedAgent<AgentConfig> => {
+				const directory = path.resolve(ctx.cwd, cwd ?? ".");
+				let profiles = discoveries.get(directory);
+				if (!profiles) {
+					profiles = discoverAgents(directory, agentScope);
+					discoveries.set(directory, profiles);
+				}
+				return {
+					agent: profiles.agents.find((profile) => profile.name === name),
+					available: profiles.agents,
+					cwd: directory,
+				};
+			};
+			const resolvedChain = (params.chain ?? []).map((step) => resolveAgent(step.agent, step.cwd));
+			const resolvedTasks = (params.tasks ?? []).map((task) => resolveAgent(task.agent, task.cwd));
+			const resolvedSingle = params.agent && hasSingle ? resolveAgent(params.agent, params.cwd) : undefined;
+			const selectedAgents = hasChain ? resolvedChain : hasTasks ? resolvedTasks : [resolvedSingle!];
+			if (params.background && selectedAgents.some((item) => !item.agent))
+				return dispatchError("Unknown agent. No background jobs were started.");
+
 			const team = getWorkerTeam(pi, ctx);
 			let detached = false;
 			const foregroundIds: string[] = [];
@@ -459,57 +524,7 @@ export default function (pi: ExtensionAPI) {
 					runSignal?.removeEventListener("abort", cancel);
 				}
 			};
-			const agentScope: AgentScope = params.agentScope ?? "user";
-			const discovery = discoverAgents(ctx.cwd, agentScope);
-			const agents = discovery.agents;
-			const discoveries = new Map([[path.resolve(ctx.cwd), discovery]]);
-			const resolveAgent = (name: string, cwd?: string): ResolvedAgent<AgentConfig> => {
-				const directory = path.resolve(ctx.cwd, cwd ?? ".");
-				let profiles = discoveries.get(directory);
-				if (!profiles) {
-					profiles = discoverAgents(directory, agentScope);
-					discoveries.set(directory, profiles);
-				}
-				return {
-					agent: profiles.agents.find((profile) => profile.name === name),
-					available: profiles.agents,
-					cwd: directory,
-				};
-			};
 			const confirmProjectAgents = params.confirmProjectAgents ?? true;
-
-			const hasChain = (params.chain?.length ?? 0) > 0;
-			const hasTasks = (params.tasks?.length ?? 0) > 0;
-			const hasSingle = Boolean(params.agent && params.task);
-			const modeCount = Number(hasChain) + Number(hasTasks) + Number(hasSingle);
-
-			let modelChoices: ModelChoice[] | undefined;
-			const makeDetails =
-				(mode: "single" | "parallel" | "chain", forceError = false) =>
-				(results: SingleResult[]): SubagentDetails => ({
-					mode,
-					...(modelChoices && { modelChoices }),
-					results,
-					usage: aggregateUsage(results),
-					isError: forceError || results.some(isFailedResult),
-				});
-
-			if (modeCount !== 1) {
-				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
-						},
-					],
-					details: makeDetails("single", true)([]),
-				};
-			}
-
-			const resolvedChain = (params.chain ?? []).map((step) => resolveAgent(step.agent, step.cwd));
-			const resolvedTasks = (params.tasks ?? []).map((task) => resolveAgent(task.agent, task.cwd));
-			const resolvedSingle = params.agent ? resolveAgent(params.agent, params.cwd) : undefined;
 			const snapshots = new Map<number, DispatchDefaults["context"]>();
 			const contextFor = (turn: number) => {
 				let snapshot = snapshots.get(turn);
@@ -557,10 +572,6 @@ export default function (pi: ExtensionAPI) {
 					: undefined;
 
 			if ((agentScope === "project" || agentScope === "both") && confirmProjectAgents && ctx.hasUI) {
-				let selectedAgents: ResolvedAgent<AgentConfig>[] = [];
-				if (hasChain) selectedAgents = resolvedChain;
-				else if (hasTasks) selectedAgents = resolvedTasks;
-				else if (resolvedSingle) selectedAgents = [resolvedSingle];
 				const projectAgentsByPath = new Map<string, AgentConfig>();
 				for (const resolved of selectedAgents) {
 					if (resolved.agent?.source === "project") {
@@ -619,38 +630,16 @@ export default function (pi: ExtensionAPI) {
 			const singleDefaults = resolvedSingle ? captureDefaults(params, resolvedSingle, singleTiers[0]) : undefined;
 
 			if (params.background) {
-				if (hasChain)
-					return {
-						content: [{ type: "text", text: "Background execution supports single and parallel modes only." }],
-						details: makeDetails("chain", true)([]),
-					};
-				if (signal?.aborted)
-					return {
-						content: [{ type: "text", text: "Background dispatch cancelled." }],
-						details: makeDetails(hasTasks ? "parallel" : "single", true)([]),
-					};
+				if (signal?.aborted) return dispatchError("Background dispatch cancelled.");
 				const tasks = hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
-				if (tasks.length > MAX_PARALLEL_TASKS)
-					return {
-						content: [
-							{ type: "text", text: `Too many parallel tasks (${tasks.length}). Max is ${MAX_PARALLEL_TASKS}.` },
-						],
-						details: makeDetails("parallel", true)([]),
-					};
-				const resolved = hasTasks ? resolvedTasks : [resolvedSingle!];
 				const defaults = hasTasks ? taskDefaults : [singleDefaults!];
-				if (resolved.some((item) => !item.agent))
-					return {
-						content: [{ type: "text", text: "Unknown agent. No background jobs were started." }],
-						details: makeDetails(hasTasks ? "parallel" : "single", true)([]),
-					};
 				modelChoices = defaults.map((item) => item.modelChoice);
 				const jobIds = tasks.map(
 					(task, index) =>
 						team.spawn({
 							name: task.agent,
 							task: task.task,
-							resolved: resolved[index],
+							resolved: selectedAgents[index],
 							defaults: defaults[index],
 							onResult: notifyResult,
 						}).id,
@@ -672,18 +661,6 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			if (params.tasks && params.tasks.length > MAX_PARALLEL_TASKS)
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
-						},
-					],
-					details: makeDetails("parallel", true)([]),
-				};
-
-			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
 			const interactiveUpdate = ctx.mode === "tui" ? publishUpdate : undefined;
 			let latestUpdate: AgentToolResult<SubagentDetails> | undefined;
 			const onUpdate: OnUpdateCallback | undefined = interactiveUpdate

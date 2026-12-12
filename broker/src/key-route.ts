@@ -56,19 +56,7 @@ export class KeyRoute {
 				`${label} is not a ${vendors.join(" or ")} API-key account; the ${this.spec.api} accepts ${vendors.join(" and ")} API keys only`,
 			);
 		}
-		const release = await this.acquire(account, request.signal);
-		try {
-			// OMP's own retries and recovery run to the end for a pinned account.
-			const response = await this.send(request, account, family, body, model, false);
-			if (!response.body) {
-				release();
-				return response;
-			}
-			return new Response(releaseOnEnd(response.body, release), response);
-		} catch (error) {
-			release();
-			throw error;
-		}
+		return this.send(request, account, family, body, model, false);
 	}
 
 	private async executePooled(request: Request, pool: string, body: ArrayBuffer, model: string): Promise<Response> {
@@ -123,12 +111,22 @@ export class KeyRoute {
 		model: string,
 		failover: boolean,
 	): Promise<Response> {
-		const response = await this.spec.serve(request, account, body, model, failover);
-		if (this.fails(response, family))
-			recordFailure(account, response.status, response.headers.get("retry-after") ?? undefined);
-		const headers = new Headers(response.headers);
-		headers.set("x-credne-account", accountKey(account.record.id));
-		return new Response(response.body, { status: response.status, headers });
+		const release = await this.acquire(account, request.signal);
+		try {
+			const response = await this.spec.serve(request, account, body, model, failover);
+			if (this.fails(response, family))
+				recordFailure(account, response.status, response.headers.get("retry-after") ?? undefined);
+			const headers = new Headers(response.headers);
+			headers.set("x-credne-account", accountKey(account.record.id));
+			if (!response.body) release();
+			return new Response(response.body && releaseOnEnd(response.body, release), {
+				status: response.status,
+				headers,
+			});
+		} catch (error) {
+			release();
+			throw error;
+		}
 	}
 
 	private fails(response: Response, family: KeyFamily): boolean {

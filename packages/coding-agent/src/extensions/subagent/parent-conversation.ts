@@ -4,6 +4,7 @@
 // bytes, so the provider can cache it once for both.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import { CONTEXT_FILES_MESSAGE_TYPE } from "../../core/context-files-message.ts";
 import { filterFailedMessages } from "../../core/messages.ts";
 
 /** Opening tag of the stripped conversation. The worker cache marks the block that starts with it. */
@@ -41,6 +42,8 @@ function renderMessage(message: AgentMessage): string[] {
 		case "toolResult":
 			return [`[${message.isError ? "tool error" : "tool result"}] ${shortenOutput(contentText(message.content))}`];
 		case "custom":
+			// A worker's own session sends it the context files, so the parent's copy is left out.
+			if (message.customType === CONTEXT_FILES_MESSAGE_TYPE) return [];
 			return [`[${message.customType}] ${contentText(message.content)}`];
 		case "bashExecution":
 			return message.excludeFromContext

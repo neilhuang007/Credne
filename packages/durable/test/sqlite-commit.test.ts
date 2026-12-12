@@ -12,6 +12,7 @@ import { idFromNumber } from "../src/ids.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import { openNodeSqliteDatabase } from "../src/storage/sqlite/node.ts";
 import { SqliteStorage } from "../src/storage/sqlite/storage.ts";
+import { commitWrites } from "../src/testing/commit-writes.ts";
 import type {
 	ConversationId,
 	DocumentContent,
@@ -589,6 +590,69 @@ describe("SqliteStorage batch commit statements", () => {
 			expect(scans, sql).toEqual([]);
 		}
 	});
+});
+
+it("uses indexed searches for actual storage reads", async () => {
+	const database = await openDatabase();
+	const recording = recordStatements(database);
+	const storage = await openStorage(recording.db);
+	const conversationId = ROOT_CONVERSATION_ID;
+	const id = idFromNumber<DocumentId>(2);
+	const marker = idFromNumber<EntryId>(3);
+	const scope = { kind: "conversation", conversationId } as const;
+	const address = { kind: "indexed", scope };
+	await commitWrites(
+		storage,
+		[
+			{ type: "conversation", value: { id: conversationId } },
+			{ type: "entry", value: { id: marker, conversationId, kind: "marker", head: marker } },
+			{
+				type: "document.create",
+				record: { ...address, id, history: "rewindable", fork: "asOf" },
+				content: { kind: "base", version: 1, value: { n: 0 } },
+			},
+		],
+		context,
+	);
+	const changed = await commitWrites(
+		storage,
+		[{ type: "document.change", id, content: { kind: "delta", version: 1, ops: [["s", ["n"], 1]] } }],
+		context,
+	);
+
+	const expectSearches = async (read: () => Promise<unknown>, ...indexes: string[]) => {
+		recording.ran.length = 0;
+		await read();
+		const details = [];
+		for (const { sql, params } of recording.ran) {
+			const plan = await database.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params);
+			details.push(...plan.map(({ detail }) => detail));
+		}
+		for (const index of indexes) {
+			expect(details, index).toContainEqual(expect.stringMatching(new RegExp(`^SEARCH .*\\b${index}\\b`)));
+		}
+		expect(details.filter((detail) => detail.startsWith("SCAN "))).toEqual([]);
+	};
+	await expectSearches(() => storage.findDocument(address, "current", context), "documents_by_address");
+	await expectSearches(() => storage.findDocument(address, changed, context), "documents_by_address");
+	await expectSearches(
+		() => storage.scanDocuments({ ...address, at: "current" }, 10, undefined, context),
+		"documents_by_scope_kind",
+	);
+	await expectSearches(
+		() => storage.scanEntries({ conversationId, maxEntryId: marker }, 10, undefined, context),
+		"entries_by_conversation",
+	);
+	await expectSearches(
+		() => storage.findLatestHeadMarker(conversationId, marker, context),
+		"entry_heads_by_conversation",
+	);
+	await expectSearches(() => storage.scanTasks({ status: "pending" }, 10, undefined, context), "tasks_by_status");
+	await expectSearches(
+		() => storage.document(id, changed, context),
+		"document_revisions_by_kind",
+		"sqlite_autoindex_document_revisions_1",
+	);
 });
 
 describe("SqliteStorage batch commit regressions", () => {

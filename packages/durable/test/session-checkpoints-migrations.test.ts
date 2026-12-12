@@ -86,9 +86,23 @@ describe("Session document checkpoints", () => {
 		}, context);
 		expect(calls).toHaveLength(0);
 		expect(falseCalls).toHaveLength(0);
-		expect(documentWrites(storage.commits.at(-1)!)).toSatisfy((writes: readonly StorageWrite[]) =>
-			writes.every((write) => write.type === "document.create" && write.content.kind === "base"),
-		);
+		expect(documentWrites(storage.commits.at(-1)!)).toMatchObject([
+			{
+				type: "document.create",
+				record: { kind: "checkpoint.base" },
+				content: { kind: "base", version: 1, value: { items: [] } },
+			},
+			{
+				type: "document.create",
+				record: { kind: "checkpoint.delta" },
+				content: { kind: "base", version: 1, value: { count: 0 } },
+			},
+			{
+				type: "document.create",
+				record: { kind: "checkpoint.default" },
+				content: { kind: "base", version: 1, value: { count: 0 } },
+			},
+		]);
 
 		await session.commit(async (tx) => {
 			(await tx.doc(BaseDoc)).items.push("x");
@@ -619,7 +633,7 @@ describe("Session document migrations", () => {
 		]);
 	});
 
-	it("leaves unaccessed older documents and unavailable definitions untouched", async () => {
+	it("leaves older documents untouched until their newer definitions are accessed", async () => {
 		const FirstV1 = defineDoc<{ count: number }>({
 			checkpointWhen: () => false,
 			kind: "migration.lazy.first",
@@ -643,7 +657,7 @@ describe("Session document migrations", () => {
 			initial: () => ({ count: 0 }),
 			migrate: (value) => ({ count: value.count as number }),
 		});
-		defineDoc<{ count: number }>({
+		const SecondV2 = defineDoc<{ count: number }>({
 			checkpointWhen: () => false,
 			kind: "migration.lazy.second",
 			version: 2,
@@ -669,7 +683,14 @@ describe("Session document migrations", () => {
 			"current",
 			context,
 		);
-		expect((await storage.document(secondRecord!.id, "current", context))!.version).toBe(1);
+		expect(await storage.document(secondRecord!.id, "current", context)).toMatchObject({
+			version: 1,
+			value: { count: 2 },
+		});
+		// The migration exists but stays lazy until this document is explicitly accessed.
+		expect(await session.snapshot(SecondV2, context)).toEqual({ count: 2 });
+		expect(secondMigrations).toBe(1);
+		expect(storage.commits).toHaveLength(commits);
 	});
 });
 

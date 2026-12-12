@@ -52,8 +52,8 @@ async function main(): Promise<void> {
 				break;
 			case "--max-concurrency-per-account":
 				options.maxConcurrency = Number(value);
-				if (!Number.isInteger(options.maxConcurrency) || options.maxConcurrency < 0)
-					throw new Error("Concurrency must be a nonnegative integer.");
+				if (!Number.isSafeInteger(options.maxConcurrency) || options.maxConcurrency < 0)
+					throw new BrokerConfigError("Concurrency must be a nonnegative safe integer.");
 				break;
 			case "--anthropic-base-url":
 			case "--openai-base-url":

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
+import { getAgentDir } from "../../config.ts";
 import type { SubagentRecord } from "../../core/compaction/subagent-card.ts";
 import type { ExtensionAPI, ExtensionContext, KeybindingHints } from "../../core/extensions/types.ts";
 import type { ReadonlySessionManager } from "../../core/session-manager.ts";
@@ -37,6 +38,7 @@ import { SubagentSection, SubagentWidget, sharedWorkerSpinner } from "./widget.t
 import type { RequestParent, WorkerRequest } from "./worker-channel.ts";
 import { workerColorAt } from "./worker-color.ts";
 import {
+	type RestoredWorker,
 	readWorkerLaunch,
 	readWorkerStates,
 	saveWorkerLaunch,
@@ -83,6 +85,7 @@ export interface WorkerView extends WorkerSummary {
 	cwd: string;
 	usage: UsageStats;
 	elapsedMs: number;
+	/** Access explicitly to load this worker's history; roster rendering only needs the fields above. */
 	runs: SingleResult[];
 }
 
@@ -107,6 +110,7 @@ type Worker = WorkerAccess & {
 	modelChange?: Promise<DispatchResolution>;
 	hasStarted: boolean;
 	settledUsage: UsageStats;
+	restored?: RestoredWorker;
 	runs: SingleResult[];
 	elapsedMs: number;
 	startedAt?: number;
@@ -142,7 +146,12 @@ export function getWorkerTeam(pi: ExtensionAPI, ctx: ExtensionContext): WorkerTe
 		void owner.team?.dispose();
 		owner.sessionId = sessionId;
 		const file = ctx.sessionManager.getSessionFile();
-		owner.team = new WorkerTeam(pi, ctx.sessionManager, file && workerStoreForSession(file));
+		owner.team = new WorkerTeam(
+			pi,
+			ctx.sessionManager,
+			join(getAgentDir(), "subagent-prefix-warmup"),
+			file && workerStoreForSession(file),
+		);
 		owner.uiMounted = false;
 		if (file) owner.team.restore(ctx);
 	}
@@ -211,15 +220,16 @@ export class WorkerTeam {
 	private readonly workers = new Map<string, Worker>();
 	private readonly listeners = new Set<() => void>();
 	private readonly jobs: BackgroundJobManager<WorkerRun, SingleResult>;
-	private readonly warmup = new PrefixWarmup();
+	private readonly warmup: PrefixWarmup;
 	private readonly store?: string;
 	private warn?: (message: string) => void;
 	private readonly foregroundWaits = new Set<() => void>();
 	private isDisposed = false;
 	private disposal?: Promise<void>;
 
-	constructor(pi: ExtensionAPI, sessionManager?: ReadonlySessionManager, store?: string) {
+	constructor(pi: ExtensionAPI, sessionManager?: ReadonlySessionManager, warmupStoreDir?: string, store?: string) {
 		this.store = store;
+		this.warmup = new PrefixWarmup(warmupStoreDir);
 		this.pi = pi;
 		this.sessionManager = sessionManager;
 		this.sessionId = sessionManager?.getSessionId();
@@ -356,7 +366,8 @@ export class WorkerTeam {
 	restore(ctx: ExtensionContext): void {
 		if (!this.store) return;
 		this.warn = (message) => ctx.ui.notify(message, "warning");
-		for (const { state, usage, runs, hasState, changedFiles } of readWorkerStates(ctx.sessionManager).values()) {
+		for (const restored of readWorkerStates(ctx.sessionManager).values()) {
+			const { state, usage, hasState, changedFiles } = restored;
 			const directory = join(this.store, state.id);
 			let launch: ReturnType<typeof readWorkerLaunch> | undefined;
 			let reason = "Only a historical record is available; the private worker session was not saved.";
@@ -396,8 +407,8 @@ export class WorkerTeam {
 			worker.status = state.status;
 			worker.hasStarted = true;
 			worker.inbox = [...state.inbox];
-			worker.runs = runs;
-			worker.settledUsage = aggregateUsage(runs);
+			worker.restored = restored;
+			worker.settledUsage = { ...restored.settledUsage };
 			worker.elapsedMs = state.elapsedMs;
 			worker.changedFiles = changedFiles;
 		}
@@ -481,17 +492,20 @@ export class WorkerTeam {
 		const active = [...this.workers.values()].filter(
 			(worker) => worker.status === "running" || worker.status === "queued",
 		);
-		return active.map((worker) => ({
-			id: worker.id,
-			agent: worker.input.resolved.agent?.name ?? worker.input.name,
-			status: worker.status,
-			prompts: [...worker.runs.map((run) => run.task), ...worker.inbox],
-			messages: worker.runs.flatMap((run) => {
-				if (run.status === "pending" || run.status === "running") return [];
-				const output = getFinalOutput(run.messages) || run.errorMessage;
-				return output ? [output] : [];
-			}),
-		}));
+		return active.map((worker) => {
+			const runs = workerHistory(worker);
+			return {
+				id: worker.id,
+				agent: worker.input.resolved.agent?.name ?? worker.input.name,
+				status: worker.status,
+				prompts: [...runs.map((run) => run.task), ...worker.inbox],
+				messages: runs.flatMap((run) => {
+					if (run.status === "pending" || run.status === "running") return [];
+					const output = getFinalOutput(run.messages) || run.errorMessage;
+					return output ? [output] : [];
+				}),
+			};
+		});
 	}
 
 	/** Counts the workers without building their views. */
@@ -510,11 +524,13 @@ export class WorkerTeam {
 		if (this.isDisposed) return [];
 		return this.list().map((summary) => {
 			const worker = this.workers.get(summary.id)!;
-			const latest = worker.runs[worker.run?.resultIndex ?? worker.runs.length - 1];
+			const live = worker.runs[worker.run?.resultIndex ?? worker.runs.length - 1];
+			const latest = live ?? worker.restored?.latestRun;
 			const usage = { ...worker.settledUsage };
-			if (latest?.status === "running") addRunUsage(usage, latest.usage);
+			if (live?.status === "running") addRunUsage(usage, live.usage);
 			usage.contextTokens = latest?.usage.contextTokens ?? 0;
 			usage.firstCacheHitRate = latest?.usage.firstCacheHitRate;
+			let runs: SingleResult[] | undefined;
 			return {
 				...summary,
 				color: worker.color,
@@ -523,7 +539,10 @@ export class WorkerTeam {
 				model: summary.model ?? latest?.model,
 				usage,
 				elapsedMs: worker.elapsedMs + (worker.startedAt === undefined ? 0 : Date.now() - worker.startedAt),
-				runs: worker.runs,
+				get runs() {
+					runs ??= workerHistory(worker);
+					return runs;
+				},
 			};
 		});
 	}
@@ -540,7 +559,9 @@ export class WorkerTeam {
 		const contextWindow = ctx.modelRegistry
 			.getAvailable()
 			.find((candidate) => `${candidate.provider}/${candidate.id}` === reference)?.contextWindow;
-		const contextTokens = worker.runs.findLast((run) => run.usage.contextTokens > 0)?.usage.contextTokens;
+		const contextTokens =
+			worker.runs.findLast((run) => run.usage.contextTokens > 0)?.usage.contextTokens ??
+			worker.restored?.latestContextTokens;
 		if (!contextWindow || contextTokens === undefined) return undefined;
 		const left = (1 - contextTokens / contextWindow) * 100;
 		if (left >= LOW_CONTEXT_PERCENT) return undefined;
@@ -998,6 +1019,12 @@ export class WorkerTeam {
 			usage: emptyUsage(),
 		};
 	}
+}
+
+function workerHistory(worker: Worker): SingleResult[] {
+	const historical = worker.restored?.runs;
+	if (!historical?.length) return worker.runs;
+	return worker.runs.length ? historical.concat(worker.runs) : historical;
 }
 
 /**

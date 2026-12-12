@@ -49,6 +49,10 @@ export class Dictation {
 		);
 	}
 
+	get isStarting(): boolean {
+		return this.state === "starting";
+	}
+
 	get languageBadge(): string {
 		if (this.target.kind === "language") {
 			return this.translation ? `Translating to ${this.target.name}` : `English preview → ${this.target.name}`;

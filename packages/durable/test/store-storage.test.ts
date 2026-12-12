@@ -157,7 +157,8 @@ describe("claims and close", () => {
 		const closing = storage.close(context);
 		await commit;
 		await closing;
-		await StoreStorage.open(store, "harness", context);
+		const reopened = await StoreStorage.open(store, "harness", context);
+		expect(await reopened.conversation(ROOT_CONVERSATION_ID, context)).toEqual({ id: ROOT_CONVERSATION_ID });
 		await store.close(context);
 	});
 });
@@ -191,8 +192,20 @@ describe("the store's semantics (D4)", () => {
 			],
 			context,
 		);
-		expect(await storage.mintId()).toBe(501);
-		await store.close(context);
+		// Chord cannot infer Durable IDs from application-table puts in an archive.
+		const parts = [];
+		for await (const part of store.export(context)) {
+			parts.push(part.kind === "manifest" ? { ...part, nextId: 2 } : part);
+		}
+		const copy = await importStore(sqliteBackend(await openNodeSqliteDatabase(":memory:")), parts, context);
+		try {
+			const imported = await StoreStorage.open(copy, "harness", context);
+			expect((await imported.entry(entry.id, context))?.entry).toEqual(entry);
+			expect(await imported.mintId()).toBe(501);
+		} finally {
+			await copy.close(context);
+			await store.close(context);
+		}
 	});
 });
 
@@ -496,12 +509,16 @@ describe("Durable's views as Chord sources on the store (slice 6b §3)", () => {
 		const chat = await host.get(Chat, {}, context);
 		const calls: unknown[] = [];
 		const watch = await chat.entries.watch(context);
-		watch.start(async (call) => void calls.push(call.kind === "value" ? call.value : call.kind));
+		const delivered = Promise.withResolvers<void>();
+		watch.start(async (call) => {
+			calls.push(call.kind === "value" ? call.value : call.kind);
+			delivered.resolve();
+		});
 		const before = computes;
 		await chat.note({ kind: "test.note" }, context);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		expect(chat.entries.value).toBeGreaterThan(0);
-		expect(calls).toEqual([chat.entries.value]);
+		await delivered.promise;
+		expect(chat.entries.value).toBe(1);
+		expect(calls).toEqual([1]);
 		expect(computes - before).toBe(1);
 		await host.close(context);
 		await store.close(context);
@@ -555,11 +572,15 @@ describe("Durable's views as Chord sources on the store (slice 6b §3)", () => {
 		const live = await host.get(Live, {}, context);
 		const seen: unknown[] = [];
 		const watch = await live.n.watch(context);
-		watch.start(async (call) => void seen.push(call.kind === "value" ? call.value : call.kind));
+		const delivered = Promise.withResolvers<void>();
+		watch.start(async (call) => {
+			seen.push(call.kind === "value" ? call.value : call.kind);
+			if (call.kind === "value" && call.value === 2) delivered.resolve();
+		});
 		await live.bump(context);
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await delivered.promise;
 		expect(live.n.value).toBe(2);
-		expect(seen.at(-1)).toBe(2);
+		expect(seen).toEqual([1, 2]);
 		await host.close(context);
 		await store.close(context);
 	});

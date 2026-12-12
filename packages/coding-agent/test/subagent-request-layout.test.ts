@@ -64,7 +64,7 @@ describe("subagent request layout", () => {
 		return directory;
 	}
 
-	async function worker(cwd: string, conversation?: string): Promise<Harness> {
+	async function worker(cwd: string, conversation?: string, profile = "worker"): Promise<Harness> {
 		const conversationPath = join(cwd, "conversation.txt");
 		if (conversation !== undefined) writeFileSync(conversationPath, conversation);
 		vi.stubEnv(WORKER_CONVERSATION_ENV, conversation === undefined ? "" : conversationPath);
@@ -81,7 +81,7 @@ describe("subagent request layout", () => {
 			},
 		]);
 		extensionsResult.runtime.flagValues.set(WORKER_FLAG, true);
-		const agent = discoverBundledAgents().find((candidate) => candidate.name === "worker")!;
+		const agent = discoverBundledAgents().find((candidate) => candidate.name === profile)!;
 		const tools = workerTools(agent.tools);
 		const harness = await createHarness({
 			cwd,
@@ -175,21 +175,18 @@ describe("subagent request layout", () => {
 			const head = getInitialSystemMessage(request.messages)!;
 			const prompt = getSystemMessageText(head);
 			const agent = discoverBundledAgents().find((candidate) => candidate.name === "worker")!;
-			expect(prompt.startsWith(agent.systemPrompt)).toBe(true);
-			expect(prompt).toContain("<project_context>\nProject-specific instructions and guidelines:");
-			expect(prompt).toContain("Project rules");
-			expect(prompt.endsWith(`<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`)).toBe(true);
-			expect(prompt).not.toMatch(/Main agent instructions|Main append prompt|main-skill|Pi documentation/);
+			expect(prompt).toBe(`${agent.systemPrompt}\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`);
 			expect(head.toolsAdded?.map((tool) => tool.name)).toEqual(workerTools(agent.tools));
-			expect(request.messages.map((message) => message.role)).toEqual(["system", "user"]);
+			expect(request.messages.map((message) => message.role)).toEqual(["system", "user", "user"]);
+			// The context files are a message of their own before the task; the reference stays the first block.
+			const contextFiles = { type: "text", text: expect.stringContaining("Project rules") };
 			expect(request.messages[1]).toMatchObject({
 				role: "user",
-				content: inherited
-					? [
-							{ type: "text", text: reference },
-							{ type: "text", text: "Implement pagination." },
-						]
-					: [{ type: "text", text: "Implement pagination." }],
+				content: inherited ? [{ type: "text", text: reference }, contextFiles] : [contextFiles],
+			});
+			expect(request.messages[2]).toMatchObject({
+				role: "user",
+				content: [{ type: "text", text: "Implement pagination." }],
 			});
 		},
 	);
@@ -215,7 +212,7 @@ describe("subagent request layout", () => {
 				JSON.stringify({
 					system: getSystemMessageText(head),
 					tools: head.toolsAdded,
-					reference: firstUser.content[0],
+					referenceAndContextFiles: firstUser.content,
 				}),
 			);
 		}
@@ -228,31 +225,49 @@ describe("subagent request layout", () => {
 		for (const task of ["first task", "next task"]) {
 			const requests = capture(harness);
 			await harness.session.prompt(task);
-			const firstUser = requests[0].messages.find((message) => message.role === "user")!;
-			expect(firstUser.content).toEqual([
+			const [first, second] = requests[0].messages.filter((message) => message.role === "user");
+			expect(first.content).toEqual([
 				{ type: "text", text: reference },
-				{ type: "text", text: "first task" },
+				{ type: "text", text: expect.stringContaining("Project rules") },
 			]);
+			expect(second.content).toEqual([{ type: "text", text: "first task" }]);
 			expect(JSON.stringify(requests[0].messages).split("<parent_conversation")).toHaveLength(2);
 			expect(JSON.stringify(harness.session.messages)).not.toContain("<parent_conversation");
 		}
 	});
 
-	it("sorts custom restrictions and keeps every delegation or planning tool undeclared", () => {
-		expect(workerTools(undefined)).toEqual([
+	it("keeps the shared declarations identical up to each bundled profile's first different tool", async () => {
+		const cwd = temporaryDirectory();
+		const declarations = async (profile: string) => {
+			const harness = await worker(cwd, undefined, profile);
+			const requests = capture(harness);
+			await harness.session.prompt("Inspect the change.");
+			return getInitialSystemMessage(requests[0].messages)!.toolsAdded!;
+		};
+		const implementation = await declarations("worker");
+		expect(implementation.map((tool) => tool.name)).toEqual([
+			"list_agents",
+			"send_agent_message",
+			"read",
 			"bash",
 			"edit",
-			"list_agents",
-			"read",
-			"send_agent_message",
-			"tool_search",
 			"write",
+			"tool_search",
 		]);
+		expect((await declarations("critic")).slice(0, 6)).toEqual(implementation.slice(0, 6));
+		expect((await declarations("explorer")).slice(0, 4)).toEqual(implementation.slice(0, 4));
+		expect((await declarations("crazy")).slice(0, 7)).toEqual(implementation);
+	});
+
+	it("sorts custom tools after permitted shared tools and keeps delegation and planning tools undeclared", () => {
+		expect(workerTools([])).toEqual(["list_agents", "send_agent_message"]);
 		expect(
 			workerTools([
+				"z_tool",
 				"read",
 				"bash",
 				"read",
+				"a_tool",
 				"subagent",
 				"get_plan",
 				"assign_tasks",
@@ -270,6 +285,6 @@ describe("subagent request layout", () => {
 				"*",
 				"read_mcp_resource",
 			]),
-		).toEqual(["bash", "list_agents", "read", "send_agent_message"]);
+		).toEqual(["list_agents", "send_agent_message", "read", "bash", "a_tool", "z_tool"]);
 	});
 });

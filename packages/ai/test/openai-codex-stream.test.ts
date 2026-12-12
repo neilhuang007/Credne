@@ -14,6 +14,7 @@ import {
 } from "../src/api/openai-codex-responses.ts";
 import type { Api, Context, Model } from "../src/types.ts";
 import { formatUserAgent } from "../src/utils/identity.ts";
+import { RATE_LIMIT_RETRY_MIN_MS } from "../src/utils/retry.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -323,6 +324,7 @@ describe("openai-codex streaming", () => {
 
 	// Regression test for #11708
 	it("removes SSE retry backoff abort listeners after the retry succeeds", async () => {
+		vi.useFakeTimers();
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-stream-"));
 		process.env.PI_CODING_AGENT_DIR = tempDir;
 		const token = mockToken();
@@ -364,14 +366,15 @@ describe("openai-codex streaming", () => {
 		});
 
 		const controller = new AbortController();
-		const result = await streamOpenAICodexResponses(model, context, {
+		const resultPromise = streamOpenAICodexResponses(model, context, {
 			apiKey: token,
 			transport: "sse",
 			maxRetries: 3,
 			signal: controller.signal,
 		}).result();
+		await vi.advanceTimersByTimeAsync(3 * RATE_LIMIT_RETRY_MIN_MS);
 
-		expect(result.stopReason).toBe("stop");
+		expect((await resultPromise).stopReason).toBe("stop");
 		expect(calls).toBe(4);
 		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
 	});
@@ -1798,6 +1801,50 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it.each([
+		["Unexpected server response: 429", undefined],
+		["rate_limit_exceeded", undefined],
+		["overloaded", 429],
+	] as const)("does not fall back to SSE when the WebSocket upgrade is throttled: %s", async (message, status) => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal("fetch", fetchMock);
+		class MockWebSocket extends EventTarget {
+			constructor() {
+				super();
+				queueMicrotask(() => {
+					const error = Object.assign(new Error(message), { status });
+					this.dispatchEvent(Object.assign(new Event("error"), { error }));
+				});
+			}
+
+			close(): void {}
+		}
+		vi.stubGlobal("WebSocket", MockWebSocket);
+
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-5.1-codex",
+			name: "GPT-5.1 Codex",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+		};
+		const context = normalizeContext({ messages: [{ role: "user", content: "Say hello", timestamp: 1 }] });
+
+		const result = await streamOpenAICodexResponses(model, context, {
+			apiKey: mockToken(),
+			transport: "auto",
+		}).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(status === 429 ? `HTTP 429: ${message}` : message);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("reconnects once when the websocket connection limit is reached before output starts", async () => {
 		const token = mockToken();
 		let connections = 0;
@@ -2537,7 +2584,11 @@ describe("openai-codex streaming", () => {
 	);
 
 	it.each([
-		["retry-after-ms", () => ({ "content-type": "application/json", "retry-after-ms": "1500" }), 1500],
+		[
+			"retry-after-ms",
+			() => ({ "content-type": "application/json", "retry-after-ms": "1500" }),
+			RATE_LIMIT_RETRY_MIN_MS,
+		],
 		["retry-after seconds", () => ({ "content-type": "application/json", "retry-after": "60" }), 60_000],
 		[
 			"retry-after HTTP date",
@@ -2646,7 +2697,11 @@ describe("openai-codex streaming", () => {
 		}).result();
 
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("Server requested 2s retry delay (max: 1s)");
+		expect(result.errorMessage).toBe(
+			status === 429
+				? "HTTP 429: Server requested 2s retry delay (max: 1s); retry-after-ms=2000"
+				: "Server requested 2s retry delay (max: 1s)",
+		);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
@@ -2723,80 +2778,88 @@ describe("openai-codex streaming", () => {
 		expect(capturedBody).toBeInstanceOf(Uint8Array);
 	});
 
-	it("uses exponential backoff across repeated SSE retries without retry headers", async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(new Date("2026-05-13T00:00:00Z"));
-		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-		const token = mockToken();
-		const encoder = new TextEncoder();
-		const sse = buildSSEPayload({ status: "completed" });
-		let codexRequests = 0;
+	it.each([
+		[429, [RATE_LIMIT_RETRY_MIN_MS, RATE_LIMIT_RETRY_MIN_MS, RATE_LIMIT_RETRY_MIN_MS]],
+		[503, [1000, 2000, 4000]],
+	] as const)(
+		"uses the expected backoff across repeated SSE %i retries without retry headers",
+		async (status, delays) => {
+			vi.useFakeTimers();
+			vi.setSystemTime(new Date("2026-05-13T00:00:00Z"));
+			const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+			const token = mockToken();
+			const encoder = new TextEncoder();
+			const sse = buildSSEPayload({ status: "completed" });
+			let codexRequests = 0;
 
-		const fetchMock = vi.fn(async (input: string | URL) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url !== "https://chatgpt.com/backend-api/codex/responses") {
-				throw new Error(`Unexpected URL: ${url}`);
-			}
+			const fetchMock = vi.fn(async (input: string | URL) => {
+				const url = typeof input === "string" ? input : input.toString();
+				if (url !== "https://chatgpt.com/backend-api/codex/responses") {
+					throw new Error(`Unexpected URL: ${url}`);
+				}
 
-			codexRequests++;
-			if (codexRequests <= 3) {
-				return new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "rate limited" } }), {
-					status: 429,
-					headers: { "content-type": "application/json" },
-				});
-			}
+				codexRequests++;
+				if (codexRequests <= 3) {
+					return new Response(JSON.stringify({ error: { message: "try again" } }), {
+						status,
+						headers: { "content-type": "application/json" },
+					});
+				}
 
-			return new Response(
-				new ReadableStream<Uint8Array>({
-					start(controller) {
-						controller.enqueue(encoder.encode(sse));
-						controller.close();
-					},
-				}),
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		});
-		vi.stubGlobal("fetch", fetchMock);
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(encoder.encode(sse));
+							controller.close();
+						},
+					}),
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			});
+			vi.stubGlobal("fetch", fetchMock);
 
-		const model: Model<"openai-codex-responses"> = {
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		};
-		const context = normalizeContext({
-			systemPrompt: "You are a helpful assistant.",
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		});
+			const model: Model<"openai-codex-responses"> = {
+				id: "gpt-5.1-codex",
+				name: "GPT-5.1 Codex",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+				baseUrl: "https://chatgpt.com/backend-api",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 400000,
+				maxTokens: 128000,
+			};
+			const context = normalizeContext({
+				systemPrompt: "You are a helpful assistant.",
+				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+			});
 
-		const retryTimeoutDelays = () =>
-			setTimeoutSpy.mock.calls
-				.map((call) => call[1])
-				.filter((delay): delay is number => delay === 1000 || delay === 2000 || delay === 4000);
+			const retryTimeoutDelays = () =>
+				setTimeoutSpy.mock.calls
+					.map((call) => call[1])
+					.filter(
+						(delay) => delay === RATE_LIMIT_RETRY_MIN_MS || delay === 1000 || delay === 2000 || delay === 4000,
+					);
 
-		const resultPromise = streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			transport: "sse",
-			maxRetries: 3,
-		}).result();
-		await vi.advanceTimersByTimeAsync(0);
-		expect(retryTimeoutDelays()).toEqual([1000]);
+			const resultPromise = streamOpenAICodexResponses(model, context, {
+				apiKey: token,
+				transport: "sse",
+				maxRetries: 3,
+			}).result();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(retryTimeoutDelays()).toEqual(delays.slice(0, 1));
 
-		await vi.advanceTimersToNextTimerAsync();
-		expect(retryTimeoutDelays()).toEqual([1000, 2000]);
+			await vi.advanceTimersToNextTimerAsync();
+			expect(retryTimeoutDelays()).toEqual(delays.slice(0, 2));
 
-		await vi.advanceTimersToNextTimerAsync();
-		expect(retryTimeoutDelays()).toEqual([1000, 2000, 4000]);
+			await vi.advanceTimersToNextTimerAsync();
+			expect(retryTimeoutDelays()).toEqual(delays);
 
-		await vi.advanceTimersToNextTimerAsync();
-		const result = await resultPromise;
-		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
-		expect(codexRequests).toBe(4);
-	});
+			await vi.advanceTimersToNextTimerAsync();
+			const result = await resultPromise;
+			expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
+			expect(codexRequests).toBe(4);
+		},
+	);
 });

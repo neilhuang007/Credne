@@ -14,6 +14,7 @@ import type {
 	CacheWarmingMode,
 	CompactionModelOverride,
 	CompactionStrategy,
+	ContextFilesGateMode,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
@@ -978,6 +979,15 @@ export class SettingsManager {
 	getCacheWarmingMode(): CacheWarmingMode {
 		const mode = this.globalSettings.cacheWarming;
 		return mode !== undefined && CACHE_WARMING_MODES.includes(mode) ? mode : SETTINGS_DEFAULTS.cacheWarming;
+	}
+
+	/** How the context files relevance gate runs. */
+	getContextFilesGateMode(): ContextFilesGateMode {
+		// Settings files are not validated and hold no defaults, so an unset or unknown value means the default mode.
+		const mode = this.settings.contextFiles?.relevanceGate;
+		return mode === "off" || mode === "shadow" || mode === "apply"
+			? mode
+			: SETTINGS_DEFAULTS.contextFiles.relevanceGate;
 	}
 
 	setCacheWarmingMode(mode: CacheWarmingMode): void {

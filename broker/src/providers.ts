@@ -255,6 +255,8 @@ function keyEnrollment(
 	const { id, login } = policy;
 	if (id === "anthropic" || id === "openai") return descriptor && { kind: "legacy", descriptor };
 	if (policy.loginWarning) return;
+	// A device login with host overrides or a fingerprint hook is not a verified key enrollment.
+	if (login?.kind === "device-code" && (login.headersHook || login.baseUrl?.env?.length)) return;
 	const validation = login?.kind === "api-key" ? login.validate : undefined;
 	if (validation && definition.login) {
 		// Never send a managed key to an env-configured host or a validator that needs extra credentials.

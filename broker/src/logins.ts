@@ -33,6 +33,9 @@ export class Logins {
 		const { native: nativeProvider, record: provider } = accountProvider(id, "oauth");
 		const method = brokerProvider(nativeProvider)?.oauth;
 		if (!method) throw new HttpError(400, unsupportedEnrollment(id, "oauth"));
+		const target = input.accountKey === undefined ? undefined : this.accounts.get(text(input.accountKey) ?? "");
+		if (target && (target.record.kind !== "oauth" || target.provider !== nativeProvider))
+			throw new HttpError(400, "The selected account does not use this login method.");
 		const state = randomBytes(24).toString("hex");
 		const abort = new AbortController();
 		// The grant belongs on disk only once it has passed identity and duplicate checks.
@@ -100,16 +103,49 @@ export class Logins {
 				if (!identity || !credential || credential.type !== "oauth") throw new Error("No OAuth credential.");
 				await this.accounts.locked(async () => {
 					abort.signal.throwIfAborted();
-					const existing = [...this.accounts.accounts.values()].find((account) => {
-						const prior = account.storage.credentials.get(account.provider);
-						return (
-							account.record.provider === provider &&
-							prior?.type === "oauth" &&
-							isSameOAuthAccount(prior, credential)
+					let existing: Account | undefined;
+					for (const account of this.accounts.accounts.values()) {
+						if (
+							account.provider !== nativeProvider ||
+							account.record.kind !== "oauth" ||
+							(target && target !== account)
+						)
+							continue;
+						const prior = account.storage.credentials.get(nativeProvider);
+						// A revoked grant has no active credential. OMP retains only its identity and disable reason.
+						const disabled = prior
+							? undefined
+							: (await account.storage.credentials.listDisabled(nativeProvider))[0];
+						const identity =
+							prior?.type === "oauth"
+								? prior
+								: disabled && {
+										...credential,
+										email: disabled.email,
+										accountId: disabled.accountId,
+										orgId: disabled.orgId,
+									};
+						if (identity && isSameOAuthAccount(identity, credential)) {
+							existing = account;
+							break;
+						}
+					}
+					if (target && !existing)
+						throw new HttpError(
+							409,
+							"The login did not match the selected account. No credentials were changed.",
 						);
-					});
+					abort.signal.throwIfAborted();
 					if (existing) {
 						await existing.storage.credentials.set(nativeProvider, credential);
+						existing.loginRejected = false;
+						if (existing.lastStatus === 401) existing.lastStatus = undefined;
+						existing.nextDiscovery = 0;
+						if (target) {
+							login.account = existing;
+							login.status = "ok";
+							return;
+						}
 						throw new HttpError(
 							409,
 							`${existing.record.email ?? existing.record.id} is already added. Its sign-in was renewed; no account was added.`,
@@ -121,9 +157,12 @@ export class Logins {
 							: resolveCredentialIdentityKey(nativeProvider, credential);
 					if (!identityId)
 						throw new HttpError(400, "The provider did not return an account identity. No account was added.");
+					const accountId = `${provider}-${Buffer.from(identityId).toString("base64url")}.json`;
+					if (this.accounts.accounts.has(accountId))
+						throw new HttpError(409, "This account ID already exists. No credentials were changed.");
 					login.account = await this.accounts.register(
 						{
-							id: `${provider}-${Buffer.from(identityId).toString("base64url")}.json`,
+							id: accountId,
 							provider,
 							name: credential.email ?? credential.accountId ?? method.name,
 							kind: "oauth",

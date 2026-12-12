@@ -12,6 +12,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/model [provider/model]` | Select a model |
 | `/thinking [level]` | Set the thinking level |
 | `/effort [level]` | Set the reasoning effort level |
+| `/fast` | Toggle priority processing for OpenAI and ChatGPT Codex turns in this session. Fast mode starts off and may cost more. The footer shows `(fast)` beside the model while priority processing is active. |
 | `/scoped-models` | Configure the models used by interactive cycling |
 | `/login [provider]` | Add provider authentication |
 | `/logout` | Remove provider authentication |
@@ -45,7 +46,8 @@ Setup requires confirmation and does not start recording. `--offline` uses only 
 | `/fork` | Create a new session from an earlier user message |
 | `/clone` | Duplicate the current session at its current position |
 | `/compact [instructions]` | Compact the current context, optionally with custom instructions |
-| `/import <path>` | Import a JSONL session, preserving its ID and working directory |
+| `/dream` | Check the project's context files against the codebase now, in the background, and correct what no longer holds ([Upkeep](configuration.md#upkeep)) |
+| `/import <path>` | Import a `.jsonl` or `.jsonl.zst` session, preserving its ID and working directory |
 
 Use `/continue` after interrupting a turn or after a provider failure, such as running out of credits. You can switch accounts or models first. The command uses the original prompt, including attachments, and keeps completed tool results in context. It does not restart a completed turn.
 
@@ -56,9 +58,13 @@ When you reopen an unfinished session with `/resume`, `-r`, or `-c`, you can con
 | Command | Description |
 |---|---|
 | `/copy` | Copy the last assistant message |
-| `/export [path]` | Export the session as HTML or JSONL |
+| `/export [path]` | Export as HTML (default), plain `.jsonl`, or compressed `.jsonl.zst` |
 | `/share` | Upload the session and return a viewer link |
 | `/bug [description]` | Prepare a private bug report for the Pi developers |
+
+`/export path.jsonl.zst` writes the same active branch as `/export path.jsonl`, in one checksummed Zstandard frame. It does not export other branches or back up the project. `/import path.jsonl.zst` restores the branch as a normal `.jsonl` session and leaves the archive untouched. If the stored working directory is missing, continue in the current directory without changing the stored path, fork with a new ID and working directory, or cancel.
+
+Compressed exports and imports are limited to 256 MiB of expanded session data, including any packed worker reports. Imports accept one Zstandard frame with a decoder window of at most 128 MiB. For larger branches, use plain `.jsonl`. Compressed exports require a new destination path; imports choose a separate name if necessary. Both require a filesystem that supports hard links so the completed file can be published without overwriting anything.
 
 Review a session before exporting or sharing it. Sessions can contain prompts, tool arguments, command output, file contents, and credentials exposed during the conversation.
 

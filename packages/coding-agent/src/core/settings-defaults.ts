@@ -66,6 +66,10 @@ export const SETTINGS_DEFAULTS = {
 	subagents: {
 		tierClassifier: "apply",
 	},
+	contextFiles: {
+		relevanceGate: "apply",
+		upkeep: "apply",
+	},
 	cacheWarming: "idle",
 	sidePanel: {
 		enabled: false,

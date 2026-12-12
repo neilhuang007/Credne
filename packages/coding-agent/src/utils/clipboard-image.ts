@@ -1,8 +1,4 @@
 import { getNativeClipboard } from "@earendil-works/pi-tui";
-import { randomUUID } from "crypto";
-import { readFileSync, unlinkSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
 
 import { runClipboardCommand } from "./clipboard-command.ts";
 import { detectSupportedImageMimeType } from "./mime.ts";
@@ -110,63 +106,23 @@ async function readClipboardImageViaWlPaste(): Promise<ClipboardImage | null | u
 	return { bytes: data, mimeType: baseMimeType(selectedType) };
 }
 
-/**
- * On WSL, the Linux clipboard (Wayland/X11) does not receive image data from
- * Windows screenshots (Win+Shift+S). PowerShell can access the Windows clipboard
- * directly, so we use it as a fallback.
- */
+/** Read the Windows clipboard when native access is unavailable or WSL did not receive a Windows screenshot. */
 async function readClipboardImageViaPowerShell(): Promise<ClipboardImage | null> {
-	const tmpFile = join(tmpdir(), `pi-wsl-clip-${randomUUID()}.png`);
-
-	try {
-		const winPathResult = await runClipboardCommand("wslpath", ["-w", tmpFile], {
-			timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
-		});
-		if (winPathResult === undefined) {
-			return null;
-		}
-
-		const winPath = winPathResult.toString("utf-8").trim();
-		if (!winPath) {
-			return null;
-		}
-
-		const psQuotedWinPath = winPath.replaceAll("'", "''");
-		const psScript = [
-			"Add-Type -AssemblyName System.Windows.Forms",
-			"Add-Type -AssemblyName System.Drawing",
-			`$path = '${psQuotedWinPath}'`,
-			"$img = [System.Windows.Forms.Clipboard]::GetImage()",
-			"if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
-		].join("; ");
-
-		const result = await runClipboardCommand("powershell.exe", ["-NoProfile", "-Command", psScript], {
+	const script = [
+		"$ErrorActionPreference = 'Stop'",
+		"Add-Type -AssemblyName System.Windows.Forms",
+		"Add-Type -AssemblyName System.Drawing",
+		"$image = [System.Windows.Forms.Clipboard]::GetImage()",
+		"if ($image) { $stream = [System.IO.MemoryStream]::new(); try { $image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png); $stream.WriteTo([Console]::OpenStandardOutput()) } finally { $stream.Dispose(); $image.Dispose() } }",
+	].join("; ");
+	const bytes = await runClipboardCommand(
+		"powershell.exe",
+		["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+		{
 			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
-		});
-		if (result === undefined) {
-			return null;
-		}
-
-		const output = result.toString("utf-8").trim();
-		if (output !== "ok") {
-			return null;
-		}
-
-		const bytes = readFileSync(tmpFile);
-		if (bytes.length === 0) {
-			return null;
-		}
-
-		return { bytes: new Uint8Array(bytes), mimeType: "image/png" };
-	} catch {
-		return null;
-	} finally {
-		try {
-			unlinkSync(tmpFile);
-		} catch {
-			// Ignore cleanup errors.
-		}
-	}
+		},
+	);
+	return bytes && detectSupportedImageMimeType(bytes) === "image/png" ? { bytes, mimeType: "image/png" } : null;
 }
 
 async function readClipboardImageViaXclip(): Promise<ClipboardImage | null | undefined> {
@@ -221,6 +177,7 @@ export async function readClipboardImage(options?: {
 		if (image === undefined) image = await readClipboardImageViaNativeClipboard();
 	} else {
 		image = await readClipboardImageViaNativeClipboard();
+		if (image === undefined && platform === "win32") image = await readClipboardImageViaPowerShell();
 	}
 
 	if (!image) {

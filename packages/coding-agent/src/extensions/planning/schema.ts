@@ -35,8 +35,10 @@ export const taskRevisionSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+export const revisionSchema = Type.Integer({ minimum: 1, description: "Latest revision returned by a planning tool." });
+
 const taskUpdateFields = {
-	revision: Type.Integer({ minimum: 1, description: "Current plan revision returned by get_plan." }),
+	revision: revisionSchema,
 	taskId: Type.String({ minLength: 1, description: "ID of the task to update." }),
 	name: Type.Optional(
 		Type.String({ minLength: 1, description: 'Change the task title (imperative form, e.g., "Run tests")' }),
@@ -59,7 +61,7 @@ export const taskUpdateSchema = Type.Object(
 					Type.Literal("failed"),
 					Type.Literal("superseded"),
 				],
-				{ description: "The task status (see Status Workflow below)" },
+				{ description: "New status of the task." },
 			),
 		),
 		output: Type.Optional(

@@ -22,9 +22,13 @@ function task(id: number, status: "pending" | "running" = "pending"): TaskRecord
 
 class CountingStorage extends MemoryStorage {
 	taskReads = 0;
-	override task(...args: Parameters<MemoryStorage["task"]>) {
+	beforeTaskReadReturns: (() => Promise<void>) | undefined;
+
+	override async task(...args: Parameters<MemoryStorage["task"]>) {
 		this.taskReads++;
-		return super.task(...args);
+		const result = await super.task(...args);
+		await this.beforeTaskReadReturns?.();
+		return result;
 	}
 }
 
@@ -57,9 +61,21 @@ describe("cached storage", () => {
 			context,
 		);
 		const storage = new CachedStorage(backend);
+		const readCaptured = Promise.withResolvers<void>();
+		const releaseRead = Promise.withResolvers<void>();
+		backend.beforeTaskReadReturns = () => {
+			readCaptured.resolve();
+			return releaseRead.promise;
+		};
 		const overlapped = storage.task(idFromNumber<TaskId>(2), context);
-		const written = commit(storage, [{ type: "task", value: task(2, "running") }]);
-		await Promise.all([overlapped, written]);
+		await readCaptured.promise;
+		try {
+			await commit(storage, [{ type: "task", value: task(2, "running") }]);
+		} finally {
+			releaseRead.resolve();
+		}
+		// The original caller saw the older value, but it must not overwrite the published cache entry.
+		expect((await overlapped)?.state.status).toBe("pending");
 		expect((await storage.task(idFromNumber<TaskId>(2), context))?.state.status).toBe("running");
 		await storage.task(idFromNumber<TaskId>(2), context);
 		expect(backend.taskReads).toBe(1);

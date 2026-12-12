@@ -24,7 +24,7 @@ export interface BuildSystemPromptOptions {
 	toolGuidelines?: Record<string, string[]>;
 	/** Additional guideline bullets appended to the default system prompt rules. */
 	promptGuidelines?: string[];
-	/** Text appended from user configuration before project context and cwd. */
+	/** Text appended from user configuration before the cwd. */
 	appendSystemPrompt?: string;
 	/** Additional XML-wrapped prompt sections keyed by tag name. */
 	sections?: Record<string, string>;
@@ -35,7 +35,7 @@ export interface BuildSystemPromptOptions {
 	closingSections?: Record<string, string>;
 	/** Working directory. */
 	cwd: string;
-	/** Pre-loaded context files. */
+	/** Pre-loaded context files. They are not part of the system prompt: the session sends them as a user-level message. */
 	contextFiles?: Array<{ path: string; content: string }>;
 	/** Loaded skill metadata for extensions; the main prompt does not list skills. */
 	skills?: Skill[];
@@ -81,15 +81,6 @@ export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOption
 		contextFiles: (input.contextFiles ?? []).map((file) => ({ ...file })),
 		skills: (input.skills ?? []).map((skill) => ({ ...skill })),
 	};
-}
-
-function renderProjectContext(contextFiles: Array<{ path: string; content: string }>): string {
-	return [
-		"Project-specific instructions and guidelines:",
-		...contextFiles.map(
-			({ path, content }) => `<project_instructions path="${path}">\n${content}\n</project_instructions>`,
-		),
-	].join("\n\n");
 }
 
 function buildRules(
@@ -142,7 +133,6 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		sections: customSections,
 		closingSections,
 		cwd,
-		contextFiles,
 	} = options;
 
 	for (const name of [...Object.keys(customSections), ...Object.keys(closingSections)]) {
@@ -159,7 +149,8 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		promptSections.preamble = customPrompt;
 	} else {
 		promptSections.preamble = MAIN_AGENT_PROMPT.preamble;
-		promptSections.rules = `# Tool Guidelines\n\n${buildRules(declaredTools, toolGuidelines, promptGuidelines)}`;
+		const rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
+		if (rules) promptSections.rules = `# Tool Guidelines\n\n${rules}`;
 		if (declaredTools.includes("bash") || declaredTools.includes("powershell"))
 			promptSections.shell_commands = MAIN_AGENT_PROMPT.shell;
 		if (declaredTools.includes("enter_plan_mode")) promptSections.planning = MAIN_AGENT_PROMPT.planning;
@@ -170,7 +161,6 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 	for (const [name, content] of Object.entries(customSections)) {
 		if (content) promptSections[name] = content;
 	}
-	if (contextFiles.length > 0) promptSections.project_context = renderProjectContext(contextFiles);
 	promptSections.cwd = cwd.replace(/\\/g, "/");
 	for (const [name, content] of Object.entries(closingSections)) {
 		if (content) promptSections[name] = content;

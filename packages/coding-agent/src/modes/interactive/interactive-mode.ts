@@ -72,7 +72,11 @@ import {
 	VERSION,
 } from "../../config.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
-import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
+import {
+	type AgentSessionRuntime,
+	CompressedSessionImportError,
+	SessionImportFileNotFoundError,
+} from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import { BROKER_AUTH_GUIDANCE } from "../../core/auth-guidance.ts";
 import {
@@ -127,18 +131,21 @@ import { findMatchingProviders } from "../../core/provider-matching.ts";
 import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import { planRadiusMcpServer } from "../../core/radius-mcp.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
+import { SESSION_ARCHIVE_SUFFIX } from "../../core/session-archive.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
 	type MissingSessionCwdChoice,
 	MissingSessionCwdError,
 } from "../../core/session-cwd.ts";
+import { exportSessionToZstdJsonl } from "../../core/session-export.ts";
 import {
 	type SessionEntry,
 	SessionManager,
 	sessionEntryToContextMessages,
 	type UsageEntry,
 } from "../../core/session-manager.ts";
+import { getUsageCostBreakdown } from "../../core/session-usage.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
@@ -154,8 +161,8 @@ import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
-import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { choosePoolModelAccount } from "../../extensions/accounts/model-choice.ts";
+import { supportsOpenAIFastMode } from "../../extensions/accounts/provider.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
 import { modelAliasRows } from "../../extensions/subagent/model-aliases.ts";
 import { findWorkerTeam } from "../../extensions/subagent/team.ts";
@@ -165,6 +172,7 @@ import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../.
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
+import { detectSupportedImageMimeType } from "../../utils/mime.ts";
 import { getCwdRelativePath, shortenHomePath } from "../../utils/paths.ts";
 import { getPiUserAgent } from "../../utils/pi-user-agent.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -259,10 +267,8 @@ interface Expandable {
 	setExpanded(expanded: boolean): void;
 }
 
-type SpeechUse = { kind: "translation" } | { kind: "dictation"; hold?: AbortSignal };
-
 interface DictationControls {
-	startDictation(onDone: (result: DictationResult) => void, targetMode: DictationTarget): void;
+	startDictation(onDone: (result: DictationResult) => void, targetMode: DictationTarget, hold?: AbortSignal): void;
 	finishDictation(): void;
 	cancelDictation(): void;
 }
@@ -270,6 +276,12 @@ interface DictationControls {
 interface ActiveEditor extends EditorComponent, Partial<DictationControls> {
 	getCursor?(): { line: number; col: number };
 }
+
+type ClipboardImages = {
+	session: AgentSession;
+	files: Map<string, { filePath: string; mimeType?: string }>;
+	screenshots: Map<string, string>;
+};
 
 function supportsDictation(editor: ActiveEditor): editor is ActiveEditor & DictationControls {
 	return !!(editor.startDictation && editor.finishDictation && editor.cancelDictation);
@@ -399,6 +411,50 @@ function quoteIfNeeded(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function insertClipboardPaths(editor: ActiveEditor, paths: string): void {
+	const cursor = editor.getCursor?.();
+	const line = cursor ? (editor.getText().split("\n")[cursor.line] ?? "") : "";
+	const before = cursor && cursor.col > 0 ? line[cursor.col - 1] : "";
+	const after = cursor ? line[cursor.col] : "";
+	editor.insertTextAtCursor?.(
+		`${before && /\S/u.test(before) ? " " : ""}${paths}${after && /\S/u.test(after) ? " " : ""}`,
+	);
+}
+
+function readRegularClipboardFile<T>(filePath: string, read: (fd: number) => T): T {
+	const entry = fs.lstatSync(filePath);
+	if (!entry.isFile()) throw new Error("Not a regular file");
+	const flags =
+		process.platform === "win32"
+			? fs.constants.O_RDONLY
+			: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+	const fd = fs.openSync(filePath, flags);
+	try {
+		const file = fs.fstatSync(fd);
+		if (!file.isFile() || file.dev !== entry.dev || file.ino !== entry.ino)
+			throw new Error("Not the same regular file");
+		return read(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+const CLIPBOARD_IMAGE_HEADER_SIZE = 4100;
+
+function isLocalClipboardImage(filePath: string): boolean {
+	if (!path.isAbsolute(filePath) || filePath.startsWith("//")) return false;
+	if (process.platform === "win32" && !/^[a-z]:[\\/][^:]*$/i.test(filePath)) return false;
+	try {
+		return readRegularClipboardFile(filePath, (fd) => {
+			const header = Buffer.alloc(CLIPBOARD_IMAGE_HEADER_SIZE);
+			const count = fs.readSync(fd, header, 0, header.length, 0);
+			return detectSupportedImageMimeType(header.subarray(0, count)) !== null;
+		});
+	} catch {
+		return false;
+	}
+}
+
 export function formatResumeCommand(sessionManager: SessionManager): string | undefined {
 	if (!process.stdout.isTTY) return undefined;
 	if (!sessionManager.isPersisted()) return undefined;
@@ -434,6 +490,10 @@ type LoginProviderCompletionOption = {
 const RADIUS_LOGIN_INTRO = "Radius is a service crafted for Pi by the builders of Pi, Earendil Works";
 
 const AUTH_TYPE_ORDER = { oauth: 0, api_key: 1 } satisfies Record<AuthSelectorProvider["authType"], number>;
+
+function isFastCommand(text: string): boolean {
+	return /^\/fast(?=\s|$)/.test(text);
+}
 
 function isTranslateCommand(text: string): boolean {
 	return /^\/translate(?=\s|$)/.test(text);
@@ -571,6 +631,8 @@ export class InteractiveMode {
 	private isInitialized = false;
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
+	private clipboardImages?: ClipboardImages;
+	private clipboardDraft?: object;
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -1237,7 +1299,7 @@ export class InteractiveMode {
 					rawKeyHint("!!", "to run bash (no context)"),
 					hint("app.message.followUp", "to queue follow-up"),
 					hint("app.message.dequeue", "to edit all queued messages"),
-					hint("app.clipboard.pasteImage", "to paste files on macOS, images, or text"),
+					hint("app.clipboard.pasteImage", "to paste files, images, or text"),
 					rawKeyHint("drop files", "to attach"),
 				].join("\n");
 			const compactInstructions = () =>
@@ -1459,7 +1521,7 @@ export class InteractiveMode {
 		while (true) {
 			const userInput = await this.getUserInput();
 			try {
-				await this.session.prompt(userInput);
+				await this.promptEditorText(userInput);
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -2296,6 +2358,7 @@ export class InteractiveMode {
 					this.chatContainer.clear();
 					this.renderInitialMessages();
 					if (result.editorText && !this.editor.getText().trim()) {
+						this.clipboardDraft = undefined;
 						this.editor.setText(result.editorText);
 					}
 					this.showStatus("Navigated to selected point");
@@ -2504,6 +2567,8 @@ export class InteractiveMode {
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
+		this.clipboardImages = undefined;
+		this.clipboardDraft = undefined;
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
@@ -3002,7 +3067,10 @@ export class InteractiveMode {
 			setTitle: (title) => this.ui.terminal.setTitle(title),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
-			setEditorText: (text) => this.editor.setText(text),
+			setEditorText: (text) => {
+				this.clipboardDraft = undefined;
+				this.editor.setText(text);
+			},
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
 			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
 			addAutocompleteProvider: (factory) => {
@@ -3197,6 +3265,7 @@ export class InteractiveMode {
 	 * Pass undefined to restore the default editor.
 	 */
 	private setCustomEditorComponent(factory: EditorFactory | undefined): void {
+		this.clipboardDraft = undefined;
 		if (this.cancelSpacePress || this.cancelDictation) this.discardDictation();
 		this.editorComponentFactory = factory;
 
@@ -3319,6 +3388,7 @@ export class InteractiveMode {
 
 			const restoreEditor = () => {
 				if (component) this.removeExtensionDialog(component);
+				this.clipboardDraft = undefined;
 				this.editor.setText(savedText);
 				this.ui.requestRender();
 			};
@@ -3422,6 +3492,7 @@ export class InteractiveMode {
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
 			} else if (this.isBashMode) {
+				this.clipboardDraft = undefined;
 				this.editor.setText("");
 				this.isBashMode = false;
 				this.updateEditorBorderColor();
@@ -3511,8 +3582,6 @@ export class InteractiveMode {
 			}
 		};
 
-		// Handle clipboard paste (triggered on Ctrl+V). Copied files use their original paths,
-		// images are attached via temporary files, and plain text is the final fallback.
 		this.defaultEditor.onPasteImage = () => {
 			void this.handleClipboardPaste();
 		};
@@ -3533,45 +3602,111 @@ export class InteractiveMode {
 	}
 
 	private async handleClipboardPaste(): Promise<void> {
+		const session = this.session;
+		const editor = this.editor;
+		this.clipboardDraft ??= {};
+		const draft = this.clipboardDraft;
+		const isCurrentDraft = () => this.clipboardDraft === draft && this.session === session && this.editor === editor;
 		try {
 			const filePaths = await readClipboardFilePaths();
+			if (!isCurrentDraft()) return;
 			if (filePaths) {
 				if (filePaths.some((filePath) => /\p{Cc}/u.test(filePath))) {
 					throw new Error("Clipboard file path contains control characters");
 				}
-				const paths = this.isBashMode ? filePaths.map(quoteIfNeeded).join(" ") : filePaths.join("\n");
-				const cursor = this.editor.getCursor?.();
-				const currentLine = cursor ? (this.editor.getText().split("\n")[cursor.line] ?? "") : "";
-				const characterBeforeCursor = cursor && cursor.col > 0 ? currentLine[cursor.col - 1] : "";
-				const characterAfterCursor = cursor ? currentLine[cursor.col] : "";
-				const leadingSpace = characterBeforeCursor && !/\s/.test(characterBeforeCursor) ? " " : "";
-				const trailingSpace = characterAfterCursor && !/\s/.test(characterAfterCursor) ? " " : "";
-				this.editor.insertTextAtCursor?.(`${leadingSpace}${paths}${trailingSpace}`);
+				const paths = this.isBashMode
+					? filePaths.map(quoteIfNeeded).join(" ")
+					: filePaths
+							.map((filePath) => {
+								if (!isLocalClipboardImage(filePath)) return filePath;
+								const token = JSON.stringify(filePath);
+								this.getClipboardImages(session).files.set(token, { filePath });
+								return token;
+							})
+							.join("\n");
+				insertClipboardPaths(editor, paths);
 				this.ui.requestRender();
 				return;
 			}
 
 			const image = await readClipboardImage();
+			if (!isCurrentDraft()) return;
 			if (image) {
-				const tmpDir = os.tmpdir();
-				const ext = extensionForImageMimeType(image.mimeType) ?? "png";
-				const fileName = `pi-clipboard-${crypto.randomUUID()}.${ext}`;
-				const filePath = path.join(tmpDir, fileName);
-				fs.writeFileSync(filePath, Buffer.from(image.bytes));
-
-				this.editor.insertTextAtCursor?.(filePath);
+				const { files, screenshots } = this.getClipboardImages(session);
+				const hash = crypto.createHash("sha256").update(image.bytes).digest("hex");
+				let filePath = screenshots.get(hash);
+				if (!filePath || !fs.lstatSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+					const ext = extensionForImageMimeType(image.mimeType) ?? "png";
+					filePath = path.join(os.tmpdir(), `pi-clipboard-${crypto.randomUUID()}.${ext}`);
+					fs.writeFileSync(filePath, image.bytes, { flag: "wx", mode: 0o600 });
+					screenshots.set(hash, filePath);
+				}
+				const token = this.isBashMode ? quoteIfNeeded(filePath) : JSON.stringify(filePath);
+				if (!this.isBashMode) files.set(token, { filePath, mimeType: image.mimeType });
+				insertClipboardPaths(editor, token);
 				this.ui.requestRender();
 				return;
 			}
 
 			const text = await readClipboardText();
-			if (text) {
+			if (text && isCurrentDraft()) {
 				this.editor.insertTextAtCursor?.(text);
 				this.ui.requestRender();
 			}
 		} catch (error) {
-			this.showError(`Failed to paste from clipboard: ${error instanceof Error ? error.message : String(error)}`);
+			if (isCurrentDraft()) {
+				this.showError(`Failed to paste from clipboard: ${error instanceof Error ? error.message : String(error)}`);
+			}
 		}
+	}
+
+	private getClipboardImages(session: AgentSession): ClipboardImages {
+		if (!this.clipboardImages || this.clipboardImages.session !== session) {
+			this.clipboardImages = { session, files: new Map(), screenshots: new Map() };
+		}
+		return this.clipboardImages;
+	}
+
+	private getClipboardImageAttachments(text: string): ImageContent[] | undefined {
+		if (!this.clipboardImages || this.clipboardImages.session !== this.session) return undefined;
+		const files = [...this.clipboardImages.files]
+			.map(([token, file]) => ({ ...file, position: text.indexOf(token) }))
+			.filter(({ position }) => position !== -1)
+			.sort((a, b) => a.position - b.position);
+		if (files.length === 0) return undefined;
+		return files.map(({ filePath, mimeType }) => {
+			try {
+				return readRegularClipboardFile(filePath, (fd): ImageContent => {
+					const bytes = fs.readFileSync(fd);
+					const type = mimeType ?? detectSupportedImageMimeType(bytes.subarray(0, CLIPBOARD_IMAGE_HEADER_SIZE));
+					if (!type) throw new Error("Not a supported image");
+					return { type: "image", mimeType: type, data: bytes.toString("base64") };
+				});
+			} catch (error) {
+				throw new Error(`Could not read pasted image ${filePath}. Remove or replace its path before sending.`, {
+					cause: error,
+				});
+			}
+		});
+	}
+
+	private async promptEditorText(text: string, streamingBehavior?: "steer" | "followUp"): Promise<void> {
+		let images: ImageContent[] | undefined;
+		try {
+			images = this.getClipboardImageAttachments(text);
+		} catch (error) {
+			const current = this.editor.getExpandedText?.() ?? this.editor.getText();
+			if (current.trim() !== text) {
+				this.clipboardDraft = undefined;
+				this.editor.setText(current ? `${text}\n\n${current}` : text);
+			}
+			this.showError(error instanceof Error ? error.message : String(error));
+			return;
+		}
+		await this.session.prompt(text, {
+			...(streamingBehavior && { streamingBehavior }),
+			...(images && { images }),
+		});
 	}
 
 	private handleStartupSubmit(text: string): void {
@@ -3581,6 +3716,7 @@ export class InteractiveMode {
 
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
+			this.clipboardDraft = undefined;
 			text = text.trim();
 			if (!text) return;
 			if (isTranslateCommand(text)) {
@@ -3624,6 +3760,11 @@ export class InteractiveMode {
 					: undefined;
 				this.editor.setText("");
 				this.handleThinkingCommand(searchTerm);
+				return;
+			}
+			if (isFastCommand(text)) {
+				this.editor.setText("");
+				this.handleFastCommand(text);
 				return;
 			}
 			if (text === "/export" || text.startsWith("/export ")) {
@@ -3801,7 +3942,7 @@ export class InteractiveMode {
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.session.isStreaming) {
 				this.editor.setText("");
-				await this.session.prompt(text, { streamingBehavior: "steer" });
+				await this.promptEditorText(text, "steer");
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
 				return;
@@ -5010,13 +5151,14 @@ export class InteractiveMode {
 	}
 
 	private async handleFollowUp(): Promise<void> {
+		this.clipboardDraft = undefined;
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
 		if (isTranslateCommand(text)) {
 			await this.handleTranslateSubmission(text);
 			return;
 		}
-		if (text === "/dictate") {
+		if (text === "/dictate" || isFastCommand(text)) {
 			await this.defaultEditor.onSubmit?.(text);
 			return;
 		}
@@ -5045,7 +5187,7 @@ export class InteractiveMode {
 		// This handles extension commands (execute immediately), prompt template expansion, and queueing
 		if (this.session.isStreaming) {
 			this.editor.setText("");
-			await this.session.prompt(text, { streamingBehavior: "followUp" });
+			await this.promptEditorText(text, "followUp");
 			this.updatePendingMessagesDisplay();
 			this.ui.requestRender();
 		}
@@ -5193,7 +5335,7 @@ export class InteractiveMode {
 			this.selectDictationTarget({ kind: "original" });
 			return;
 		}
-		await this.prepareSpeech(argument, { kind: "translation" });
+		await this.prepareSpeech(argument, "translation");
 	}
 
 	private selectDictationTarget(target: DictationTarget): void {
@@ -5215,11 +5357,10 @@ export class InteractiveMode {
 		setup?.abort();
 	}
 
-	private async prepareSpeech(argument: string, use: SpeechUse): Promise<void> {
+	private async prepareSpeech(argument: string, use: "translation" | "dictation"): Promise<void> {
 		const { session, editor, mainView, renderer } = this;
-		const hold = use.kind === "dictation" ? use.hold : undefined;
-		const draft = use.kind === "dictation" ? (editor.getExpandedText?.() ?? editor.getText()) : undefined;
-		const cursor = use.kind === "dictation" ? editor.getCursor?.() : undefined;
+		const draft = use === "dictation" ? (editor.getExpandedText?.() ?? editor.getText()) : undefined;
+		const cursor = use === "dictation" ? editor.getCursor?.() : undefined;
 		const line = cursor?.line;
 		const col = cursor?.col;
 		const hasOrigin = () => {
@@ -5229,11 +5370,10 @@ export class InteractiveMode {
 				this.mainView !== mainView ||
 				this.renderer !== renderer ||
 				renderer.getFocusedComponent() !== editor ||
-				this.editorContainer.children[0] !== editor ||
-				hold?.aborted
+				this.editorContainer.children[0] !== editor
 			)
 				return false;
-			if (use.kind === "translation") return true;
+			if (use === "translation") return true;
 			const current = editor.getCursor?.();
 			return (
 				current?.line === line && current?.col === col && (editor.getExpandedText?.() ?? editor.getText()) === draft
@@ -5247,16 +5387,14 @@ export class InteractiveMode {
 			if (active()) this.cancelSpeechSetup();
 		};
 		this.cancelSpeechProbe = cancelProbe;
-		hold?.addEventListener("abort", cancelProbe, { once: true });
 
-		const unchanged = use.kind === "translation" ? " Dictation target unchanged." : "";
+		const unchanged = use === "translation" ? " Dictation target unchanged." : "";
 		const interruptKey = this.getAppKeyDisplay("app.interrupt");
 		const cancelHint = interruptKey ? `${interruptKey} to cancel` : "/translate cancel to stop";
-		const retryHint =
-			use.kind === "translation" ? "Repeat the /translate command to retry." : "Run /dictate to retry.";
+		const retryHint = use === "translation" ? "Repeat the /translate command to retry." : "Run /dictate to retry.";
 		let checking: ThemedText | undefined;
 		const checkingStatus = setTimeout(() => {
-			if (!hold && active() && hasOrigin()) {
+			if (active() && hasOrigin()) {
 				checking = new ThemedText(() => theme.fg("dim", `Checking local speech… (${cancelHint})`), 1, 0);
 				this.chatContainer.addChild(checking);
 				this.ui.requestRender();
@@ -5284,7 +5422,6 @@ export class InteractiveMode {
 				checking = undefined;
 				this.ui.requestRender();
 			}
-			hold?.removeEventListener("abort", cancelProbe);
 			if (this.cancelSpeechProbe === cancelProbe) this.cancelSpeechProbe = undefined;
 		};
 		signal.addEventListener("abort", stopChecking, { once: true });
@@ -5293,24 +5430,24 @@ export class InteractiveMode {
 			if (!active() || !hasOrigin()) return;
 			stopChecking();
 			if (request) {
-				if (!hold) await this.setupSpeech(request, argument, { cancelHint, retryHint, unchanged }, signal);
+				await this.setupSpeech(request, argument, { cancelHint, retryHint, unchanged }, signal);
 				return; // Setup never starts recording. Require a fresh user gesture.
 			}
 
 			const result = resolveDictationTarget(argument);
 			if (result.kind === "unavailable") {
-				if (use.kind === "translation") this.showError(`${result.message}${unchanged}`);
-				else if (!hold) this.showWarning(`Dictation: ${result.message}`);
+				if (use === "translation") this.showError(`${result.message}${unchanged}`);
+				else this.showWarning(`Dictation: ${result.message}`);
 				return;
 			}
-			if (use.kind === "translation") this.selectDictationTarget(result.target);
+			if (use === "translation") this.selectDictationTarget(result.target);
 			else {
 				const { whisper, vosk } = getSpeechConfiguration();
-				if (whisper || vosk) return this.recordDictation(result.target, hold);
-				if (!hold) this.showWarning("Dictation needs a local speech backend. Use /translate to see setup options.");
+				if (whisper || vosk) return this.recordDictation(result.target);
+				this.showWarning("Dictation needs a local speech backend. Use /translate to see setup options.");
 			}
 		} catch (error) {
-			if (active() && (this.cancelSpeechProbe !== cancelProbe || hasOrigin()) && !hold) {
+			if (active() && (this.cancelSpeechProbe !== cancelProbe || hasOrigin())) {
 				const message = `Speech setup failed: ${error instanceof Error ? error.message : String(error)}${unchanged}`;
 				this.showError(`${message} ${retryHint}`);
 			}
@@ -5443,9 +5580,22 @@ export class InteractiveMode {
 		}
 
 		const selection = this.dictationTarget;
+		if (hold) {
+			if (selection.kind !== "language") return this.recordDictation(selection, hold);
+			const result = resolveDictationTarget(selection.code);
+			if (result.kind === "unavailable") {
+				this.showWarning(`Dictation: ${result.message}`);
+				return;
+			}
+			if (result.target.kind !== "language" || result.target.code !== selection.code) {
+				this.showWarning(`Dictation: No installed pack matches ${describeDictationTarget(selection)}.`);
+				return;
+			}
+			return this.recordDictation(result.target, hold);
+		}
 		const argument =
 			selection.kind === "original" ? "cancel" : selection.kind === "language" ? selection.code : "english";
-		await this.prepareSpeech(argument, { kind: "dictation", hold });
+		await this.prepareSpeech(argument, "dictation");
 	}
 
 	private async recordDictation(targetMode: DictationTarget, hold?: AbortSignal): Promise<void> {
@@ -5496,7 +5646,7 @@ export class InteractiveMode {
 			hold?.addEventListener("abort", endHold, { once: true });
 			// A blur can synchronously deliver cancellation from inside setFocus(). Wait until focus settles.
 			const { text, error } = await new Promise<DictationResult>((resolve) =>
-				target.startDictation(resolve, targetMode),
+				target.startDictation(resolve, targetMode, hold),
 			);
 			if (this.renderer !== renderer || renderer.getFocusedComponent() !== target) return;
 			removeTemporary();
@@ -5541,6 +5691,7 @@ export class InteractiveMode {
 	}
 
 	private async handleOpenExternalEditor(): Promise<void> {
+		this.clipboardDraft = undefined;
 		this.cancelSpeechProbe?.();
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
@@ -5566,6 +5717,7 @@ export class InteractiveMode {
 	// =========================================================================
 
 	clearEditor(): void {
+		this.clipboardDraft = undefined;
 		this.editor.setText("");
 		this.ui.requestRender();
 	}
@@ -5721,6 +5873,7 @@ export class InteractiveMode {
 		const queuedText = allQueued.join("\n\n");
 		const currentText = options?.currentText ?? this.editor.getExpandedText?.() ?? this.editor.getText();
 		const combinedText = [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
+		this.clipboardDraft = undefined;
 		this.editor.setText(combinedText);
 		this.updatePendingMessagesDisplay();
 		if (options?.abort) {
@@ -5751,12 +5904,25 @@ export class InteractiveMode {
 			return;
 		}
 
+		const session = this.session;
 		const queuedMessages = [...this.compactionQueuedMessages];
+		const attachments = new Map<CompactionQueuedMessage, ImageContent[]>();
+		try {
+			for (const message of queuedMessages) {
+				if (this.isExtensionCommand(message.text)) continue;
+				const images = this.getClipboardImageAttachments(message.text);
+				if (images) attachments.set(message, images);
+			}
+		} catch (error) {
+			this.showError(`Queued messages not sent: ${error instanceof Error ? error.message : String(error)}`);
+			return;
+		}
 		this.compactionQueuedMessages = [];
 		this.updatePendingMessagesDisplay();
 
 		const restoreQueue = (error: unknown) => {
-			this.session.clearQueue();
+			if (this.session !== session) return;
+			session.clearQueue();
 			this.compactionQueuedMessages = queuedMessages;
 			this.updatePendingMessagesDisplay();
 			this.showError(
@@ -5766,19 +5932,29 @@ export class InteractiveMode {
 			);
 		};
 
+		const queueMessage = async (message: CompactionQueuedMessage) => {
+			if (this.session !== session) return;
+			const { text, mode } = message;
+			if (this.isExtensionCommand(text)) {
+				await session.prompt(text);
+			} else {
+				const images = attachments.get(message);
+				if (mode === "followUp") await session.followUp(text, images);
+				else await session.steer(text, images);
+			}
+		};
+
+		const runCommands = async (commands: CompactionQueuedMessage[]) => {
+			for (const { text } of commands) {
+				if (this.session !== session) return;
+				await session.prompt(text);
+			}
+		};
+
 		try {
 			if (options?.willRetry) {
-				// When retry is pending, queue messages for the retry turn
-				for (const message of queuedMessages) {
-					if (this.isExtensionCommand(message.text)) {
-						await this.session.prompt(message.text);
-					} else if (message.mode === "followUp") {
-						await this.session.followUp(message.text);
-					} else {
-						await this.session.steer(message.text);
-					}
-				}
-				this.updatePendingMessagesDisplay();
+				for (const message of queuedMessages) await queueMessage(message);
+				if (this.session === session) this.updatePendingMessagesDisplay();
 				return;
 			}
 
@@ -5786,9 +5962,7 @@ export class InteractiveMode {
 			const firstPromptIndex = queuedMessages.findIndex((message) => !this.isExtensionCommand(message.text));
 			if (firstPromptIndex === -1) {
 				// All extension commands - execute them all
-				for (const message of queuedMessages) {
-					await this.session.prompt(message.text);
-				}
+				await runCommands(queuedMessages);
 				return;
 			}
 
@@ -5797,28 +5971,17 @@ export class InteractiveMode {
 			const firstPrompt = queuedMessages[firstPromptIndex];
 			const rest = queuedMessages.slice(firstPromptIndex + 1);
 
-			for (const message of preCommands) {
-				await this.session.prompt(message.text);
-			}
+			if (preCommands.length > 0) await runCommands(preCommands);
+			if (this.session !== session) return;
 
 			// Start a prompt when idle, or queue it into a run still finishing compaction.
-			const promptPromise = this.session
-				.prompt(firstPrompt.text, { streamingBehavior: firstPrompt.mode })
-				.catch((error) => {
-					restoreQueue(error);
-				});
+			const images = attachments.get(firstPrompt);
+			const promptPromise = session
+				.prompt(firstPrompt.text, { streamingBehavior: firstPrompt.mode, ...(images && { images }) })
+				.catch(restoreQueue);
 
-			// Queue remaining messages
-			for (const message of rest) {
-				if (this.isExtensionCommand(message.text)) {
-					await this.session.prompt(message.text);
-				} else if (message.mode === "followUp") {
-					await this.session.followUp(message.text);
-				} else {
-					await this.session.steer(message.text);
-				}
-			}
-			this.updatePendingMessagesDisplay();
+			for (const message of rest) await queueMessage(message);
+			if (this.session === session) this.updatePendingMessagesDisplay();
 			void promptPromise;
 		} catch (error) {
 			restoreQueue(error);
@@ -6662,6 +6825,7 @@ export class InteractiveMode {
 						this.chatContainer.clear();
 						this.renderInitialMessages();
 						if (result.editorText && !this.editor.getText().trim()) {
+							this.clipboardDraft = undefined;
 							this.editor.setText(result.editorText);
 						}
 						this.showStatus("Navigated to selected point");
@@ -7552,11 +7716,41 @@ export class InteractiveMode {
 		}
 	}
 
+	private handleFastCommand(text: string): void {
+		if (text !== "/fast") {
+			this.showError("/fast does not take arguments. Use /fast to toggle Fast mode.");
+			return;
+		}
+
+		const session = this.session;
+		if (session.fastMode) {
+			session.fastMode = false;
+			this.showStatus("Fast mode is off for this session.");
+			return;
+		}
+
+		const model = session.model;
+		if (!model || isUnknownModel(model)) {
+			this.showStatus("Select a supported OpenAI model with /model before enabling Fast mode.");
+			return;
+		}
+		if (!supportsOpenAIFastMode(model, session.modelRuntime.getProvider(model.provider))) {
+			this.showStatus(`${model.id} does not support Fast mode. Use /model to select a supported OpenAI model.`);
+			return;
+		}
+
+		session.fastMode = true;
+		this.showStatus("Fast mode is on for this session. Priority processing may cost more.");
+	}
+
 	private async handleExportCommand(text: string): Promise<void> {
 		const outputPath = this.getPathCommandArgument(text, "/export");
 
 		try {
-			if (outputPath?.endsWith(".jsonl")) {
+			if (outputPath?.endsWith(SESSION_ARCHIVE_SUFFIX)) {
+				const filePath = await exportSessionToZstdJsonl(this.sessionManager, outputPath);
+				this.showStatus(`Session exported to: ${filePath}`);
+			} else if (outputPath?.endsWith(".jsonl")) {
 				const filePath = this.session.exportToJsonl(outputPath);
 				this.showStatus(`Session exported to: ${filePath}`);
 			} else {
@@ -7602,7 +7796,7 @@ export class InteractiveMode {
 	private async handleImportCommand(text: string): Promise<void> {
 		const inputPath = this.getPathCommandArgument(text, "/import");
 		if (!inputPath) {
-			this.showError("Usage: /import <path.jsonl>");
+			this.showError("Usage: /import <path.jsonl or path.jsonl.zst>");
 			return;
 		}
 
@@ -7614,31 +7808,40 @@ export class InteractiveMode {
 
 		try {
 			this.clearStatusIndicator();
-			const result = await this.runtimeHost.importFromJsonl(inputPath);
-			if (result.cancelled) {
-				this.showStatus("Import cancelled");
-				return;
-			}
-			this.showStatus(`Session imported from: ${inputPath}`);
-		} catch (error: unknown) {
-			if (error instanceof MissingSessionCwdError) {
+			let result: { cancelled: boolean };
+			try {
+				result = await this.runtimeHost.importFromJsonl(inputPath);
+			} catch (error) {
+				if (!(error instanceof MissingSessionCwdError)) throw error;
+				const cwd = error.issue.fallbackCwd;
 				switch (await this.promptForMissingSessionCwd(error)) {
-					case "continue": {
-						const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
-						this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
-						return;
-					}
-					case "fork": {
-						const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
+					case "continue":
+						result = await this.runtimeHost.importFromJsonl(inputPath, cwd);
+						break;
+					case "fork":
+						if (inputPath.endsWith(SESSION_ARCHIVE_SUFFIX)) {
+							result = await this.runtimeHost.forkFromCompressedJsonl(inputPath, cwd, (cwd) =>
+								this.createProjectTrustContext(cwd),
+							);
+							if (!result.cancelled)
+								this.showStatus(`Forked into new session ${this.sessionManager.getSessionId()} in ${cwd}`);
+						} else {
+							result = await this.switchToForkedSession(inputPath, cwd);
+						}
 						if (result.cancelled) this.showStatus("Import cancelled");
 						return;
-					}
 					case undefined:
 						this.showStatus("Import cancelled");
 						return;
 				}
 			}
-			if (error instanceof SessionImportFileNotFoundError) {
+			this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
+		} catch (error: unknown) {
+			if (
+				error instanceof SessionImportFileNotFoundError ||
+				error instanceof CompressedSessionImportError ||
+				(error instanceof MissingSessionCwdError && inputPath.endsWith(SESSION_ARCHIVE_SUFFIX))
+			) {
 				this.showError(`Failed to import session: ${error.message}`);
 				return;
 			}
@@ -7783,13 +7986,16 @@ export class InteractiveMode {
 				info += `${theme.fg("dim", "Refresh cost:")} $${decision.warmCost.toFixed(3)}\n`;
 			}
 
-			if (stats.cost > 0 || cacheWaste.missedTokens > 0) {
+			const hasUnpricedUsage = usageBreakdown.some((entry) => entry.unpriced);
+			if (stats.cost !== 0 || cacheWaste.missedTokens > 0 || hasUnpricedUsage) {
 				info += `\n${theme.bold("Cost")}\n`;
-				info += `${theme.fg("dim", "Total:")} $${stats.cost.toFixed(3)}`;
-				// A single entry repeats the total, unless it names a model other than the selected one.
-				if (usageBreakdown.length > 1 || usageBreakdown[0]?.key !== selectedModelKey) {
+				info += `${theme.fg("dim", hasUnpricedUsage ? "Total (known):" : "Total:")} $${stats.cost.toFixed(3)}`;
+				// A single priced entry repeats the total, unless it names another model.
+				if (hasUnpricedUsage || usageBreakdown.length > 1 || usageBreakdown[0]?.key !== selectedModelKey) {
 					for (const entry of usageBreakdown) {
-						info += `\n  ${theme.fg("dim", `${entry.key}:`)} $${entry.cost.toFixed(3)} ${theme.fg("dim", `(${formatTokens(entry.tokens)} tokens)`)}`;
+						const cost = entry.unpriced ? "cost unavailable" : `$${entry.cost.toFixed(3)}`;
+						const tokens = entry.tokens > 0 || !entry.unpriced ? ` (${formatTokens(entry.tokens)} tokens)` : "";
+						info += `\n  ${theme.fg("dim", `${entry.key}:`)} ${cost}${theme.fg("dim", tokens)}`;
 					}
 				}
 				if (cacheWaste.missedTokens > 0) {
@@ -7934,7 +8140,7 @@ export class InteractiveMode {
 | \`${copyMessage}\` | Copy selection or last assistant message |
 | \`${followUp}\` | Queue follow-up message |
 | \`${dequeue}\` | Restore queued messages |
-| \`${pasteImage}\` | Paste files on macOS, images, or text from clipboard |
+| \`${pasteImage}\` | Paste files, images, or text from clipboard |
 | \`/\` | Slash commands |
 | \`!\` | Run bash command |
 | \`!!\` | Run bash command (excluded from context) |

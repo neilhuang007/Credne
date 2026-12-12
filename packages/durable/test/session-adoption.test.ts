@@ -83,10 +83,13 @@ afterEach(() => {
 describe("Session adoption after Storage stored a commit", () => {
 	it("takes the durability receipt inside the commit, and adopts once Storage resolved", async () => {
 		const { storage, session } = open();
-		const adopt = vi.spyOn(Transaction.prototype, "adopt");
+		const adopt = Transaction.prototype.adopt;
+		vi.spyOn(Transaction.prototype, "adopt").mockImplementation(function (this: Transaction, seq: Seq) {
+			storage.order.push("adopt memory");
+			return adopt.call(this, seq);
+		});
 		await bump(session);
-		expect(storage.order).toEqual(["adopt", "adopted", "resolve"]);
-		expect(adopt).toHaveBeenCalledTimes(1);
+		expect(storage.order).toEqual(["adopt", "adopted", "resolve", "adopt memory"]);
 		expect(await session.snapshot(CounterDoc, context)).toEqual({ count: 1 });
 		await session.close(context);
 	});

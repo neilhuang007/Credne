@@ -152,11 +152,14 @@ describe("planned worker request layout", () => {
 			const head = getInitialSystemMessage(requests[0].messages)!;
 			const prompt = getSystemMessageText(head);
 			expect(prompt.startsWith(bundled.systemPrompt)).toBe(true);
-			expect(prompt).toContain("Project rules");
 			expect(prompt.endsWith(`<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`)).toBe(true);
-			expect(prompt).not.toMatch(/Planned task|User worker override|Searchable product catalog/);
+			expect(prompt).not.toMatch(/Project rules|Planned task|User worker override|Searchable product catalog/);
 			expect(head.toolsAdded?.map((tool) => tool.name)).toEqual(tools);
 			expect(requests[0].messages[1]).toMatchObject({
+				role: "user",
+				content: [{ type: "text", text: expect.stringContaining("Project rules") }],
+			});
+			expect(requests[0].messages[2]).toMatchObject({
 				role: "user",
 				content: [{ type: "text", text: assignmentText }],
 			});
@@ -192,6 +195,58 @@ describe("planned worker request layout", () => {
 		expect(states.at(-1)).toMatchObject({
 			data: { tasks: [plan.tasks[0], { spec: { id: "1" }, state: { status: "pending" } }] },
 		});
+	});
+
+	it("returns the next ready IDs and rejects an update based on the previous revision", async () => {
+		const parent = await createHarness({ extensionFactories: [planningExtension] });
+		harnesses.push(parent);
+		await parent.session.bindExtensions({});
+		const tasks = [
+			{ name: "Build", description: "Build the API", order: 1 },
+			{ name: "Verify", description: "Verify the API", order: 2 },
+		];
+		parent.setResponses([
+			fauxAssistantMessage(fauxToolCall("create_plan", { objective: "Search", tasks }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(
+				fauxToolCall("task_update", { revision: 1, taskId: "1", status: "done", output: "Built" }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(fauxToolCall("task_update", { revision: 1, taskId: "2", status: "running" }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("get_plan", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await parent.session.prompt("Build the API and check what is ready.");
+		const [, update, stale, refreshed] = parent.session.messages.filter((message) => message.role === "toolResult");
+		expect(update.details).toMatchObject({ plan: { revision: 2 }, readyTaskIds: ["2"] });
+		expect(update.content).toEqual([{ type: "text", text: JSON.stringify(update.details) }]);
+		expect(stale).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("Stale revision") }] });
+		expect(refreshed.details).toMatchObject({
+			plan: { revision: 2, tasks: [{ state: { status: "done" } }, { state: { status: "pending" } }] },
+			readyTaskIds: ["2"],
+		});
+	});
+
+	it("keeps a readable prefix and the complete stored plan when the byte limit is exceeded", async () => {
+		const parent = await createHarness({ extensionFactories: [planningExtension] });
+		harnesses.push(parent);
+		await parent.session.bindExtensions({});
+		const task = { name: "Review", description: "界".repeat(4100), order: 1 };
+		parent.setResponses([
+			fauxAssistantMessage(fauxToolCall("create_plan", { objective: "Review changes", tasks: [task] }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("planned"),
+		]);
+		await parent.session.prompt("Plan the review.");
+		const result = parent.session.messages.find((message) => message.role === "toolResult");
+		expect(result?.details).toMatchObject({ plan: { tasks: [{ spec: task }] } });
+		const part = result?.content[0];
+		if (part?.type !== "text") throw new Error("Expected a plan snapshot");
+		expect(part.text).toContain("Review changes");
+		expect(part.text).toContain("[Output truncated");
+		expect(part.text).not.toContain(task.description);
 	});
 
 	it("creates and revises minimal tasks through the tools", async () => {
@@ -236,12 +291,18 @@ describe("planned worker request layout", () => {
 		const results = parent.sessionManager
 			.getBranch()
 			.flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
-		expect(JSON.stringify(results.find((result) => result.toolName === "create_plan")?.content)).toContain(
-			'\\"id\\": \\"1\\"',
-		);
-		expect(JSON.stringify(results.find((result) => result.toolName === "task_create")?.content)).toContain(
-			'\\"id\\": \\"2\\"',
-		);
+		expect(results.map((result) => result.toolName)).toEqual(["create_plan", "revise_plan", "task_create"]);
+		for (const result of results) {
+			expect(result.content).toEqual([{ type: "text", text: JSON.stringify(result.details) }]);
+		}
+		expect(results[0].details).toMatchObject({
+			plan: { revision: 1, tasks: [{ spec: { id: "1" } }] },
+			readyTaskIds: ["1"],
+		});
+		expect(results[2].details).toMatchObject({
+			plan: { revision: 3, tasks: [{ spec: { id: "1" } }, { spec: { id: "2" } }] },
+			readyTaskIds: ["1"],
+		});
 		expect(states[1]).toMatchObject({
 			data: {
 				revision: 2,

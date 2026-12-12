@@ -10,7 +10,14 @@ import { SUBAGENT_USAGE_ENTRY, subagentUsageSnapshotSchema } from "../../core/se
 import type { UsageTotals } from "../../core/usage-totals.ts";
 import { canonicalizePath, getPathComparisonKey } from "../../utils/paths.ts";
 import { reasoningEffortSchema } from "./dispatch.ts";
-import { type DispatchDefaults, type ResolvedAgent, type SingleResult, workerFilePaths } from "./runner.ts";
+import {
+	addRunUsage,
+	type DispatchDefaults,
+	emptyUsage,
+	type ResolvedAgent,
+	type SingleResult,
+	workerFilePaths,
+} from "./runner.ts";
 
 export const WORKER_STATE_ENTRY = "subagent-worker-state";
 export { WORKER_FILE_CHANGE_ENTRY };
@@ -77,25 +84,63 @@ export function readWorkerLaunch(directory: string): Static<typeof launchSchema>
 	const raw = readFileSync(join(directory, "launch.json"), "utf8");
 	const launch: unknown = JSON.parse(raw);
 	if (!Value.Check(launchSchema, launch)) throw new Error(`Invalid worker configuration: ${directory}`);
-	const { sessionPath, promptPath, conversationPath } = workerFilePaths(directory);
-	const required = [sessionPath, promptPath];
-	if (launch.inheritedContext) required.push(conversationPath);
-	for (const file of required) {
-		const stats = statSync(file, { throwIfNoEntry: false });
-		if (!stats) throw new Error(`Missing private worker file: ${file}`);
-		if (!stats.isFile() || stats.size === 0)
-			throw new Error(`Private worker file must be a nonempty regular file: ${file}`);
-	}
+	const { sessionPath, promptPath, conversationPath, compressedConversationPath } = workerFilePaths(directory);
+	requireWorkerFile(sessionPath);
+	requireWorkerFile(promptPath);
+	if (launch.inheritedContext) requireWorkerFile(conversationPath, compressedConversationPath);
 	return launch;
 }
 
-interface RestoredWorker {
+function requireWorkerFile(file: string, fallback?: string): void {
+	let stats = statSync(file, { throwIfNoEntry: false });
+	if (!stats && fallback) {
+		stats = statSync(fallback, { throwIfNoEntry: false });
+		if (stats) file = fallback;
+	}
+	if (!stats) throw new Error(`Missing private worker file: ${file}`);
+	if (!stats.isFile() || stats.size === 0)
+		throw new Error(`Private worker file must be a nonempty regular file: ${file}`);
+}
+
+/** A worker's checked roster data and its on-demand parent-side transcript. */
+export class RestoredWorker {
 	state: WorkerState;
 	/** Only a marker from this parent can authorize opening private worker storage. */
 	hasState: boolean;
 	usage?: UsageTotals;
-	runs: SingleResult[];
-	changedFiles: Set<string>;
+	readonly settledUsage = emptyUsage();
+	latestRun?: Pick<SingleResult, "model" | "usage">;
+	latestContextTokens?: number;
+	readonly changedFiles = new Set<string>();
+	readonly #runCandidates: unknown[] = [];
+	#runs?: SingleResult[];
+
+	constructor(state: WorkerState, hasState: boolean) {
+		this.state = state;
+		this.hasState = hasState;
+	}
+
+	/** Collects usage independently of whether the saved display transcript is intact. */
+	collectRun(value: unknown): void {
+		if (!Value.Check(runMetadataSchema, value)) return;
+		addRunUsage(this.settledUsage, value.usage);
+		this.latestRun = { model: value.model, usage: value.usage };
+		if (value.usage.contextTokens > 0) this.latestContextTokens = value.usage.contextTokens;
+		this.#runCandidates.push(value);
+	}
+
+	/** Checks display fields only when this worker's history is requested. */
+	get runs(): SingleResult[] {
+		if (!this.#runs) {
+			this.#runs = [];
+			for (const value of this.#runCandidates) {
+				// Tool arguments and provider payloads are intentionally opaque to the display schema.
+				if (Value.Check(runSchema, value)) this.#runs.push(value as SingleResult);
+			}
+			this.#runCandidates.length = 0;
+		}
+		return this.#runs;
+	}
 }
 
 /** Checks for whole-file roster records without decoding run transcripts. */
@@ -155,7 +200,7 @@ export function readWorkerStates(manager: ReadonlySessionManager): Map<string, R
 		const existing = workers.get(id);
 		// Older forks cannot distinguish local history from copied records. Require an owned state marker for new IDs.
 		if (existing || !allowHistorical) return existing;
-		const worker = newWorker(
+		const worker = new RestoredWorker(
 			{ id, parent, name: "worker", task: "", status: "interrupted", planned: false, inbox: [], elapsedMs: 0 },
 			false,
 		);
@@ -175,7 +220,7 @@ export function readWorkerStates(manager: ReadonlySessionManager): Map<string, R
 				if (worker) {
 					worker.state = entry.data;
 					worker.hasState = true;
-				} else workers.set(entry.data.id, newWorker(entry.data, true));
+				} else workers.set(entry.data.id, new RestoredWorker(entry.data, true));
 			} else if (
 				entry.customType === SUBAGENT_USAGE_ENTRY &&
 				Value.Check(subagentUsageSnapshotSchema, entry.data) &&
@@ -215,10 +260,6 @@ function readLocalEntries(manager: ReadonlySessionManager) {
 	const read = manager.createEntryReader();
 	for (let i = 0; i < (inherited ?? 0); i++) read();
 	return { read, allowHistorical: inherited !== undefined };
-}
-
-function newWorker(state: WorkerState, hasState: boolean): RestoredWorker {
-	return { state, hasState, runs: [], changedFiles: new Set() };
 }
 
 const resultStatusSchema = Type.Union([Type.Literal("completed"), Type.Literal("failed"), Type.Literal("aborted")]);
@@ -409,7 +450,7 @@ const resultIdentitySchema = Type.Object({
 	status: resultStatusSchema,
 	model: Type.Optional(Type.String()),
 });
-const runSchema = Type.Object({
+const runMetadataSchema = Type.Object({
 	...resultIdentitySchema.properties,
 	agentSource: Type.Union([
 		Type.Literal("builtin"),
@@ -418,6 +459,22 @@ const runSchema = Type.Object({
 		Type.Literal("unknown"),
 	]),
 	exitCode: Type.Union([Type.Number(), Type.Null()]),
+	stderr: Type.String(),
+	usage: Type.Object({
+		...tokenTotals,
+		cost,
+		cacheHitRate: Type.Number(),
+		firstCacheHitRate: Type.Optional(Type.Number()),
+		contextTokens: Type.Number(),
+		turns: Type.Number(),
+	}),
+	stopReason: Type.Optional(Type.String()),
+	errorMessage: Type.Optional(Type.String()),
+	terminationSignal: Type.Optional(Type.String()),
+	step: Type.Optional(Type.Number()),
+});
+const runSchema = Type.Object({
+	...runMetadataSchema.properties,
 	messages: Type.Array(
 		Type.Union([
 			Type.Object({
@@ -440,19 +497,6 @@ const runSchema = Type.Object({
 	),
 	streamingMessage: Type.Optional(assistantSchema),
 	pendingSteering: Type.Optional(Type.Array(Type.String())),
-	stderr: Type.String(),
-	usage: Type.Object({
-		...tokenTotals,
-		cost,
-		cacheHitRate: Type.Number(),
-		firstCacheHitRate: Type.Optional(Type.Number()),
-		contextTokens: Type.Number(),
-		turns: Type.Number(),
-	}),
-	stopReason: Type.Optional(Type.String()),
-	errorMessage: Type.Optional(Type.String()),
-	terminationSignal: Type.Optional(Type.String()),
-	step: Type.Optional(Type.Number()),
 	editedFiles: Type.Optional(Type.Array(Type.Object({ path: Type.String(), ranges: Type.Array(Type.String()) }))),
 });
 
@@ -469,9 +513,6 @@ function collectWorkerResult(value: unknown, workerFor: WorkerLookup, declaredId
 		worker.state.status = restoredStatus(value.status);
 		worker.state.model = value.model ?? worker.state.model;
 	}
-	if (Value.Check(runSchema, value)) {
-		// The schema checks the display fields; tool arguments and provider payloads stay opaque.
-		worker.runs.push(value as SingleResult);
-	}
+	worker.collectRun(value);
 	return worker;
 }

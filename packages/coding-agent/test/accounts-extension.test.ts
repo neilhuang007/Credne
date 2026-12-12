@@ -13,6 +13,7 @@ import {
 	type Model,
 	normalizeContext,
 	type Provider,
+	retryDelayMs,
 } from "@earendil-works/pi-ai";
 import { getBuiltinClassifierModel } from "@earendil-works/pi-ai/providers/all";
 import { TuiMainScreen } from "@earendil-works/pi-tui";
@@ -1068,6 +1069,12 @@ describe("accounts panel command", () => {
 			{ persist: true },
 		);
 		expect(result.select).not.toHaveBeenCalled();
+		expect(result.notifications).toContainEqual([
+			expect.stringContaining(
+				"Conversation history is kept; the serving account determines which earlier reasoning it can replay.",
+			),
+			"info",
+		]);
 	});
 
 	it("cancelling the default panel never switches provider", async () => {
@@ -1373,6 +1380,30 @@ describe("account providers", () => {
 			"/credne/v1/health",
 			`/credne/v1/route/a.${claudeB.key}/pi/stream`,
 		]);
+	});
+
+	it.each<{ headers: Record<string, string>; delayMs: number }>([
+		{ headers: { "retry-after": "25" }, delayMs: 25_000 },
+		{ headers: { "retry-after-ms": "32100", "retry-after": "20" }, delayMs: 32_100 },
+	])("preserves a loopback 429 retry hint of $delayMs ms", async ({ headers, delayMs }) => {
+		const broker = await startFakeBroker({
+			respond: (request) =>
+				request.path.endsWith("/pi/stream")
+					? { status: 429, body: { error: { message: "Upstream throttled" } }, headers }
+					: undefined,
+		});
+		const models = createModels();
+		const pinned = spec(ACCT_B);
+		models.setProvider(createAccountProvider(pinned, clientFor(broker.home)));
+		const reply = await models.completeSimple(pinned.models[0]!, {
+			messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+		});
+
+		expect(reply).toMatchObject({
+			stopReason: "error",
+			errorMessage: `429 Too Many Requests: Upstream throttled; retry-after-ms=${delayMs}`,
+		});
+		expect(retryDelayMs({ baseDelayMs: 100 }, 1, reply.errorMessage)).toBe(delayMs);
 	});
 
 	it("reports which account served a request", async () => {

@@ -690,6 +690,46 @@ describe("Credne CLI model selection", () => {
 });
 
 describe("Credne startup selection on a pinned account", () => {
+	it("resolves saved aliases and retired releases on the same account, preserving available exact IDs", async () => {
+		const next = "gpt-6.10-astra";
+		registerRoute(account, [sol, "gpt-6.9-astra", next, "gpt-6.10-astra-2026-12-01"]);
+		registerRoute(globalPool, ["gpt-7-astra"]);
+		await runtime.refresh({ allowNetwork: false });
+		for (const defaultModelId of ["astra", astra, "gpt-6.9-astra"]) {
+			const initial = await findInitialModel({
+				scopedModels: [],
+				isContinuing: false,
+				defaultProvider: account,
+				defaultModelId,
+				modelRuntime: runtime,
+			});
+			expect(initial.model).toMatchObject({
+				provider: account,
+				id: defaultModelId === "gpt-6.9-astra" ? defaultModelId : next,
+			});
+		}
+		const scope = resolveModelScopeFromModels(["astra"], runtime.getAvailableSnapshot(), account);
+		expect(scope.scopedModels.map(({ model }) => model.id)).toEqual([next]);
+		const initial = await findInitialModel({
+			scopedModels: [{ model: runtime.getModel(globalPool, "gpt-7-astra")! }, ...scope.scopedModels],
+			isContinuing: false,
+			defaultProvider: account,
+			defaultModelId: astra,
+			modelRuntime: runtime,
+		});
+		expect(initial.model).toMatchObject({ provider: account, id: next });
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		sessionManager.appendModelChange(account, astra);
+		const { session, modelFallbackMessage } = await newSession({ sessionManager });
+		try {
+			expect(session.model).toMatchObject({ provider: account, id: next });
+			expect(modelFallbackMessage).toContain(next);
+		} finally {
+			session.dispose();
+		}
+	});
+
 	it("resolves a bare ID or alias to the saved account for the IDs it serves", () => {
 		for (const [cliModel, provider, id, thinkingLevel] of [
 			[sol, account, sol, undefined],

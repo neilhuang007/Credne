@@ -1,5 +1,4 @@
 import type { NativeClipboard } from "@earendil-works/pi-tui";
-import { writeFileSync } from "fs";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { readClipboardImage } from "../src/utils/clipboard-image.ts";
 
@@ -96,25 +95,13 @@ describe("readClipboardImage", () => {
 
 	test("WSL: tries PowerShell before a broken native X11 bridge", async () => {
 		mocks.getImage.mockRejectedValue(new Error("Broken X11 bridge"));
-		let tmpFile: string | undefined;
-		mocks.command.mockImplementation(async (command, args, options) => {
+		mocks.command.mockImplementation(async (command) => {
 			if (command === "wl-paste" || command === "xclip") return undefined;
-			if (command === "wslpath") {
-				tmpFile = args[1];
-				return commandResult(Buffer.from("C:\\Users\\O'Hare\\clip.png\n"));
-			}
-			if (command === "powershell.exe") {
-				const spawnOptions = options as { env?: NodeJS.ProcessEnv };
-				expect(spawnOptions.env?.PI_WSL_CLIPBOARD_IMAGE_PATH).toBeUndefined();
-				expect(args[2]).toContain("$path = 'C:\\Users\\O''Hare\\clip.png'");
-				if (!tmpFile) throw new Error("wslpath should be called before powershell.exe");
-				writeFileSync(tmpFile, png);
-				return commandResult(Buffer.from("ok\n"));
-			}
+			if (command === "powershell.exe") return png;
 			throw new Error(`Unexpected command: ${command}`);
 		});
 		expect(await readClipboardImage({ platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" } })).toEqual({
-			bytes: new Uint8Array(png),
+			bytes: png,
 			mimeType: "image/png",
 		});
 		expect(mocks.getNativeClipboard).not.toHaveBeenCalled();
@@ -127,7 +114,7 @@ describe("readClipboardImage", () => {
 				bytes?.length ? { bytes, mimeType: "image/png" } : null,
 			);
 			expect(mocks.getImage).toHaveBeenCalledOnce();
-			expect(mocks.command).not.toHaveBeenCalled();
+			expect(mocks.command).toHaveBeenCalledTimes(platform === "win32" && bytes === undefined ? 1 : 0);
 		});
 	}
 

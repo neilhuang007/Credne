@@ -252,7 +252,7 @@ describe("holding a deferred commit", () => {
 	});
 
 	it("stores a deferred commit that migrates its document at once, as a base", async () => {
-		const { session, conversationId, mark, sizes } = await open();
+		const { session, conversationId, mark, sizes, storedText } = await open();
 		const batches = mark();
 		await session.commit(
 			async (tx) => {
@@ -261,7 +261,10 @@ describe("holding a deferred commit", () => {
 			context,
 			DEFERRED,
 		);
-		expect(changesOf(batches()).map((write) => write.content.kind)).toEqual(["base"]);
+		expect(changesOf(batches()).map((write) => write.content)).toEqual([
+			{ version: 2, kind: "base", value: { text: "v2", migrated: true } },
+		]);
+		expect(await storedText()).toEqual({ text: "v2", migrated: true });
 		expect(sizes().held).toBe(0);
 	});
 
@@ -283,7 +286,7 @@ describe("holding a deferred commit", () => {
 
 describe("storing held changes", () => {
 	it("stores them first, folded with its own, in a commit that writes the document", async () => {
-		const { session, conversationId, mark, sizes, storedText } = await open();
+		const { session, storage, conversationId, recordId, mark, sizes, storedText } = await open();
 		await append(session, conversationId, "a");
 		await append(session, conversationId, "b");
 		const batches = mark();
@@ -293,6 +296,7 @@ describe("storing held changes", () => {
 			{ version: 1, kind: "delta", ops: [["a", ["text"], "abc"]] },
 		]);
 		expect(await storedText()).toEqual({ text: "abc" });
+		expect((await storage.document(recordId, "current", context))?.deltasSinceBase).toBe(1);
 		expect(sizes().held).toBe(0);
 	});
 
@@ -455,7 +459,7 @@ describe("storing held changes", () => {
 });
 
 describe("bases and overflow", () => {
-	it("stores a base when a held commit selected one, and counts the store as one delta otherwise", async () => {
+	it("stores a base when a held commit selected one", async () => {
 		const { session, conversationId, mark, fire } = await open();
 		const batches = mark();
 		await session.commit(

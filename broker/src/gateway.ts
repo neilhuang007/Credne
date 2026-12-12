@@ -3,7 +3,9 @@ import { normalizeClientSessionKey } from "@oh-my-pi/pi-ai/auth-gateway/dispatch
 import { type AuthGatewayRouter, createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway/server";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resolveCacheRetention } from "@oh-my-pi/pi-ai/utils";
+import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { setTransports } from "@oh-my-pi/pi-utils/logger";
+import { AccountAdmission, AccountUnavailable } from "./account-admission.ts";
 import {
 	type Account,
 	type Accounts,
@@ -14,14 +16,26 @@ import {
 	isChatSubscription,
 	recordFailure,
 } from "./accounts.ts";
-import { KeyRoute } from "./key-route.ts";
+import { OPENAI_RESPONSES_ENDPOINT, projectChatgptReasoning } from "./chatgpt-reasoning.ts";
+import { AdmissionError } from "./fair-gate.ts";
+import { KeyRoute, keyRouteError } from "./key-route.ts";
 import { SearchProviderError } from "./omp-search/types.ts";
 import { holdUntil, relay } from "./relay.ts";
 import { readSearchRequest, searchModels, searchOnModel } from "./search.ts";
 import { SessionLocks } from "./session-lock.ts";
 import { projectToolTimeline } from "./tool-timeline.ts";
-import { type Attempt, currentAttempt, isFailoverStatus, newAttempt, observingFetch, runAttempt } from "./transport.ts";
-import { object, text } from "./wire.ts";
+import {
+	type Attempt,
+	currentAttempt,
+	isFailoverStatus,
+	newAttempt,
+	noteRateLimit,
+	observingFetch,
+	runAttempt,
+	sendPacedHttp,
+	waitForRateLimitRetry,
+} from "./transport.ts";
+import { array, object, text } from "./wire.ts";
 
 // Provider diagnostics may contain upstream error bodies. The public broker logs only its lifecycle.
 setTransports({ file: false, console: false });
@@ -47,6 +61,7 @@ const brokerHeaders = [
 interface PiNativeRequest {
 	bytes: ArrayBuffer;
 	toolTimelineBody?: Record<string, unknown>;
+	chatgptReasoningBody?: Record<string, unknown>;
 	modelId: string;
 	/** The id OMP resolves the request's credentials under and keys its provider state by. */
 	sessionId: string;
@@ -84,29 +99,54 @@ export class Gateway {
 	private readonly routers = new Map<string, { account: Account; router: AuthGatewayRouter }>();
 	private readonly sessions = new Map<string, string>();
 	private readonly locks = new SessionLocks();
-	private readonly inFlight = new Map<string, number>();
-	private readonly queues = new Map<string, Set<() => void>>();
+	private readonly admission: AccountAdmission;
+	private readonly pendingPrefixes = new Map<string, { id: string; users: number }>();
 	private cursor = 0;
 	constructor(
 		private readonly accounts: Accounts,
-		private readonly maxConcurrency: number,
+		maxConcurrency: number,
 	) {
-		this.systemOne = new KeyRoute(accounts, (account, signal) => this.acquire(account, signal), {
-			api: "System One API",
-			families: [
-				{ provider: "typesafe", pool: "typesafe", vendor: "TypeSafe", failover: true },
-				// The key is shared with chat, so a failed classification never cools the account.
-				{ provider: "openai-api", pool: "openai", vendor: "OpenAI", failover: false },
-			],
-			serve: (request, account, body, model, failover) => this.judge(request, account, body, model, failover),
-		});
+		this.admission = new AccountAdmission(accounts, maxConcurrency);
+		this.systemOne = new KeyRoute(
+			accounts,
+			(account, signal) => this.admission.acquireJudgeRequest(account, signal),
+			{
+				api: "System One API",
+				families: [
+					{ provider: "typesafe", pool: "typesafe", vendor: "TypeSafe", failover: true },
+					// The key is shared with chat, so a failed classification never cools the account.
+					{ provider: "openai-api", pool: "openai", vendor: "OpenAI", failover: false },
+				],
+				serve: (request, account, body, model, failover) => this.judge(request, account, body, model, failover),
+			},
+		);
 	}
 
 	async execute(request: Request, target: string, path: string): Promise<Response> {
-		if (path === "/systemone") return this.systemOne.execute(request, target);
-		if (path === "/search") return this.search(request, target);
-		if (path === "/prewarm") return this.prewarm(request, target);
-		return this.piStream(request, target, path === "/pi/cache-refresh" ? "cache-refresh" : "chat");
+		try {
+			if (path === "/systemone") return await this.systemOne.execute(request, target);
+			if (path === "/search") return await this.search(request, target);
+			if (path === "/prewarm") return await this.prewarm(request, target);
+			return await this.piStream(request, target, path === "/pi/cache-refresh" ? "cache-refresh" : "chat");
+		} catch (error) {
+			if (!(error instanceof AdmissionError)) throw error;
+			if (error instanceof AccountUnavailable) {
+				const { account, status } = error;
+				if (status === "cooling") {
+					if (path !== "/systemone") return cooldownError(account);
+					return keyRouteError(
+						account.lastStatus ?? 429,
+						error.message,
+						String(Math.max(0, Math.ceil((account.cooldown - Date.now()) / 1000))),
+					);
+				}
+				if (path === "/systemone") return keyRouteError(status, error.message);
+				return protocolError(status, error.message, accountKey(account.record.id));
+			}
+			if (path === "/systemone") return keyRouteError(503, error.message);
+			const message = path === "/pi/cache-refresh" ? `Cache refresh skipped: ${error.message}` : error.message;
+			return protocolError(503, message, undefined, undefined, "broker_admission_error");
+		}
 	}
 
 	/**
@@ -148,24 +188,48 @@ export class Gateway {
 		if (!models.length) return protocolError(400, `${sessionModel.id} has no hosted web search.`, key);
 		const credential = account.storage.credentials.get(account.provider);
 		if (!credential) return protocolError(401, "The selected account has no saved credential.", key);
-		const release = await this.acquire(account, request.signal);
+		const release = await this.admission.acquire(account, search.sessionId, request.signal);
+		const admission = this.admission.sends(account, search.sessionId);
 		const unlock = this.locks.hold(account, credential, search.sessionId);
 		try {
-			let failure: { status: number; message: string } | undefined;
+			let failure: { status: number; message: string; retryAfter?: string } | undefined;
 			for (const model of models) {
+				if (failure?.status === 429 && !admission) await waitForRateLimitRetry(request, account);
+				let retryAfterMs: number | undefined;
+				let sawLimit = false;
 				try {
-					const result = await searchOnModel(account, model, search, request.signal);
+					const result = await searchOnModel(account, model, search, request.signal, async (input, init) => {
+						const response = admission
+							? await admission.send(init?.signal ?? request.signal, () =>
+									sendPacedHttp(fetch, input, init, admission.limited),
+								)
+							: await fetch(input, init);
+						if (response.status === 429) {
+							sawLimit = true;
+							retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
+						}
+						return response;
+					});
 					return Response.json(result, { headers: { "x-credne-account": key, "cache-control": "no-store" } });
 				} catch (error) {
 					request.signal.throwIfAborted();
 					const status = error instanceof SearchProviderError ? (error.status ?? 502) : 502;
-					failure = { status, message: error instanceof Error ? error.message : "search failed" };
+					if (error instanceof AdmissionError) throw error;
+					if (status === 429) {
+						noteRateLimit(request, account, retryAfterMs);
+						if (!sawLimit) admission?.limited(retryAfterMs ?? 0);
+					}
+					failure = {
+						status,
+						message: error instanceof Error ? error.message : "search failed",
+						retryAfter: retryAfterMs === undefined ? undefined : String(Math.ceil(retryAfterMs / 1000)),
+					};
 				}
 			}
-			const { status, message } = failure!;
-			if (cooldownStatuses.includes(status)) recordFailure(account, status);
+			const { status, message, retryAfter } = failure!;
+			if (cooldownStatuses.includes(status)) recordFailure(account, status, retryAfter);
 			const detail = message.replace(/[\s\p{Cc}]+/gu, " ").slice(0, 500);
-			return protocolError(status, `account ${account.record.name} (${account.family}): ${detail}`, key);
+			return protocolError(status, `account ${account.record.name} (${account.family}): ${detail}`, key, retryAfter);
 		} finally {
 			unlock();
 			release();
@@ -182,7 +246,8 @@ export class Gateway {
 	): Promise<Response> {
 		const model = account.judges.find((entry) => entry.id === modelId);
 		if (!model) return protocolError(404, `Unknown model: ${modelId}`);
-		const attempt = newAttempt(account, model, failover, request.signal);
+		const attempt = newAttempt(account, model, failover, request);
+		attempt.admission = this.admission.judgeSends(account);
 		const routed = runAttempt(attempt, () =>
 			this.router(account).route(
 				new Request(systemOneUrl, {
@@ -199,6 +264,10 @@ export class Gateway {
 		const answered = failover
 			? await Promise.race([routed, attempt.decided.promise.then(() => undefined)])
 			: await routed;
+		if (attempt.admissionError) {
+			await answered?.body?.cancel();
+			throw attempt.admissionError;
+		}
 		const response = attempt.cut ? undefined : (answered ?? (await routed));
 		// OMP's own refusals (invalid body, no credential) never reach the transport and pass through.
 		if (response && (!attempt.status || attempt.status < 400)) return response;
@@ -227,7 +296,10 @@ export class Gateway {
 		const sessionKey = `${target}\0${sessionId}`;
 		const prefixKey = cacheAffinity && `prefix\0${cacheAffinity.kind}\0${target}\0${modelId}\0${cacheAffinity.key}`;
 		if (!pin) {
-			const preferred = this.sessions.get(sessionKey) ?? (prefixKey && this.sessions.get(prefixKey));
+			const preferred =
+				this.availableAccount(this.sessions.get(sessionKey)) ??
+				(prefixKey &&
+					(this.availableAccount(this.sessions.get(prefixKey)) ?? this.pendingPrefixes.get(prefixKey)?.id));
 			candidates = this.orderPool(candidates, preferred);
 			if (decodeURIComponent(target.slice(2)) === "all") {
 				const families = new Set(
@@ -264,19 +336,32 @@ export class Gateway {
 				// OMP's own retries and recovery run to the end instead.
 				const sibling = candidates.some((other) => other !== account && other.cooldown <= Date.now());
 				const failover = !pin && sibling && !(round === rounds - 1 && index === candidates.length - 1);
-				const outcome = await this.tryAccount(account, credential, call, failover);
+				const eligiblePrefix =
+					!pin &&
+					prefixKey &&
+					(cacheAffinity?.kind === "openai" || findModel(account, modelId)?.api === "anthropic-messages")
+						? prefixKey
+						: undefined;
+				const hint =
+					eligiblePrefix &&
+					this.accounts.routing.affinity &&
+					!this.availableAccount(this.sessions.get(eligiblePrefix))
+						? this.claimPrefix(eligiblePrefix, account.record.id)
+						: undefined;
+				let outcome: Outcome;
+				try {
+					outcome = await this.tryAccount(account, credential, call, failover, eligiblePrefix);
+				} finally {
+					if (hint && eligiblePrefix && --hint.users === 0 && this.pendingPrefixes.get(eligiblePrefix) === hint)
+						this.pendingPrefixes.delete(eligiblePrefix);
+				}
 				if (outcome.kind === "failed") {
 					last = outcome.response;
 					continue;
 				}
 				if (outcome.accepted && !pin) {
 					this.remember(sessionKey, account.record.id);
-					if (
-						cacheAffinity &&
-						prefixKey &&
-						(cacheAffinity.kind === "openai" || findModel(account, modelId)?.api === "anthropic-messages")
-					)
-						this.remember(prefixKey, account.record.id);
+					if (eligiblePrefix) this.remember(eligiblePrefix, account.record.id);
 				}
 				return outcome.response;
 			}
@@ -304,28 +389,21 @@ export class Gateway {
 		credential: AuthCredential,
 		call: PiStreamCall,
 		failover: boolean,
+		prefixKey?: string,
 	): Promise<Outcome> {
 		const model = findModel(account, call.wire.modelId)!;
 		const cacheRefresh = call.wire.mode === "cache-refresh";
 		if (cacheRefresh && (model.provider !== "anthropic" || model.api !== "anthropic-messages")) {
 			return { kind: "served", response: protocolError(400, "Cache refresh requires Claude."), accepted: false };
 		}
-		// A refresh cannot afford to wait for a slot: the entry may expire while queued. `acquire` reserves
-		// the available slot synchronously before it returns, so chat still uses the same admission path.
-		if (
-			cacheRefresh &&
-			this.maxConcurrency > 0 &&
-			(this.inFlight.get(account.record.id) ?? 0) >= this.maxConcurrency
-		) {
-			return {
-				kind: "served",
-				response: protocolError(503, "Cache refresh skipped: account is busy."),
-				accepted: false,
-			};
-		}
-		const release = await this.acquire(account, call.request.signal);
+		const release = await this.admission.acquire(account, call.wire.sessionId, call.request.signal, cacheRefresh);
 		const unlock = this.locks.hold(account, credential, call.wire.sessionId);
-		const attempt = newAttempt(account, model, failover, call.request.signal);
+		const attempt = newAttempt(account, model, failover, call.request);
+		attempt.admission = this.admission.sends(account, call.wire.sessionId, cacheRefresh);
+		if (prefixKey && this.accounts.routing.affinity) {
+			attempt.prefixReady = Promise.withResolvers<void>();
+			if (attempt.signal.aborted) attempt.prefixReady.resolve();
+		}
 		if (cacheRefresh) attempt.cacheRefresh = "ready";
 		const cacheAffinity = call.wire.cacheAffinity;
 		if (model.api === "openai-codex-responses" && cacheAffinity?.kind === "openai")
@@ -335,16 +413,34 @@ export class Gateway {
 			if (closed) return;
 			closed = true;
 			const status = attempt.status;
+			if (!cacheRefresh && account.record.kind === "oauth" && status !== undefined && status < 300) {
+				account.loginRejected = false;
+				if (account.lastStatus === 401) account.lastStatus = undefined;
+			}
 			// A keepalive's transport/server failure should not block real chat. Actual limits and billing still apply.
-			if (status !== undefined && status >= 400 && (!cacheRefresh || status === 429 || status === 402)) {
+			if (
+				!attempt.admissionError &&
+				status !== undefined &&
+				status >= 400 &&
+				(!cacheRefresh || status === 429 || status === 402)
+			) {
 				recordFailure(account, status, attempt.retryAfter, attempt.subscriptionLimit);
 			}
 			unlock();
 			release();
 		};
+		let outcome: Outcome;
 		try {
-			return await this.drive(attempt, call, close);
-		} catch {
+			outcome = await this.drive(attempt, call, close);
+			if (call.request.signal.aborted) {
+				await outcome.response.body?.cancel();
+				call.request.signal.throwIfAborted();
+			}
+		} catch (error) {
+			if (attempt.admissionError || error instanceof AdmissionError) {
+				close();
+				throw attempt.admissionError ?? error;
+			}
 			if (call.request.signal.aborted) {
 				close();
 				call.request.signal.throwIfAborted();
@@ -353,20 +449,38 @@ export class Gateway {
 				attempt.status = 502;
 				attempt.failure ??= "provider request failed";
 			}
-			return failure(attempt, close);
+			outcome = failure(attempt, close);
 		}
+		const diagnostic = attempt.toolTimelineDiagnostic;
+		if (diagnostic) {
+			const { headers } = outcome.response;
+			headers.set("x-credne-cache-projection", diagnostic.kind);
+			if (diagnostic.kind === "head-fallback") headers.set("x-credne-cache-projection-reason", diagnostic.reason);
+		}
+		return outcome;
 	}
 
 	private async drive(attempt: Attempt, call: PiStreamCall, close: () => void): Promise<Outcome> {
 		const { account, model } = attempt;
-		const { bytes, toolTimelineBody } = call.wire;
-		const projected = toolTimelineBody && projectToolTimeline(toolTimelineBody, model);
+		const { bytes, toolTimelineBody, chatgptReasoningBody } = call.wire;
+		const projection = toolTimelineBody && projectToolTimeline(toolTimelineBody, model);
+		attempt.toolTimelineDiagnostic = projection?.diagnostic;
+		const reasoningBody =
+			chatgptReasoningBody &&
+			account.record.kind === "api-key" &&
+			model.provider === "openai" &&
+			model.api === "openai-responses" &&
+			`${model.baseUrl.replace(/\/+$/, "")}/responses` === OPENAI_RESPONSES_ENDPOINT
+				? projectChatgptReasoning(projection?.body ?? chatgptReasoningBody, model.id)
+				: undefined;
+		attempt.replayingChatgptReasoning = reasoningBody !== undefined;
+		const projected = reasoningBody ?? projection?.body;
 		const routed = runAttempt(attempt, () =>
 			this.router(account).route(
 				new Request(piStreamUrl, {
 					method: "POST",
 					headers: call.headers,
-					body: projected ?? bytes,
+					body: projected ? JSON.stringify(projected) : bytes,
 					signal: attempt.signal,
 				}),
 				"loopback",
@@ -378,30 +492,51 @@ export class Gateway {
 			: await routed;
 		if (attempt.cut) {
 			await answered?.body?.cancel();
+			if (attempt.admissionError) throw attempt.admissionError;
 			return failure(attempt, close);
 		}
 		const response = answered ?? (await routed);
 		if (!response.ok) return this.routerRefusal(attempt, response, close);
 		if (!call.wire.streaming) {
 			close();
-			return served(attempt, response, response.body);
+			return served(
+				attempt,
+				response,
+				response.body,
+				attempt.prefixReady ? (attempt.status ?? 502) < 400 : undefined,
+			);
 		}
 		const reader = response.body!.getReader();
-		if (!attempt.failover && !attempt.cacheRefresh && !isChatSubscription(account))
+		if (
+			!attempt.admission &&
+			!attempt.prefixReady &&
+			!attempt.failover &&
+			!attempt.cacheRefresh &&
+			!isChatSubscription(account)
+		)
 			return served(attempt, response, relay(reader, { chunks: [], ended: false }, close));
-		const held = await holdUntil(reader, attempt.decided.promise);
+		const held = await holdUntil(reader, (attempt.prefixReady ?? attempt.decided).promise);
+		if (attempt.admissionError) {
+			await reader.cancel();
+			throw attempt.admissionError;
+		}
 		// OMP ended the stream without an answer that stands: the provider showed only an auth status, or nothing.
 		if (held.ended && attempt.status === undefined) attempt.failure = "request ended before reaching the provider";
 		const status = attempt.status ?? 502;
+		if (held.ended && status === 401 && !attempt.cacheRefresh && account.record.kind === "oauth")
+			account.loginRejected = true;
 		if (attempt.cut || (attempt.failover && held.ended && isFailoverStatus(status))) {
 			await reader.cancel();
 			return failure(attempt, close, status);
 		}
-		return served(attempt, response, relay(reader, held, close));
+		return served(attempt, response, relay(reader, held, close), status < 400);
 	}
 
 	/** OMP's own answer without a stream: a refusal before the provider was asked, or the classified failure of a finished turn. */
 	private async routerRefusal(attempt: Attempt, response: Response, close: () => void): Promise<Outcome> {
+		// A local refusal can also mean a temporary credential block. Only a provider rejection counts.
+		if (attempt.status === 401 && !attempt.cacheRefresh && attempt.account.record.kind === "oauth")
+			attempt.account.loginRejected = true;
 		const status = attempt.status !== undefined && attempt.status >= 400 ? attempt.status : response.status;
 		attempt.status = status;
 		if (!attempt.failover || !isFailoverStatus(status)) {
@@ -431,33 +566,21 @@ export class Gateway {
 		this.sessions.set(sessionKey, accountId);
 	}
 
-	private async acquire(account: Account, signal: AbortSignal): Promise<() => void> {
-		const id = account.record.id;
-		while (this.maxConcurrency > 0 && (this.inFlight.get(id) ?? 0) >= this.maxConcurrency) {
-			signal.throwIfAborted();
-			const waiter = Promise.withResolvers<void>();
-			const queue = this.queues.get(id) ?? new Set<() => void>();
-			this.queues.set(id, queue);
-			const wake = () => waiter.resolve();
-			const abort = () => waiter.reject(signal.reason);
-			queue.add(wake);
-			signal.addEventListener("abort", abort, { once: true });
-			try {
-				await waiter.promise;
-			} finally {
-				queue.delete(wake);
-				signal.removeEventListener("abort", abort);
-			}
+	private availableAccount(id: string | undefined): string | undefined {
+		const account = id === undefined ? undefined : this.accounts.accounts.get(id);
+		return account && !account.record.disabled && account.cooldown <= Date.now() ? id : undefined;
+	}
+
+	private claimPrefix(key: string, id: string): { id: string; users: number } | undefined {
+		const current = this.pendingPrefixes.get(key);
+		if (current?.id === id) {
+			current.users++;
+			return current;
 		}
-		signal.throwIfAborted();
-		this.inFlight.set(id, (this.inFlight.get(id) ?? 0) + 1);
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			this.inFlight.set(id, (this.inFlight.get(id) ?? 1) - 1);
-			for (const wake of this.queues.get(id) ?? []) wake();
-		};
+		if (current && this.availableAccount(current.id)) return undefined;
+		const hint = { id, users: 1 };
+		this.pendingPrefixes.set(key, hint);
+		return hint;
 	}
 
 	private orderPool(candidates: Account[], previous?: string): Account[] {
@@ -482,12 +605,13 @@ export class Gateway {
 	}
 
 	close(): void {
+		this.admission.close();
 		for (const { router } of this.routers.values()) router.close();
 		this.routers.clear();
 	}
 }
 
-/** Reads routing fields and retains the decoded body only when a tool timeline needs it. */
+/** Reads routing fields and retains the decoded body only for optional history projections. */
 async function readPiStream(request: Request, mode: PiNativeRequest["mode"]): Promise<PiStreamCall> {
 	const bytes = await request.arrayBuffer();
 	const { body, modelId } = modelRequest(bytes);
@@ -513,7 +637,16 @@ async function readPiStream(request: Request, mode: PiNativeRequest["mode"]): Pr
 	for (const name of brokerHeaders) headers.delete(name);
 	const cacheAffinity = readCacheAffinity(body, options);
 	const toolTimelineBody = mode === "chat" && body.toolTimeline !== undefined ? body : undefined;
-	return { request, headers, wire: { bytes, modelId, sessionId, cacheAffinity, mode, streaming, toolTimelineBody } };
+	const chatgptReasoningBody =
+		mode === "chat" &&
+		array(object(body.context).messages).some((message) => object(message).credneReasoningSource === "chatgpt")
+			? body
+			: undefined;
+	return {
+		request,
+		headers,
+		wire: { bytes, modelId, sessionId, cacheAffinity, mode, streaming, toolTimelineBody, chatgptReasoningBody },
+	};
 }
 
 function readCacheAffinity(
@@ -555,6 +688,8 @@ function findModel(account: Account, modelId: string): Model<Api> | undefined {
 function served(attempt: Attempt, response: Response, body: BodyInit | null, accepted?: boolean): Outcome {
 	const headers = new Headers(response.headers);
 	headers.set("x-credne-account", accountKey(attempt.account.record.id));
+	if (attempt.chatgptReasoningSource) headers.set("x-credne-reasoning-source", "chatgpt");
+	else headers.delete("x-credne-reasoning-source");
 	headers.set("cache-control", "no-store");
 	return {
 		kind: "served",

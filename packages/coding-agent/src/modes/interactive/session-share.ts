@@ -8,7 +8,7 @@ import { type Container, type EditorComponent, hyperlink, type TUI } from "@eare
 import { getAuthCredential } from "../../cli/auth-command.ts";
 import { getShareViewerUrl, USES_BROKER_AUTH } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
-import { exportSessionToJsonl } from "../../core/session-export.ts";
+import { exportSessionToJsonl, serializeSessionBranch } from "../../core/session-export.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { theme } from "./theme/theme.ts";
 
@@ -55,30 +55,22 @@ export function exportSessionForShare(filePath: string, session: AgentSession): 
 
 /** Share the current session through Radius, falling back to a private gist. */
 export async function shareSession(context: SessionShareContext): Promise<void> {
-	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-share-"));
-	const jsonlFile = path.join(tempDir, "session.jsonl");
-	const htmlFile = path.join(tempDir, "session.html");
-
-	try {
-		try {
-			exportSessionForShare(jsonlFile, context.session);
-		} catch (error: unknown) {
-			context.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
+	const destination = context.session.settingsManager.getSessionShareDestination();
+	if (destination !== "gist") {
+		if (await tryShareViaRadius(context)) return;
+		if (destination === "radius") {
+			context.showError(
+				USES_BROKER_AUTH
+					? "Radius sharing is not supported by the account broker. Set sessionShareDestination to gist or use /export."
+					: "Radius authentication is not configured. Run '/login radius' first.",
+			);
 			return;
 		}
-		const destination = context.session.settingsManager.getSessionShareDestination();
-		if (destination !== "gist") {
-			if (await tryShareViaRadius(jsonlFile, context)) return;
-			if (destination === "radius") {
-				context.showError(
-					USES_BROKER_AUTH
-						? "Radius sharing is not supported by the account broker. Set sessionShareDestination to gist or use /export."
-						: "Radius authentication is not configured. Run '/login radius' first.",
-				);
-				return;
-			}
-		}
+	}
 
+	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-share-"));
+	const htmlFile = path.join(tempDir, "session.html");
+	try {
 		try {
 			const authResult = spawnSync("gh", ["auth", "status"], { encoding: "utf-8" });
 			if (authResult.status !== 0) {
@@ -106,7 +98,7 @@ export async function shareSession(context: SessionShareContext): Promise<void> 
 	}
 }
 
-async function tryShareViaRadius(tmpFile: string, context: SessionShareContext): Promise<boolean> {
+async function tryShareViaRadius(context: SessionShareContext): Promise<boolean> {
 	const provider = context.session.modelRuntime.getProvider("radius");
 	if (!provider) return false;
 
@@ -126,7 +118,9 @@ async function tryShareViaRadius(tmpFile: string, context: SessionShareContext):
 	};
 
 	try {
-		const body = fs.readFileSync(tmpFile);
+		const body = serializeSessionBranch(context.session.sessionManager, (parentId, timestamp) =>
+			createShareTrailingEntries(context.session, parentId, timestamp),
+		);
 		const url = new URL("/v1/artifacts", DEFAULT_RADIUS_GATEWAY);
 		url.searchParams.set("visibility", "organization");
 		url.searchParams.set("title", "Pi session");
@@ -135,7 +129,6 @@ async function tryShareViaRadius(tmpFile: string, context: SessionShareContext):
 			headers: {
 				Authorization: `Bearer ${token}`,
 				"Content-Type": "application/x-ndjson",
-				"Content-Length": String(body.byteLength),
 			},
 			body,
 			signal: loader.signal,

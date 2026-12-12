@@ -36,17 +36,25 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	'"code"\\s*:\\s*"?1308(?![0-9])',
 ]);
 
+// Status codes must not be part of a longer word or number (#11057).
+const RATE_LIMIT_ERROR_PATTERNS = ["(?<![a-z0-9])429(?![a-z0-9])", "rate.?limit", "too many requests"];
+const RATE_LIMIT_ERROR_PATTERN = buildProviderErrorPattern(RATE_LIMIT_ERROR_PATTERNS);
+
+/** Checks for a 429 status or rate-limit wording in an error message. */
+export function isRateLimitErrorMessage(errorMessage: string): boolean {
+	return RATE_LIMIT_ERROR_PATTERN.test(errorMessage);
+}
+
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
+	...RATE_LIMIT_ERROR_PATTERNS,
 	// Generic provider load, HTTP status, and server-side transient failures.
 	"overloaded",
 	"server_busy",
 	"servers are currently busy",
 	"currently experiencing high demand",
 	"model is at capacity",
-	"rate.?limit",
-	"too many requests",
 	// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
-	"(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])",
+	"(?<![a-z0-9])(?:500|502|503|504|520|524)(?![a-z0-9])",
 	// Also matches "The service is temporarily unavailable" (#10965).
 	"service.?(?:is.?)?(?:temporarily.?)?unavailable",
 	"server.?error",
@@ -139,7 +147,8 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 
 /**
  * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
- * `maxAgentDelayMs` caps each computed delay and defaults to 60 seconds.
+ * `maxAgentDelayMs` caps the exponential backoff and defaults to 60 seconds.
+ * Rate-limit retries wait at least 15 seconds and honor longer Retry-After hints, even if the cap is lower.
  * Matches `settings.retry` (`enabled`, `maxRetries`, `baseDelayMs`, `maxAgentDelayMs`) in coding-agent; kept
  * here so the classifier and the policy-driven retry loop live together and stay reusable
  * by the SDK and other callers.
@@ -150,16 +159,32 @@ export interface RetryPolicy {
 	maxRetries: number;
 	/** Base delay in ms. Per-attempt delay is `baseDelayMs * 2^(attempt-1)` before jitter. */
 	baseDelayMs: number;
-	/** Optional cap for agent-level retry delays in ms. Defaults to 60 seconds. */
+	/** Optional cap for agent-level exponential backoff in ms. Defaults to 60 seconds. */
 	maxAgentDelayMs?: number;
 }
 
 export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60_000;
+export const RATE_LIMIT_RETRY_MIN_MS = 15_000;
+/** Delays above this limit overflow setTimeout and can trigger an immediate retry. */
+export const MAX_RETRY_TIMER_MS = 2_147_483_647;
 
-export function retryDelayMs(policy: Pick<RetryPolicy, "baseDelayMs" | "maxAgentDelayMs">, attempt: number): number {
+function getRateLimitRetryAfterMs(errorMessage: string): number {
+	const hint = /\bretry-after-ms=(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*$/i.exec(errorMessage);
+	return hint ? Number(hint[1]) : 0;
+}
+
+/** Calculates the delay for an already-classified retryable error. */
+export function retryDelayMs(
+	policy: Pick<RetryPolicy, "baseDelayMs" | "maxAgentDelayMs">,
+	attempt: number,
+	errorMessage?: string,
+): number {
 	const delay = policy.baseDelayMs * 2 ** Math.max(0, attempt - 1);
 	const safeDelay = Number.isSafeInteger(delay) ? delay : Number.MAX_SAFE_INTEGER;
-	return Math.min(safeDelay, policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS);
+	const cappedDelay = Math.min(safeDelay, policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS);
+	if (!errorMessage || !isRateLimitErrorMessage(errorMessage)) return cappedDelay;
+	const retryAfterMs = getRateLimitRetryAfterMs(errorMessage);
+	return Math.max(Math.min(cappedDelay, MAX_RETRY_TIMER_MS), RATE_LIMIT_RETRY_MIN_MS, retryAfterMs);
 }
 
 /** Optional callbacks emitted by {@link retryAssistantCall} around each retry. */
@@ -252,7 +277,7 @@ export async function retryAssistantCall(
 
 		attempt++;
 		lastRetry = { attempt, errorMessage: response.errorMessage || "Unknown error" };
-		const delayMs = retryDelayMs(policy!, attempt);
+		const delayMs = retryDelayMs(policy!, attempt, response.errorMessage);
 		await callbacks?.onRetryScheduled?.(attempt, maxAttempts, delayMs, lastRetry.errorMessage);
 
 		// Normalize aborts during retry backoff to the same AssistantMessage shape as
@@ -284,6 +309,8 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
 	if (isSubscriptionUsageLimit(errorMessage) || NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage))
+		return false;
+	if (isRateLimitErrorMessage(errorMessage) && getRateLimitRetryAfterMs(errorMessage) > MAX_RETRY_TIMER_MS)
 		return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

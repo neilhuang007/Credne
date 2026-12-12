@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { OAuthAccounts } from "@oh-my-pi/pi-ai/auth/oauth";
+import { Accounts, publicAccount } from "../src/accounts.ts";
+import { Logins } from "../src/logins.ts";
 import { startBroker } from "../src/service.ts";
 import { array, object } from "../src/wire.ts";
 import { anthropicReply, fakeNetwork, fakeUpstream, piBody, piEvents, piText, refusal } from "./fixtures.ts";
@@ -13,12 +15,14 @@ test("manual OAuth callbacks bind to pending state and renew duplicate identitie
 	const realFetch = globalThis.fetch;
 	const network: { fetch: FetchImpl } = globalThis;
 	let exchanges = 0;
-	const token = `test.${Buffer.from(
-		JSON.stringify({
-			"https://api.openai.com/auth": { chatgpt_account_id: "workspace" },
-			"https://api.openai.com/profile": { email: "test@example.com" },
-		}),
-	).toString("base64url")}.test`;
+	const tokenFor = (email: string) =>
+		`test.${Buffer.from(
+			JSON.stringify({
+				"https://api.openai.com/auth": { chatgpt_account_id: "workspace" },
+				"https://api.openai.com/profile": { email },
+			}),
+		).toString("base64url")}.test`;
+	const token = tokenFor("test@example.com");
 	const transport = spyOn(network, "fetch").mockImplementation(async (input, init) => {
 		const request = new Request(input, init);
 		const url = new URL(request.url);
@@ -26,7 +30,11 @@ test("manual OAuth callbacks bind to pending state and renew duplicate identitie
 		if (url.href !== "https://auth.openai.com/oauth/token") throw new Error("Unexpected provider network request");
 		expect(await request.text()).toContain("secret-code");
 		exchanges++;
-		return Response.json({ access_token: token, refresh_token: "private-refresh", expires_in: 3600 });
+		return Response.json({
+			access_token: exchanges === 1 ? token : exchanges === 3 ? tokenFor("another@example.com") : `${token}-renewed`,
+			refresh_token: `private-refresh-${exchanges}`,
+			expires_in: 3600,
+		});
 	});
 	const broker = await startBroker({ home, idleTimeout: 0 });
 	if (!broker) throw new Error("No test broker");
@@ -60,8 +68,51 @@ test("manual OAuth callbacks bind to pending state and renew duplicate identitie
 			expect(JSON.stringify(result)).not.toContain(token);
 			expect(JSON.stringify(result)).not.toMatch(/private-refresh|secret-code/);
 		}
-		expect(object(await (await request("/accounts")).json()).accounts).toBeArrayOfSize(1);
+		const listed = array(object(await (await request("/accounts")).json()).accounts);
+		expect(listed).toHaveLength(1);
 		expect(exchanges).toBe(2);
+		await broker.close();
+		const local = broker.state.url;
+		const reopened = new Accounts({ home, anthropicBaseUrl: local, openaiBaseUrl: local, typesafeBaseUrl: local });
+		try {
+			await reopened.load();
+			const saved = reopened.get(String(object(listed[0]).key));
+			expect(saved.storage.credentials.get(saved.provider)).toMatchObject({
+				type: "oauth",
+				access: `${token}-renewed`,
+				refresh: "private-refresh-2",
+			});
+			const row = saved.storage.credentials.list()[0]!;
+			await saved.storage.credentials.disable(row.id, "invalid_grant");
+			expect(publicAccount(saved)).toMatchObject({ lastError: { code: "login_required" } });
+			const logins = new Logins(reopened);
+			for (const wrongIdentity of [true, false]) {
+				const login = await logins.start(
+					{ provider: "codex", accountKey: object(listed[0]).key },
+					AbortSignal.timeout(5000),
+				);
+				const pending = logins.get(String(login.state));
+				const authorize = new URL(pending.url);
+				const redirect = new URL(authorize.searchParams.get("redirect_uri")!);
+				redirect.searchParams.set("state", authorize.searchParams.get("state")!);
+				redirect.searchParams.set("code", "secret-code");
+				pending.callback(redirect.href);
+				await pending.done;
+				if (wrongIdentity) {
+					expect(pending.error).toContain("did not match");
+					expect(saved.storage.credentials.get(saved.provider)).toBeUndefined();
+				} else {
+					expect(pending.status).toBe("ok");
+					expect(pending.account).toBe(saved);
+					expect(publicAccount(saved).lastError).toBeUndefined();
+					expect(saved.storage.credentials.get(saved.provider)).toMatchObject({ refresh: "private-refresh-4" });
+				}
+				expect(reopened.accounts.size).toBe(1);
+			}
+			await logins.close();
+		} finally {
+			reopened.close();
+		}
 	} finally {
 		await broker.close();
 		transport.mockRestore();
@@ -92,7 +143,8 @@ test("Claude OAuth waits for explicit risk consent, and OMP refreshes the token 
 		call.headers.get("authorization") === `Bearer ${access}` ? refusal(401, "expired") : anthropicReply("Done."),
 	);
 	const network = fakeNetwork(async (request) => {
-		if (request.url !== tokenUrl) return new Response(null, { status: 404 });
+		const endpoint = exchanges === 0 ? tokenUrl : "https://platform.claude.com/v1/oauth/token";
+		if (request.url !== endpoint) return new Response(null, { status: 404 });
 		const body = object(await request.json());
 		exchanges++;
 		expect(body.grant_type).toBe(exchanges === 1 ? "authorization_code" : "refresh_token");
@@ -156,6 +208,7 @@ test("Claude OAuth waits for explicit risk consent, and OMP refreshes the token 
 		}
 		expect(exchanges).toBe(2);
 		const received = upstream.calls;
+		expect(object(array(object(await (await request("/accounts")).json()).accounts)[0]).lastError).toBeUndefined();
 		expect(received).toHaveLength(3);
 		for (const [index, wire] of received.entries()) {
 			expect(wire.headers.get("authorization")).toBe(`Bearer ${access}${index === 0 ? "" : "-renewed"}`);

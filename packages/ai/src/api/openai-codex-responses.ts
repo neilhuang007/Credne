@@ -31,6 +31,7 @@ import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { getConfiguredCacheRetention } from "../utils/provider-env.ts";
+import { isRateLimitErrorMessage, MAX_RETRY_TIMER_MS, RATE_LIMIT_RETRY_MIN_MS } from "../utils/retry.ts";
 import { getSystemMessageText } from "../utils/text.ts";
 import {
 	getDeclaredTools,
@@ -169,13 +170,19 @@ function getRetryAfterDelayMs(headers: Headers): number | undefined {
 	return undefined;
 }
 
+function applyRateLimitRetryFloor(delayMs: number, status: number | undefined): number {
+	return status === 429 ? Math.max(RATE_LIMIT_RETRY_MIN_MS, Math.min(delayMs, MAX_RETRY_TIMER_MS)) : delayMs;
+}
+
 class RetryDelayExceededError extends Error {}
 
-function validateRetryDelayMs(delayMs: number, options?: StreamOptions): number {
-	const maxRetryDelayMs = options?.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+function validateRetryDelayMs(delayMs: number, status: number, options?: StreamOptions): number {
+	const cap = options?.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+	const maxRetryDelayMs = status === 429 ? Math.min(cap > 0 ? cap : MAX_RETRY_TIMER_MS, MAX_RETRY_TIMER_MS) : cap;
 	if (maxRetryDelayMs > 0 && delayMs > maxRetryDelayMs) {
+		const message = `Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxRetryDelayMs / 1000)}s)`;
 		throw new RetryDelayExceededError(
-			`Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxRetryDelayMs / 1000)}s)`,
+			status === 429 ? `HTTP 429: ${message}; retry-after-ms=${Math.ceil(delayMs)}` : message,
 		);
 	}
 	return delayMs;
@@ -383,6 +390,13 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						if (aborted || (isCodexNonTransportError(error) && !connectionLimitBeforeStart)) {
 							throw error;
 						}
+						// A rate-limited WebSocket is not a transport failure that SSE can fix.
+						if (!websocketStarted) {
+							const normalized = normalizeProviderError(error);
+							const message = formatProviderError(normalized);
+							if (isRateLimitErrorMessage(message)) throw error;
+							if (normalized.status === 429) throw new Error(`HTTP 429: ${message}`, { cause: error });
+						}
 						appendAssistantMessageDiagnostic(
 							output,
 							createAssistantMessageDiagnostic("provider_transport_failure", error, {
@@ -422,6 +436,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 					throw new Error("Request was aborted");
 				}
 
+				let status: number | undefined;
 				try {
 					const headerTimeoutSignal =
 						httpTimeoutMs !== undefined && httpTimeoutMs > 0 ? AbortSignal.timeout(httpTimeoutMs) : undefined;
@@ -441,24 +456,26 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 					} finally {
 						combinedSignal.cleanup();
 					}
-					await options?.onResponse?.(
-						{ status: response.status, headers: headersToRecord(response.headers) },
-						model,
-					);
+					status = response.status;
+					await options?.onResponse?.({ status, headers: headersToRecord(response.headers) }, model);
 
 					if (response.ok) {
 						break;
 					}
 
 					const errorText = await response.text();
-					if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
-						const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
+					const retryable = isRetryableError(status, errorText);
+					const retryAfterDelayMs =
+						retryable && (status === 429 || attempt < maxRetries)
+							? getRetryAfterDelayMs(response.headers)
+							: undefined;
+					if (attempt < maxRetries && retryable) {
 						const delayMs =
 							retryAfterDelayMs === undefined
 								? BASE_DELAY_MS * 2 ** attempt
-								: validateRetryDelayMs(retryAfterDelayMs, options);
+								: validateRetryDelayMs(retryAfterDelayMs, status, options);
 
-						await sleep(delayMs, options?.signal);
+						await sleep(applyRateLimitRetryFloor(delayMs, status), options?.signal);
 						continue;
 					}
 
@@ -468,7 +485,11 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						statusText: response.statusText,
 					});
 					const info = await parseErrorResponse(fakeResponse);
-					throw new Error(info.friendlyMessage || info.message);
+					const message =
+						info.friendlyMessage ?? (status === 429 && retryable ? `HTTP 429: ${info.message}` : info.message);
+					const retryHint =
+						status === 429 && retryAfterDelayMs ? `; retry-after-ms=${Math.ceil(retryAfterDelayMs)}` : "";
+					throw new Error(`${message}${retryHint}`);
 				} catch (error) {
 					if (error instanceof Error) {
 						if (error.name === "AbortError" || error.message === "Request was aborted") {
@@ -484,7 +505,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						!isTerminalRateLimitError(lastError.message)
 					) {
 						const delayMs = BASE_DELAY_MS * 2 ** attempt;
-						await sleep(delayMs, options?.signal);
+						await sleep(applyRateLimitRetryFloor(delayMs, status), options?.signal);
 						continue;
 					}
 					throw lastError;
@@ -536,6 +557,7 @@ export const streamSimple: StreamFunction<"openai-codex-responses", SimpleStream
 	const base = {
 		...buildBaseOptions(model, context, options, apiKey),
 		toolChoice: options?.toolChoice,
+		serviceTier: options?.serviceTier,
 	} satisfies OpenAICodexResponsesOptions;
 	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
 	const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
@@ -640,6 +662,7 @@ function getServiceTierCostMultiplier(
 		case "flex":
 			return 0.5;
 		case "priority":
+		case "fast":
 			return model.id === "gpt-5.5" ? 2.5 : 2;
 		default:
 			return 1;
@@ -720,7 +743,9 @@ class CodexApiError extends Error {
 		super(
 			isSubscriptionUsageLimit(options?.code ?? "") && !isSubscriptionUsageLimit(message)
 				? `ChatGPT usage limit reached: ${message}`
-				: message,
+				: isRateLimitErrorMessage(options?.code ?? "") && !isRateLimitErrorMessage(message)
+					? `ChatGPT rate limit: ${message}`
+					: message,
 		);
 		this.name = "CodexApiError";
 		this.code = options?.code;

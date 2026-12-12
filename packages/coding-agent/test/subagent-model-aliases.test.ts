@@ -127,6 +127,13 @@ describe("latest version of an alias family", () => {
 		expect(resolveId("pro", ["deepseek-v3-pro"])).toBe("deepseek-v3-pro");
 	});
 
+	it("orders dated releases by version and then date without treating the date as a version", () => {
+		const newest = "gpt-7.10-astra-2026-12-06";
+		const ids = ["gpt-7.10-astra-20261015", newest, "gpt-7.9-astra-2026-12-07"];
+		expect(resolveId("astra", ids)).toBe(newest);
+		expect(resolveId("astra", [...ids, "gpt-7.10-astra"])).toBe("gpt-7.10-astra");
+	});
+
 	it("prefers the undated ID over a dated snapshot of the same version, whatever their order", () => {
 		for (const ids of [
 			["claude-haiku-5-5-20260101", "claude-haiku-5-5"],

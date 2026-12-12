@@ -71,6 +71,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { getAgentDir } from "../config.ts";
 import { retainOmpToolDeclarations } from "../extensions/accounts/omp-native.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -95,6 +96,13 @@ import {
 	prepareCompaction,
 	shouldCompact,
 } from "./compaction/index.ts";
+import { buildContextFilesMessage, type ContextFile, undeliveredContextFiles } from "./context-files-message.ts";
+import {
+	CONTEXT_FILES_RELEVANCE_ENTRY,
+	canJudgeContextFiles,
+	judgeContextFiles,
+	unrelatedPaths,
+} from "./context-files-relevance.ts";
 import { THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
@@ -149,6 +157,7 @@ import {
 	SessionManager,
 	type SessionProjection,
 } from "./session-manager.ts";
+import { getSessionUsage } from "./session-usage.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
@@ -168,7 +177,7 @@ import {
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
-import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
+import { combineUsage } from "./usage-totals.ts";
 import {
 	findLatestResponse,
 	getBranchSelection,
@@ -436,10 +445,21 @@ function isToolUseEntry(entry: SessionEntry | undefined): boolean {
 	return entry?.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "toolUse";
 }
 
+/** The text of the message that starts a run: the user's prompt, or the text blocks of a custom message. */
+function startingText(trigger: BeforeAgentStartTrigger): string {
+	if (trigger.messageType === "user") return trigger.prompt;
+	const { content } = trigger.message;
+	if (typeof content === "string") return content;
+	return content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+}
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
+
+	/** Prefer Fast mode for supported requests in this session. Not persisted. */
+	fastMode = false;
 
 	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 	private _preferredThinkingLevel: ThinkingLevel;
@@ -557,6 +577,19 @@ export class AgentSession {
 	private _runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
 	/** A reopened run uses the prompt recorded in its transcript, not reconstructed extension options. */
 	private _recordedRunSystemPrompt?: string;
+	/** The context files as a run last read them from the loader. */
+	private _seenContextFiles: ContextFile[] = [];
+	/**
+	 * Paths of the context files the relevance gate keeps out of the current run: the ones it has yet to decide
+	 * about, and after its decision the ones the classifier called unrelated.
+	 */
+	private _withheldContextFiles: ReadonlySet<string> = new Set();
+	/**
+	 * The relevance gate of the current run: the text that started the run, the context files the model had no copy
+	 * of then, and the decision about them once the model's first response that calls a tool has started it.
+	 * Undefined when the run has nothing to decide.
+	 */
+	private _contextFilesGate?: { request: string; files: ContextFile[]; decision?: Promise<void> };
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
@@ -1015,10 +1048,24 @@ export class AgentSession {
 			const context = await this._compactBeforeNextAssistantResponse(turn.context);
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
 			const nextContext = previousSnapshot?.context ?? context;
-			let updateMessage: SystemMessage | undefined;
+			const updateMessages: AgentMessage[] = [];
 			if (this._recordedRunSystemPrompt === undefined) {
 				const options = this._livePromptOptions();
-				updateMessage = this._preparePromptAndToolLoadout(options, nextContext.messages);
+				const changedContextFiles = this._readChangedContextFiles();
+				if (changedContextFiles) options.contextFiles = changedContextFiles;
+				const updateMessage = this._preparePromptAndToolLoadout(options, nextContext.messages);
+				if (updateMessage) updateMessages.push(updateMessage);
+				// The relevance gate's decision started with the first response that called a tool and ran while the
+				// tools did; the files it lets through go out before the next response.
+				await this._contextFilesGate?.decision;
+				// A context file edited during the run, let through by the relevance gate, or dropped by the
+				// compaction above, is sent before the next response.
+				const contextFilesMessage = buildContextFilesMessage(
+					this._sendableContextFiles(options.contextFiles),
+					nextContext.messages,
+					getAgentDir(),
+				);
+				if (contextFilesMessage) updateMessages.push(contextFilesMessage);
 				// Keep session.systemPrompt and ctx.getSystemPrompt() in step with what the provider sees.
 				this._runSystemPromptOptions = options;
 			}
@@ -1029,13 +1076,83 @@ export class AgentSession {
 					...nextContext,
 					tools: this.agent.state.tools.slice(),
 				},
-				messages: updateMessage
-					? [...(previousSnapshot?.messages ?? []), updateMessage]
-					: previousSnapshot?.messages,
+				messages:
+					updateMessages.length > 0
+						? [...(previousSnapshot?.messages ?? []), ...updateMessages]
+						: previousSnapshot?.messages,
 				model: this.agent.state.model,
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
 		};
+	}
+
+	/**
+	 * The loader's context files when they differ from the ones a run last read, else undefined. A run keeps
+	 * the files its before_agent_start handlers saw until one changes on disk.
+	 */
+	private _readChangedContextFiles(): ContextFile[] | undefined {
+		const files = this._resourceLoader.getAgentsFiles().agentsFiles;
+		const seen = this._seenContextFiles;
+		const isUnchanged =
+			files.length === seen.length &&
+			files.every((file, index) => file.path === seen[index].path && file.content === seen[index].content);
+		if (isUnchanged) return undefined;
+		this._seenContextFiles = files;
+		return files;
+	}
+
+	/**
+	 * Prepares the relevance gate for the run that `trigger` starts. The classifier is asked once the model's first
+	 * response that calls a tool is complete, by `_startContextFilesDecision`, so in `apply` mode the context files
+	 * the model has no copy of are held back until then. Nothing is held back when the gate is off, when no
+	 * classifier model is available, or when the run starts without text.
+	 */
+	private async _deferContextFilesDecision(trigger: BeforeAgentStartTrigger, files: ContextFile[]): Promise<void> {
+		this._withheldContextFiles = new Set();
+		this._contextFilesGate = undefined;
+		const mode = this.settingsManager.getContextFilesGateMode();
+		const undelivered = mode === "off" ? [] : undeliveredContextFiles(files, this.agent.state.messages);
+		const request = startingText(trigger);
+		if (undelivered.length === 0 || !(await canJudgeContextFiles(request, this._modelRuntime))) return;
+		this._contextFilesGate = { request, files: undelivered };
+		if (mode === "apply") this._withheldContextFiles = new Set(undelivered.map((file) => file.path));
+	}
+
+	/**
+	 * Starts the decision `_deferContextFilesDecision` put off when `message` is the run's first response that calls
+	 * a tool. The classifier is shown that response's text and tool calls, not the tools' results, so it can answer
+	 * while the tools run; the next response waits for the answer.
+	 */
+	private _startContextFilesDecision(message: AssistantMessage): void {
+		const gate = this._contextFilesGate;
+		if (!gate || gate.decision || message.stopReason !== "toolUse") return;
+		gate.decision = this._decideContextFiles(gate, message);
+	}
+
+	/**
+	 * Asks the classifier about each file `gate` holds, now that `firstTurn` shows what the model took the task to be,
+	 * records the answers as a session entry, and from here on leaves out only the files it is confident are
+	 * unrelated. Only `apply` mode leaves any out. An unsettled answer, a failed call and a classifier that is no
+	 * longer available all send the file.
+	 */
+	private async _decideContextFiles(
+		gate: { request: string; files: ContextFile[] },
+		firstTurn: AssistantMessage,
+	): Promise<void> {
+		const mode = this.settingsManager.getContextFilesGateMode();
+		// Nothing is asked when the gate was turned off during the response.
+		const judgement =
+			mode === "off" ? undefined : await judgeContextFiles(gate.request, firstTurn, gate.files, this._modelRuntime);
+		// A run that was stopped while the classifier answered may have been followed by a run with its own gate.
+		if (this._contextFilesGate !== gate) return;
+		const withheld = judgement && mode === "apply" ? unrelatedPaths(judgement) : [];
+		this._withheldContextFiles = new Set(withheld);
+		if (!judgement) return;
+		this.sessionManager.appendCustomEntry(CONTEXT_FILES_RELEVANCE_ENTRY, { mode, ...judgement, withheld });
+	}
+
+	private _sendableContextFiles(files: ContextFile[]): ContextFile[] {
+		return files.filter((file) => !this._withheldContextFiles.has(file.path));
 	}
 
 	/**
@@ -1296,6 +1413,7 @@ export class AgentSession {
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
 				this._lastAssistantMessage = assistantMsg;
+				this._startContextFilesDecision(assistantMsg);
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
 				}
@@ -2200,6 +2318,9 @@ export class AgentSession {
 			await this._checkCompaction(lastAssistant, false);
 		}
 
+		// Read at every run start, so a context file edited since the last prompt reaches this one.
+		this._seenContextFiles = this._resourceLoader.getAgentsFiles().agentsFiles;
+		this._baseSystemPromptOptions.contextFiles = this._seenContextFiles;
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
 		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._baseSystemPromptOptions);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
@@ -2239,8 +2360,17 @@ export class AgentSession {
 				timestamp: Date.now(),
 			});
 		}
+		await this._deferContextFilesDecision(trigger, result.systemPromptOptions.contextFiles);
 		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
 		this._runSystemPromptOptions = result.systemPromptOptions;
+		// The context files the relevance gate does not hold back come before the starting message, so the user's own
+		// words are the last thing said.
+		const contextFilesMessage = buildContextFilesMessage(
+			this._sendableContextFiles(result.systemPromptOptions.contextFiles),
+			this.agent.state.messages,
+			getAgentDir(),
+		);
+		if (contextFilesMessage) messages.unshift(contextFilesMessage);
 		if (updateMessage) messages.unshift(updateMessage);
 		return messages;
 	}
@@ -4359,7 +4489,7 @@ export class AgentSession {
 			return false;
 		}
 
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
+		const delayMs = retryDelayMs(settings, this._retryAttempt, message.errorMessage);
 
 		this._emit({
 			type: "auto_retry_start",
@@ -4779,14 +4909,10 @@ export class AgentSession {
 		let toolResults = 0;
 		let totalMessages = 0;
 		let toolCalls = 0;
-		const usageTotals = createUsageTotals();
+		const entries = this.sessionManager.getEntries();
+		const usageTotals = getSessionUsage(entries);
 
-		for (const entry of this.sessionManager.getEntries()) {
-			if (entry.type === "usage") {
-				addUsageToTotals(usageTotals, entry.usage);
-			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-				addUsageToTotals(usageTotals, entry.usage);
-			}
+		for (const entry of entries) {
 			if (entry.type !== "message") continue;
 			totalMessages++;
 			const message = entry.message;
@@ -4794,16 +4920,12 @@ export class AgentSession {
 				userMessages++;
 			} else if (message.role === "toolResult") {
 				toolResults++;
-				if (message.usage) {
-					addUsageToTotals(usageTotals, message.usage);
-				}
 			} else if (message.role === "assistant") {
 				assistantMessages++;
 				const assistantMsg = message as AssistantMessage;
 				if (Array.isArray(assistantMsg.content)) {
 					toolCalls += assistantMsg.content.filter((c) => c.type === "toolCall").length;
 				}
-				addUsageToTotals(usageTotals, assistantMsg.usage);
 			}
 		}
 
@@ -4917,6 +5039,7 @@ export class AgentSession {
 		if (!model) {
 			throw new Error("No model selected");
 		}
+		const sessionId = this.sessionId;
 		return generateBugReportSummary({
 			...(await this._getSummarizationRequestAuth(model, options.signal)),
 			messages: this.messages,
@@ -4924,7 +5047,18 @@ export class AgentSession {
 			signal: options.signal,
 			streamFn: this.agent.streamFunction,
 			retry: this.settingsManager.getRetrySettings(),
-			sessionId: this.sessionId,
+			sessionId,
+			onResponse: ({ usage, provider, model, responseModel }) => {
+				if (this.sessionId !== sessionId) return;
+				if (!usage.input && !usage.output && !usage.cacheRead && !usage.cacheWrite && !usage.cost.total) return;
+				const entry = this.sessionManager.appendUsage(
+					"bug_report_summary",
+					provider,
+					responseModel ?? model,
+					usage,
+				);
+				this._emit({ type: "entry_appended", entry });
+			},
 		});
 	}
 

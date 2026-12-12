@@ -1,6 +1,7 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
-import { getLayoutNode } from "./layout-node.ts";
+import { VStack } from "./components/v-stack.ts";
+import { getLayoutNode, type StackLayoutEntry } from "./layout-node.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
 import { type Component, CURSOR_MARKER, compositeTuiLine } from "./tui.ts";
 import {
@@ -81,7 +82,24 @@ function renderCached(context: LayoutContext, component: Component, width: numbe
 }
 
 function measureHeight(context: LayoutContext, component: Component, width: number): number {
-	return renderCached(context, component, width).length;
+	const node = component.render === VStack.prototype.render ? getLayoutNode(component) : undefined;
+	if (node?.type !== "vstack") return renderCached(context, component, width).length;
+	const entries = visibleStackEntries(node.entries, { width, height: Number.MAX_SAFE_INTEGER });
+	const sizes = verticalSizes(context, entries, width, undefined, node.gap);
+	return sizes.reduce((sum, size) => sum + size, 0) + Math.max(0, entries.length - 1) * node.gap;
+}
+
+function verticalSizes(
+	context: LayoutContext,
+	entries: readonly StackLayoutEntry[],
+	width: number,
+	height: number | undefined,
+	gap: number,
+): number[] {
+	const intrinsic = entries.map((entry) =>
+		typeof entry.basis === "number" ? entry.basis : measureHeight(context, entry.component, width),
+	);
+	return allocateStackSizes(entries, intrinsic, height, gap);
 }
 
 function measureWidth(context: LayoutContext, component: Component, width: number): number {
@@ -170,10 +188,7 @@ function layoutComponent(
 	const entries = visibleStackEntries(node.entries, context.viewport);
 	const gapTotal = Math.max(0, entries.length - 1) * node.gap;
 	if (node.type === "vstack") {
-		const intrinsicHeights = entries.map((entry) =>
-			typeof entry.basis === "number" ? entry.basis : measureHeight(context, entry.component, safeWidth),
-		);
-		const sizes = allocateStackSizes(entries, intrinsicHeights, height, node.gap);
+		const sizes = verticalSizes(context, entries, safeWidth, height, node.gap);
 		const naturalHeight = sizes.reduce((sum, size) => sum + size, 0) + gapTotal;
 		const allocatedHeight = height === undefined ? naturalHeight : Math.max(0, Math.floor(height));
 		const rect = { x, y, width: safeWidth, height: allocatedHeight };
@@ -201,9 +216,10 @@ function layoutComponent(
 		typeof entry.basis === "number" ? entry.basis : measureWidth(context, entry.component, safeWidth),
 	);
 	const widths = allocateStackSizes(entries, intrinsicWidths, safeWidth, node.gap);
-	const intrinsicHeights = entries.map((entry, index) =>
-		measureHeight(context, entry.component, Math.max(1, widths[index]!)),
-	);
+	const intrinsicHeights =
+		height !== undefined && node.align === "stretch"
+			? []
+			: entries.map((entry, index) => measureHeight(context, entry.component, Math.max(1, widths[index]!)));
 	const allocatedHeight =
 		height === undefined
 			? intrinsicHeights.reduce((max, childHeight) => Math.max(max, childHeight), 0)
@@ -218,8 +234,8 @@ function layoutComponent(
 	};
 	let childX = x;
 	for (let index = 0; index < entries.length; index++) {
-		const naturalChildHeight = intrinsicHeights[index]!;
-		const childHeight = node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, naturalChildHeight);
+		const childHeight =
+			node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, intrinsicHeights[index]!);
 		let childY = y;
 		if (node.align === "center") childY += Math.floor((allocatedHeight - childHeight) / 2);
 		else if (node.align === "end") childY += allocatedHeight - childHeight;

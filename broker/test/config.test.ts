@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { accountKey } from "../src/accounts.ts";
+import { Accounts, accountKey, publicAccount } from "../src/accounts.ts";
 import { BrokerConfigError, loadBrokerConfig } from "../src/config.ts";
 import { type BrokerHandle, startBroker } from "../src/service.ts";
 import { object } from "../src/wire.ts";
@@ -61,6 +61,7 @@ test("config accounts keep legacy pins, and their endpoints and headers reach th
 		const config = await loadBrokerConfig(home);
 		expect(config.routing).toEqual({ strategy: "fill-first", affinity: false, retries: 0 });
 		expect(config.accounts.map((account) => account.id)).toEqual(ids);
+		expect(config.limits.size).toBe(0);
 		const local = configured
 			.replace("https://claude.example", upstream.origin)
 			.replace("https://codex.example", upstream.origin)
@@ -77,6 +78,7 @@ test("config accounts keep legacy pins, and their endpoints and headers reach th
 			});
 		const publicList = await (await request("/accounts")).text();
 		expect(publicList).not.toMatch(/same-fixture|codex-fixture|openai-fixture/);
+		expect(publicList).not.toContain('"admission"');
 		const systemOne = {
 			model: "gpt-6-luna",
 			state: "hello",
@@ -118,6 +120,97 @@ test("config accounts keep legacy pins, and their endpoints and headers reach th
 		await rm(home, { recursive: true, force: true });
 	}
 }, 20000);
+
+test("account limits use raw OAuth and configured API-key IDs and are replaced on load", async () => {
+	const home = await mkdtemp(join(tmpdir(), "credne-account-limits-"));
+	const configPath = join(home, "config.yaml");
+	const accounts = new Accounts({
+		home,
+		anthropicBaseUrl: "https://claude.example",
+		openaiBaseUrl: "https://openai.example",
+		typesafeBaseUrl: "https://typesafe.example",
+	});
+	const oauthId = "claude-legacy.json";
+	const keyId = ids[0];
+	try {
+		await mkdir(join(home, "auths"));
+		await writeFile(
+			join(home, "auths", oauthId),
+			JSON.stringify({ type: "claude", access_token: "fixture", refresh_token: "fixture" }),
+			{ mode: 0o600 },
+		);
+		await writeFile(
+			configPath,
+			configured.replace(
+				"routing:\n",
+				`routing:\n  account-limits:
+    "${oauthId}": { requests-per-minute: 60, max-concurrency: 2, shared-budget: team }
+    "${keyId}": { requests-per-minute: 60, max-concurrency: 4, shared-budget: team }
+    "${ids[1]}": { requests-per-minute: 60 }\n`,
+			),
+			{ mode: 0o600 },
+		);
+		await accounts.load();
+		const oauthAccount = accounts.accounts.get(oauthId);
+		if (!oauthAccount) throw new Error("Missing configured OAuth account");
+		expect(oauthAccount.record.kind).toBe("oauth");
+		expect(JSON.stringify(publicAccount(oauthAccount))).not.toContain('"admission"');
+		oauthAccount.admission = { sends: 2, rateLimitEvents: 1, waitMs: 15.6 };
+		expect(publicAccount(oauthAccount).admission).toEqual({ sends: 2, rateLimitEvents: 1, waitMs: 16 });
+		expect(oauthAccount.admission.waitMs).toBe(15.6);
+		expect(accounts.accounts.get(keyId)?.record.source).toBe("config");
+		expect([...accounts.limits]).toEqual([
+			[oauthId, { requestsPerMinute: 60, maxConcurrency: 2, sharedBudget: "team" }],
+			[keyId, { requestsPerMinute: 60, maxConcurrency: 4, sharedBudget: "team" }],
+			[ids[1], { requestsPerMinute: 60 }],
+		]);
+		expect(accounts.limits.get(accountKey(keyId))).toBeUndefined();
+		await writeFile(configPath, configured, { mode: 0o600 });
+		await accounts.load();
+		expect(accounts.limits.size).toBe(0);
+	} finally {
+		accounts.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("account limits reject invalid policies without quoting account IDs or shared budget names", async () => {
+	const home = await mkdtemp(join(tmpdir(), "credne-bad-limits-"));
+	const configPath = join(home, "config.yaml");
+	const id = "private-account-id";
+	const budget = "private-budget-name";
+	try {
+		for (const [source, message] of [
+			["[]", "must be a mapping"],
+			[`{ ${id}: [] }`, "entry must be a mapping"],
+			['{ "": { requests-per-minute: 1 } }', "nonempty account ID"],
+			[`{ ${id}: {} }`, "requests-per-minute"],
+			...["0", "-1", "1.5", "1e30", ".inf", ".nan", '"1"', "null"].flatMap((value) => [
+				[`{ ${id}: { requests-per-minute: ${value} } }`, "requests-per-minute"],
+				[`{ ${id}: { requests-per-minute: 1, max-concurrency: ${value} } }`, "max-concurrency"],
+			]),
+			...["true", '"  "', "null"].map((value) => [
+				`{ ${id}: { requests-per-minute: 1, shared-budget: ${value} } }`,
+				"shared-budget",
+			]),
+			[
+				`{ ${id}: { requests-per-minute: 1, shared-budget: ${budget} }, b: { requests-per-minute: 2, shared-budget: ${budget} } }`,
+				"shared budget must have equal requests-per-minute",
+			],
+			[`{ ${id}: { requests-per-minute: 1, unrecognized: 2 } }`, "unrecognized option"],
+		]) {
+			await writeFile(configPath, `routing: { account-limits: ${source} }`, { mode: 0o600 });
+			const failure = await loadBrokerConfig(home).catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(BrokerConfigError);
+			expect(String(failure)).toContain("routing.account-limits");
+			expect(String(failure)).toContain(message);
+			expect(String(failure)).not.toContain(id);
+			expect(String(failure)).not.toContain(budget);
+		}
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("incompatible config options fail closed without exposing values", async () => {
 	const home = await mkdtemp(join(tmpdir(), "credne-bad-config-"));

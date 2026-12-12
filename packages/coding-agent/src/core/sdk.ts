@@ -17,6 +17,7 @@ import { getConfiguredCacheRetention } from "@earendil-works/pi-ai/utils/provide
 import { getAgentDir, USES_BROKER_AUTH } from "../config.ts";
 import { ACCOUNT_PROVIDER_PREFIX } from "../extensions/accounts/catalog.ts";
 import { getOmpTurnIdentity, OMP_NATIVE_API } from "../extensions/accounts/omp-native.ts";
+import { supportsOpenAIFastMode } from "../extensions/accounts/provider.ts";
 import { getBuiltInModelExtensions } from "../extensions/index.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
@@ -28,7 +29,7 @@ import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
-import { findInitialModel } from "./model-resolver.ts";
+import { findInitialModel, findSavedModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
@@ -284,9 +285,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	// If session has data, try to restore model from it
 	if (!model && hasExistingSession && sessionModel) {
-		const restoredModel = modelRuntime.getModel(sessionModel.provider, sessionModel.modelId);
+		const restoredModel = findSavedModel(
+			sessionModel.provider,
+			sessionModel.modelId,
+			modelRuntime,
+			options.scopedModels,
+		);
 		if (restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider)) {
 			model = restoredModel;
+			if (model.id !== sessionModel.modelId) {
+				modelFallbackMessage = `${sessionModel.modelId} is unavailable. Using ${model.provider}/${model.id}.`;
+			}
 		}
 		if (!model) {
 			modelFallbackMessage = `Could not restore model ${sessionModel.provider}/${sessionModel.modelId}`;
@@ -484,9 +493,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// shallow-copy the messages array or refresh the model object without changing
 			// the provider request, so top-level object identity is not a valid cache key.
 			const touchedAt = Date.now();
-			const stream = modelRuntime.streamSimple(model, context, requestOptions);
-			if (options?.sessionId !== sessionManager.getSessionId() || requestOptions.disableContinuation) return stream;
-			const isCurrent = cacheContextIsCurrent(model, options.sessionId);
+			const sessionId = sessionManager.getSessionId();
+			const sessionRequest = options?.sessionId === sessionId;
+			const fast =
+				sessionRequest &&
+				session.fastMode &&
+				supportsOpenAIFastMode(model, modelRuntime.getProvider(model.provider));
+			const stream = modelRuntime.streamSimple(
+				model,
+				context,
+				fast ? { ...requestOptions, serviceTier: "priority" } : requestOptions,
+			);
+			if (!sessionRequest || requestOptions.disableContinuation) return stream;
+			const isCurrent = cacheContextIsCurrent(model, sessionId);
 			const request = { model, context, options: requestOptions };
 			if (model.api !== OMP_NATIVE_API) {
 				cacheWarmer.start(request, isCurrent);

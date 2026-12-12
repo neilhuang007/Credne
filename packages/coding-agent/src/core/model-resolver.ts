@@ -15,7 +15,7 @@ import { minimatch } from "minimatch";
 import { isValidThinkingLevel } from "../cli/args.ts";
 import { USES_BROKER_AUTH } from "../config.ts";
 import { isBrokerProvider } from "../extensions/accounts/catalog.ts";
-import { resolveModelAlias } from "../extensions/subagent/model-aliases.ts";
+import { findAliasRowOfModel, resolveAliasRow, resolveModelAlias } from "../extensions/subagent/model-aliases.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import {
@@ -471,10 +471,12 @@ export function resolveModelScopeFromModels(
 			continue;
 		}
 
-		const result = resolveModelReference(
+		const result = resolveModelSelectionReference(
 			{ text: pattern, thinkingSuffix: "lenient", fuzzy: true },
-			scopeModels,
+			models,
 			() => true,
+			"all",
+			pinned,
 		);
 		if (result.status === "not-found") {
 			noMatch(pattern);
@@ -626,16 +628,38 @@ export function selectScopedDefault(
 	defaultProvider: string | undefined,
 	defaultModelId: string | undefined,
 ): ScopedModel | undefined {
-	return (
-		scopedModels.find(({ model }) => model.provider === defaultProvider && model.id === defaultModelId) ??
-		scopedModels[0]
-	);
+	const exact = scopedModels.find(({ model }) => model.provider === defaultProvider && model.id === defaultModelId);
+	if (exact || !defaultProvider || !defaultModelId || !USES_BROKER_AUTH || !isBrokerProvider(defaultProvider))
+		return exact ?? scopedModels[0];
+	const choices = scopedModels.filter(({ model }) => model.provider === defaultProvider).map(({ model }) => model);
+	const replacement = resolveSavedFamily(defaultModelId, choices);
+	return scopedModels.find(({ model }) => model === replacement) ?? scopedModels[0];
 }
 
 export interface InitialModelResult {
 	model: Model<Api> | undefined;
 	thinkingLevel: ThinkingLevel;
 	fallbackMessage: string | undefined;
+}
+
+/** Keep an exact selection while available. Recover retired broker IDs only within the saved route and scope. */
+export function findSavedModel(
+	provider: string,
+	id: string,
+	runtime: ModelRuntime,
+	scope?: readonly ScopedModel[],
+): Model<Api> | undefined {
+	const exact = runtime.getModel(provider, id);
+	if (exact || !USES_BROKER_AUTH || !isBrokerProvider(provider)) return exact;
+	const choices = (scope?.length ? scope.map(({ model }) => model) : runtime.getAvailableSnapshot()).filter(
+		(model) => model.provider === provider,
+	);
+	return resolveSavedFamily(id, choices);
+}
+
+function resolveSavedFamily(id: string, choices: readonly Model<Api>[]): Model<Api> | undefined {
+	const row = findAliasRowOfModel(id);
+	return row ? resolveAliasRow(row, choices) : resolveModelAlias(id, choices);
 }
 
 /**
@@ -682,7 +706,7 @@ export async function findInitialModel(options: {
 
 	// 2. Try saved default from settings if auth is configured.
 	if (defaultProvider && defaultModelId) {
-		const found = modelRuntime.getModel(defaultProvider, defaultModelId);
+		const found = findSavedModel(defaultProvider, defaultModelId, modelRuntime);
 		if (found && modelRuntime.hasConfiguredAuth(found.provider)) {
 			model = found;
 			const perModel = modelThinkingLevels?.[`${defaultProvider}/${defaultModelId}`];
@@ -726,14 +750,14 @@ export async function restoreModelFromSession(
 	shouldPrintMessages: boolean,
 	modelRuntime: ModelRuntime,
 ): Promise<{ model: Model<Api> | undefined; fallbackMessage: string | undefined }> {
-	const restoredModel = modelRuntime.getModel(savedProvider, savedModelId);
+	const restoredModel = findSavedModel(savedProvider, savedModelId, modelRuntime);
 
 	// Check if restored model exists and still has auth configured
 	const hasConfiguredAuth = restoredModel ? modelRuntime.hasConfiguredAuth(restoredModel.provider) : false;
 
 	if (restoredModel && hasConfiguredAuth) {
 		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Restored model: ${savedProvider}/${savedModelId}`));
+			console.log(chalk.dim(`Restored model: ${savedProvider}/${restoredModel.id}`));
 		}
 		return { model: restoredModel, fallbackMessage: undefined };
 	}

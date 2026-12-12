@@ -266,6 +266,9 @@ describe("persisted singletons", () => {
 		expect(second.prefs().value).toEqual({ theme: "light", n: 0 });
 		expect(await outboxKinds(store)).toEqual([["document.create"], ["change:delta"], ["document.retire"]]);
 		await second.host.close(context);
+		const third = await prefsIn(store);
+		expect(third.prefs().value).toEqual({ theme: "light", n: 0 });
+		await third.host.close(context);
 		await store.close(context);
 	});
 
@@ -276,21 +279,28 @@ describe("persisted singletons", () => {
 			draft.n = 1;
 		}, context);
 		await old.host.close(context);
-		const V2 = defineState("prefs", {
+		const v2 = {
 			schema: obj({ theme: str(), n: int() }),
 			version: 2,
 			initial: () => ({ theme: "light", n: 0 }),
-			migrate: (value) => ({ theme: "migrated", n: Number(value.n) }),
 			persist: true,
 			checkpointWhen: () => false,
+		} as const;
+		const V2 = defineState("prefs", {
+			...v2,
+			migrate: (value) => ({ theme: "migrated", n: Number(value.n) }),
 		});
-		const { host, prefs } = await prefsIn(store, V2 as unknown as typeof Prefs);
+		const { host, prefs } = await prefsIn(store, V2);
 		expect(prefs().value).toEqual({ theme: "migrated", n: 1 });
 		await prefs().change((draft) => {
 			draft.n = 2;
 		}, context);
 		expect((await outboxKinds(store)).at(-1)).toEqual(["change:base"]);
 		await host.close(context);
+		// Without a migration function, the fresh host can only read a base already stored at v2.
+		const reader = await prefsIn(store, defineState("prefs", v2));
+		expect(reader.prefs().value).toEqual({ theme: "migrated", n: 2 });
+		await reader.host.close(context);
 		await store.close(context);
 	});
 

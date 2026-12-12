@@ -92,6 +92,7 @@ describe("the owner's telemetry read back", () => {
 		assert.equal(page.traces.length, 1);
 		assert.ok(page.cursor, "more than one trace: a cursor");
 		const next = await traces.findTraces({ limit: 1, cursor: page.cursor! }, BACKGROUND_CONTEXT);
+		assert.equal(next.traces.length, 1, "the cursor returns another row, not an empty page");
 		assert.notEqual(next.traces[0]?.traceId, page.traces[0]?.traceId);
 		const [submit] = (await traces.findTraces({ name: "pi.durable.submit", limit: 1 }, BACKGROUND_CONTEXT)).traces;
 		assert.ok(submit && submit.spans > 0 && submit.hosts.some((host) => host.startsWith("session|")));
@@ -106,8 +107,11 @@ describe("the owner's telemetry read back", () => {
 		const filters = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, i]));
 		const refused = await traces.findTraces({ attributes: filters }, BACKGROUND_CONTEXT).catch((error) => error);
 		assert.ok(isChordError(refused, "invalid"), String(refused));
-		const metrics = await traces.findMetrics({ name: "chord.link.bytes" }, BACKGROUND_CONTEXT);
-		assert.equal(metrics.truncated, false);
+		const metrics = () => traces.findMetrics({ name: "chord.link.bytes" }, BACKGROUND_CONTEXT);
+		await poll(async () => (await metrics()).metrics.length > 0, 20_000, "link byte metrics persisted");
+		const result = await metrics();
+		assert.ok(result.metrics.every(({ name, count, sum }) => name === "chord.link.bytes" && count > 0 && sum > 0));
+		assert.equal(result.truncated, false);
 		traces.release();
 	});
 

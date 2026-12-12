@@ -183,7 +183,13 @@ function readClassifiers(value: unknown): ClassifierModel<ClassifierApi>[] | und
 export function writeCatalog(path: string, catalog: AccountCatalog): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temporary = `${path}.${process.pid}.tmp`;
-	writeFileSync(temporary, `${JSON.stringify(catalog, null, 2)}\n`, { mode: 0o600 });
+	writeFileSync(
+		temporary,
+		`${JSON.stringify({ version: catalog.version, accounts: catalog.accounts, pools: [] })}\n`,
+		{
+			mode: 0o600,
+		},
+	);
 	renameSync(temporary, path);
 }
 

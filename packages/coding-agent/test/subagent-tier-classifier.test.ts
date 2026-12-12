@@ -338,6 +338,46 @@ describe("tier classifier in the subagent tool", () => {
 		return routes(f);
 	}
 
+	// #9: Impossible dispatches must not trigger either rating backend or start workers.
+	it.each([
+		[
+			"an oversized foreground batch",
+			{ tasks: Array.from({ length: 9 }, () => ({ agent: "worker", task: "Rate me" })) },
+			"Too many parallel tasks",
+		],
+		[
+			"an oversized background batch",
+			{ background: true, tasks: Array.from({ length: 9 }, () => ({ agent: "worker", task: "Rate me" })) },
+			"Too many parallel tasks",
+		],
+		[
+			"a background chain",
+			{ background: true, chain: [{ agent: "worker", task: "Rate me" }] },
+			"Background execution supports single and parallel modes only",
+		],
+		[
+			"a background batch with an unknown agent",
+			{
+				background: true,
+				tasks: [
+					{ agent: "worker", task: "Rate me" },
+					{ agent: "missing", task: "Run me" },
+				],
+			},
+			"Unknown agent",
+		],
+	])("rejects %s before looking up a classifier", async (_name, params, error) => {
+		const result = await f.tools.get("subagent")!.execute("call", params, undefined, undefined, f.ctx);
+
+		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining(error) }]);
+		expect(result.details).toMatchObject({ isError: true, results: [] });
+		expect(f.getAvailableOfType).not.toHaveBeenCalled();
+		expect(f.classify).not.toHaveBeenCalled();
+		expect(f.streamSimple).not.toHaveBeenCalled();
+		expect(f.appendEntry).not.toHaveBeenCalled();
+		expect(f.spawn).not.toHaveBeenCalled();
+	});
+
 	describe("modes", () => {
 		it("does nothing when off: no lookup, no call, no entry, not even a chat request", async () => {
 			f.mode = "off";

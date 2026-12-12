@@ -1777,6 +1777,9 @@ export interface ExtensionAPI {
 		tool: ToolDefinition<TParams, TDetails, TState>,
 	): void;
 
+	/** Register tools with one registry refresh. Use {@link defineTool} for schema inference on each array item. */
+	registerTools(tools: readonly AnyToolDefinition[]): void;
+
 	// =========================================================================
 	// Command, Shortcut, Flag Registration
 	// =========================================================================

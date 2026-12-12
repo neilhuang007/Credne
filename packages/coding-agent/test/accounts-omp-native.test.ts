@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	type Api,
 	type AssistantMessage,
@@ -14,6 +17,8 @@ import {
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { APP_NAME } from "../src/config.ts";
+import { convertToLlm } from "../src/core/messages.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import {
 	getOmpTurnIdentity,
 	OMP_NATIVE_API,
@@ -680,6 +685,72 @@ describe("omp-native response", () => {
 		const next = { role: "user" as const, content: "again", timestamp };
 		const { sent } = await exchange(okResponse, { messages: [hello, message, next] });
 		expect(sent.body.context.messages[1]).toMatchObject({ role: "assistant", requestControls, providerPayload });
+	});
+
+	describe("ChatGPT reasoning provenance", () => {
+		const codex = { provider: "openai-codex", api: "openai-codex-responses" };
+		const chatgptHeaders = { "x-credne-reasoning-source": "chatgpt" };
+
+		it("replays a broker-marked completed turn after saving and reopening the session", async () => {
+			const turn = ompTurn(codex).start().thinking("plan", "signature").text("ok").done("stop");
+			const { message } = await exchange(() => sseResponse(turn.sse(), { headers: chatgptHeaders }), {
+				messages: [hello],
+			});
+			const directory = mkdtempSync(join(tmpdir(), "pi-codex-provenance-"));
+			try {
+				const session = SessionManager.create(directory, directory);
+				session.appendMessage(hello);
+				// A pre-marker broker turn can still be identified by the catalog, but has no provenance.
+				session.appendMessage(assistant([{ type: "text", text: "older" }]));
+				session.appendMessage({ role: "user", content: "again", timestamp });
+				session.appendMessage(message);
+				session.appendMessage({ role: "user", content: "continue", timestamp });
+				const { messages } = SessionManager.open(session.getSessionFile()!).buildSessionContext();
+				expect(messages[3]).toHaveProperty("providerState", {
+					ompIdentity: codex,
+					credneReasoningSource: "chatgpt",
+				});
+
+				const { sent } = await exchange(okResponse, { messages: convertToLlm(messages) }, {}, model, () => codex);
+				expect(sent.body.context.messages[1]).toMatchObject(codex);
+				expect(sent.body.context.messages[1]).not.toHaveProperty("credneReasoningSource");
+				expect(sent.body.context.messages[3]).toMatchObject({
+					...codex,
+					credneReasoningSource: "chatgpt",
+					content: [
+						{ type: "thinking", thinking: "plan", thinkingSignature: "signature" },
+						{ type: "text", text: "ok" },
+					],
+				});
+				expect(sent.body.context.messages[3]).not.toHaveProperty("providerState");
+			} finally {
+				rmSync(directory, { force: true, recursive: true });
+			}
+		});
+
+		it.each<{ name: string; identity: OmpIdentity; headers: Record<string, string> }>([
+			{ name: "the broker omits the marker", identity: codex, headers: {} },
+			{
+				name: "the header value is unrecognized",
+				identity: codex,
+				headers: { "x-credne-reasoning-source": "unknown" },
+			},
+			{ name: "the provider is not Codex", identity: { ...codex, provider: "openai" }, headers: chatgptHeaders },
+			{ name: "the API is not Codex", identity: { ...codex, api: "openai-responses" }, headers: chatgptHeaders },
+		])("does not record provenance when $name", async ({ identity, headers }) => {
+			const turn = ompTurn(identity).start().text("ok").done("stop");
+			const { message } = await exchange(() => sseResponse(turn.sse(), { headers }), { messages: [hello] });
+			expect(message.providerState).toEqual({ ompIdentity: identity });
+		});
+
+		it.each(["error", "aborted"] as const)("does not record provenance on a marked %s turn", async (reason) => {
+			const turn = ompTurn(codex).start().text("partial").error(reason, "interrupted");
+			const { message } = await exchange(() => sseResponse(turn.sse(), { headers: chatgptHeaders }), {
+				messages: [hello],
+			});
+			expect(message.stopReason).toBe(reason);
+			expect(message.providerState).toEqual({ ompIdentity: codex });
+		});
 	});
 
 	it("distinguishes reported short cache writes from an unreported lifetime", async () => {

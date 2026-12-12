@@ -16,7 +16,7 @@ Steering messages enter after the current assistant turn. Follow-up messages ent
 
 The active branch supplies conversation history. Pi converts its session entries into model-compatible user, assistant, and tool-result messages.
 
-Pi builds the system prompt from its base instructions and discovered context files. The request also carries tool definitions and skill descriptions.
+Pi builds the system prompt from its base instructions. Discovered [context files](configuration.md#context-files) are sent as a message before your first prompt, and again when one changes. The request also carries tool definitions and skill descriptions.
 
 Full skill instructions are loaded on demand. Extensions can add instructions or transform context.
 

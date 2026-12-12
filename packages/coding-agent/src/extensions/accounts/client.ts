@@ -66,7 +66,7 @@ export type BrokerUsage =
 /** A model an account or pool can serve, as reported by the broker. */
 export interface BrokerModel {
 	id: string;
-	/** The broker's bundled catalog confirms a chat model, or the broker serves it as a classifier. */
+	/** The broker identifies a chat or classifier model from discovery or its bundled catalog. */
 	kind?: "chat" | "classifier";
 	displayName?: string;
 	/** oh-my-pi's provider for the model on this account (`anthropic`, `openai-codex`, `openai`). */
@@ -236,8 +236,8 @@ export class BrokerClient {
 	}
 
 	/** Start a broker login; it may pause until the user accepts a provider warning. */
-	async startLogin(provider: string): Promise<BrokerLogin> {
-		const data = await this.request("POST", "/logins", { provider });
+	async startLogin(provider: string, accountKey?: string): Promise<BrokerLogin> {
+		const data = await this.request("POST", "/logins", { provider, accountKey });
 		const state = optionalString(data, "state");
 		if (!state) throw new BrokerError("Broker returned no login state");
 		const warning = optionalString(data, "riskWarning");

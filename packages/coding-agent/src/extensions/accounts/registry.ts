@@ -142,7 +142,7 @@ export class AccountRegistry {
 			this.reading = undefined;
 		});
 		const { accounts, catalog } = await this.reading;
-		if (JSON.stringify(catalog) !== JSON.stringify(this.catalog)) {
+		if (JSON.stringify(catalog.accounts) !== JSON.stringify(this.catalog.accounts)) {
 			this.catalog = catalog;
 			writeCatalog(this.catalogPath, catalog);
 			this.apply();

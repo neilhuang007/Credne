@@ -6,6 +6,11 @@
 
 - Added a `leave` mouse event in fullscreen mode. The component that handled the last `move` receives it once the pointer moves off it, so hover highlights can be cleared
 - Added `Editor.placeholder`, a styled hint shown after the cursor while the editor is empty
+- Exported `decodePrintableKey` so custom editors can recognize text encoded by either Kitty or xterm's `modifyOtherKeys` protocol.
+
+### Changed
+
+- Fullscreen layout reuses the input dock's measured rows during a redraw and avoids measuring the transcript twice when the diff sidebar is open.
 
 ### Fixed
 

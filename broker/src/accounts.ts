@@ -6,7 +6,8 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { fetchTypeSafeModels } from "@oh-my-pi/pi-catalog/discovery/typesafe";
 import { getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import type { ProviderDescriptor } from "@oh-my-pi/pi-catalog/provider-models";
-import { loadBrokerConfig } from "./config.ts";
+import { RATE_LIMIT_RETRY_MIN_MS } from "../../packages/ai/src/utils/retry.ts";
+import { type AccountLimits, loadBrokerConfig } from "./config.ts";
 import { discoverSubscriptionModels } from "./discovery.ts";
 import { accountProvider, brokerProvider, unsupportedEnrollment, validateProviderKey } from "./providers.ts";
 import { array, object, stringArray, text, type WireObject } from "./wire.ts";
@@ -45,13 +46,17 @@ export interface Account {
 	cooldown: number;
 	lastStatus?: number;
 	subscriptionLimit?: boolean;
-	/** When a subscription's model list may be read from its provider again (epoch ms). */
+	/** In-memory counters, initialized by the first paced activity. */
+	admission?: { sends: number; rateLimitEvents: number; waitMs: number };
+	/** When the account's model list may be read from its provider again (epoch ms). */
 	nextDiscovery: number;
-	/** The subscription model read in progress, which a pool request waits for before choosing an account. */
+	/** The model read in progress, shared by overlapping requests. */
 	discovering?: Promise<void>;
+	/** A final provider 401 after OMP has had a chance to refresh the subscription. */
+	loginRejected?: boolean;
 }
 
-/** How long a subscription's discovered model list stands before the next model request reads it again. */
+/** How long the discovered list stands before the next model request reads it again. */
 const DISCOVERY_INTERVAL_MS = 15 * 60_000;
 /** How soon a failed model list read is retried. */
 const DISCOVERY_RETRY_MS = 60_000;
@@ -114,8 +119,13 @@ export function normalizeName(value: unknown): string {
 	return name;
 }
 export function publicAccount(account: Account): Record<string, unknown> {
-	const { record } = account;
+	const { record, admission } = account;
 	const cooling = account.cooldown > Date.now();
+	// OMP removes definitively revoked grants from the active pool, including across restarts.
+	const needsLogin =
+		record.kind === "oauth" &&
+		!record.disabled &&
+		(account.loginRejected || !account.storage.credentials.get(account.provider));
 	return {
 		id: record.id,
 		key: accountKey(record.id),
@@ -125,7 +135,7 @@ export function publicAccount(account: Account): Record<string, unknown> {
 		label: record.name,
 		email: record.email,
 		plan: record.plan,
-		status: record.disabled ? "disabled" : cooling ? "error" : "active",
+		status: record.disabled ? "disabled" : cooling || needsLogin ? "error" : "active",
 		disabled: record.disabled === true,
 		unavailable: cooling,
 		quotaExceeded:
@@ -134,10 +144,13 @@ export function publicAccount(account: Account): Record<string, unknown> {
 				(account.lastStatus === 429 && (!isChatSubscription(account) || account.subscriptionLimit === true))),
 		quotaReason: cooling && account.subscriptionLimit ? "subscription_usage_limit" : undefined,
 		retryAfter: cooling ? new Date(account.cooldown).toISOString() : undefined,
-		lastError: account.lastStatus
-			? { message: `Provider returned HTTP ${account.lastStatus}.`, httpStatus: account.lastStatus }
-			: undefined,
+		lastError: needsLogin
+			? { code: "login_required", message: "Sign in again to renew this account.", httpStatus: 401 }
+			: account.lastStatus
+				? { message: `Provider returned HTTP ${account.lastStatus}.`, httpStatus: account.lastStatus }
+				: undefined,
 		modelCount: account.models.length,
+		admission: admission && { ...admission, waitMs: Math.round(admission.waitMs) },
 	};
 }
 export function isChatSubscription(account: Account): boolean {
@@ -163,10 +176,10 @@ export function recordFailure(account: Account, status: number, retryAfter?: str
 			: Number.isFinite(date)
 				? date
 				: Date.now() + (status === 402 ? 3600000 : 60000);
+	if (status === 429) account.cooldown = Math.max(account.cooldown, Date.now() + RATE_LIMIT_RETRY_MIN_MS);
 }
 
 export function publicModels(account: Account): Record<string, unknown>[] {
-	const knownChat = new Set(brokerProvider(account.provider)?.models.map((model) => model.id));
 	return account.models.map((model) => {
 		const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
 		return {
@@ -176,7 +189,7 @@ export function publicModels(account: Account): Record<string, unknown>[] {
 			provider: model.provider,
 			api: model.api,
 			displayName: model.name,
-			kind: classifierAccount(account) ? "classifier" : knownChat.has(model.id) ? "chat" : undefined,
+			kind: classifierAccount(account) ? "classifier" : model.kind === "chat" || !model.kind ? "chat" : undefined,
 			contextLength: model.contextWindow,
 			maxCompletionTokens: model.maxTokens,
 			thinking: !!model.thinking,
@@ -244,10 +257,15 @@ export class Accounts {
 	readonly options: AccountOptions;
 	readonly routing = { affinity: true, retries: 1, strategy: "round-robin" };
 	private readonly metadataPath: string;
+	private accountLimits: ReadonlyMap<string, AccountLimits> = new Map();
 	private mutation: Promise<unknown> = Promise.resolve();
 	constructor(options: AccountOptions) {
 		this.options = options;
 		this.metadataPath = join(options.home, "omp-accounts.json");
+	}
+	/** Returns the opt-in admission policy from the last loaded account configuration. */
+	get limits(): ReadonlyMap<string, AccountLimits> {
+		return this.accountLimits;
 	}
 	async locked<T>(fn: () => Promise<T>): Promise<T> {
 		const next = this.mutation.then(fn, fn);
@@ -277,13 +295,14 @@ export class Accounts {
 			// An empty snapshot is authoritative too: later deletes must not revive legacy accounts.
 			await this.save();
 		}
-		Object.assign(this.routing, config.routing);
 		for (const { key, ...record } of config.accounts) {
 			await this.register(
 				{ ...record, kind: "api-key", source: "config", createdAt: new Date().toISOString() },
 				{ type: "api_key", key },
 			);
 		}
+		Object.assign(this.routing, config.routing);
+		this.accountLimits = config.limits;
 	}
 	private async importLegacy(): Promise<void> {
 		let names: string[];
@@ -339,7 +358,7 @@ export class Accounts {
 		const ids = record.models?.length ? record.models : bundled.keys();
 		const legacy = provider === "anthropic" || provider === "openai" || provider === "openai-codex";
 		const known = legacy ? new Map(getBundledModels(provider).map((model) => [model.id, model])) : bundled;
-		// Subscriptions start from the bundled list; refreshSubscriptionModels replaces it with the provider's own.
+		// Subscriptions start from the bundled list until the provider answers.
 		const models = [...ids].flatMap((id) => {
 			const base = known.get(id);
 			// TypeSafe serves every model ID its account lists, including IDs the bundled catalog lacks.
@@ -395,20 +414,32 @@ export class Accounts {
 		}
 		return model;
 	}
-	/**
-	 * Replaces a subscription account's models with the list its provider gives for the account's sign-in, at most once
-	 * per discovery interval. The bundled catalog lags new releases: without this, a model only an API key lists, such
-	 * as a new GPT release the ChatGPT plan also serves, always routes to the billed key. A failed read keeps the
-	 * current models and is retried sooner. Concurrent callers share one read.
-	 */
-	refreshSubscriptionModels(account: Account): Promise<void> {
-		if (account.record.kind !== "oauth" || account.record.disabled || Date.now() < account.nextDiscovery)
+	/** Share one provider read per account. Explicit config lists and legacy proxy routes stay under user control. */
+	refreshModels(account: Account): Promise<void> {
+		const { record, provider } = account;
+		if (
+			record.disabled ||
+			Date.now() < account.nextDiscovery ||
+			(record.source === "config" && (record.models?.length || record.provider === "codex"))
+		)
 			return Promise.resolve();
 		account.discovering ??= (async () => {
 			try {
-				const models = await discoverSubscriptionModels(account);
-				if (models) account.models = models.map((model) => this.routed(account.record, account.provider, model));
-				account.nextDiscovery = Date.now() + (models ? DISCOVERY_INTERVAL_MS : DISCOVERY_RETRY_MS);
+				const models =
+					record.kind === "oauth"
+						? await discoverSubscriptionModels(account)
+						: await this.discoverKeyModels(account);
+				account.nextDiscovery = Date.now() + (models?.length ? DISCOVERY_INTERVAL_MS : DISCOVERY_RETRY_MS);
+				if (!models?.length || this.accounts.get(record.id) !== account || record.disabled) return;
+				account.models = models.map((model) => this.routed(record, provider, model));
+				account.judges = classifierAccount(account) ? account.models : openaiJudges(record, account.models);
+				if (record.kind !== "api-key" || record.source === "config") return;
+				const ids = account.models.map((model) => model.id);
+				if (ids.length === record.models?.length && ids.every((id, index) => id === record.models?.[index])) return;
+				await this.locked(async () => {
+					record.models = ids;
+					await this.save();
+				});
 			} catch {
 				account.nextDiscovery = Date.now() + DISCOVERY_RETRY_MS;
 			} finally {
@@ -416,6 +447,27 @@ export class Accounts {
 			}
 		})();
 		return account.discovering;
+	}
+	/** Only use authenticated list endpoints. A provider's enrollment probe can be a paid inference. */
+	private async discoverKeyModels(account: Account): Promise<Model<Api>[] | undefined> {
+		const { provider, record, storage } = account;
+		const upstream = brokerProvider(provider);
+		const credential = storage.credentials.get(provider);
+		if (!upstream?.key || credential?.type !== "api_key") return;
+		const signal = AbortSignal.timeout(10_000);
+		if (upstream.key.kind === "legacy")
+			return this.listModels(record, provider, upstream.key.descriptor, credential.key, signal);
+		if (upstream.key.kind === "classifier") {
+			const ids = await this.listTypeSafeModels(credential.key, signal);
+			const bundled = new Map(upstream.models.map((model) => [model.id, model]));
+			const baseUrl = this.options.typesafeBaseUrl;
+			return ids.map((id) => ({ ...(bundled.get(id) ?? typeSafeModel(id, baseUrl)), baseUrl }));
+		}
+		if (upstream.key.kind === "catalog") {
+			const { ids } = await validateProviderKey(upstream, upstream.key, credential.key, signal);
+			const listed = new Set(ids);
+			return upstream.models.filter((model) => listed.has(model.id)).map((model) => ({ ...model }));
+		}
 	}
 	private async protectFiles(id: string): Promise<void> {
 		for (const suffix of ["", "-wal", "-shm"]) {
@@ -447,13 +499,13 @@ export class Accounts {
 		}
 	}
 	/** Lists an Anthropic or OpenAI key's chat models through OMP's authenticated catalog discovery, sorted. */
-	async listModels(
+	private async listModels(
 		record: AccountRecord,
 		native: string,
 		descriptor: ProviderDescriptor,
 		key: string,
 		signal: AbortSignal,
-	): Promise<string[]> {
+	): Promise<Model<Api>[]> {
 		const baseUrl = apiRoot(
 			record.baseUrl ?? (native === "anthropic" ? this.options.anthropicBaseUrl : this.options.openaiBaseUrl),
 		);
@@ -478,9 +530,12 @@ export class Accounts {
 			})
 			.fetchDynamicModels?.();
 		// Discovery returns embedding, speech and judge models as chat rows; the catalog knows which they are.
-		const catalog = new Map(getBundledModels(native).map((model) => [model.id, model.kind]));
-		const chat = rows?.filter((row) => (row.kind ?? catalog.get(row.id) ?? "chat") === "chat");
-		return [...new Set(discoveredIds(chat, reply.status))].sort();
+		const catalog = new Map(getBundledModels(native).map((model) => [model.id, model]));
+		const chat = rows?.filter((row) => (catalog.get(row.id)?.kind ?? row.kind ?? "chat") === "chat");
+		const specs = new Map(chat?.map((row) => [row.id, row]));
+		return [...new Set(discoveredIds(chat, reply.status))].sort().map((id) => ({
+			...(catalog.get(id) ?? buildModel(specs.get(id)!)),
+		}));
 	}
 	/** Lists a TypeSafe key's models through OMP's authenticated discovery, in the order TypeSafe reports them. */
 	async listTypeSafeModels(key: string, signal: AbortSignal): Promise<string[]> {
@@ -514,9 +569,11 @@ export class Accounts {
 			createdAt: new Date().toISOString(),
 		};
 		this.duplicate(record, key);
-		if (upstream.key.kind === "legacy")
-			record.models = await this.listModels(record, native, upstream.key.descriptor, key, signal);
-		else if (upstream.key.kind === "classifier") record.models = await this.listTypeSafeModels(key, signal);
+		let discovered: Model<Api>[] | undefined;
+		if (upstream.key.kind === "legacy") {
+			discovered = await this.listModels(record, native, upstream.key.descriptor, key, signal);
+			record.models = discovered.map((model) => model.id);
+		} else if (upstream.key.kind === "classifier") record.models = await this.listTypeSafeModels(key, signal);
 		else {
 			try {
 				const validated = await validateProviderKey(upstream, upstream.key, key, signal);
@@ -534,6 +591,11 @@ export class Accounts {
 			signal.throwIfAborted();
 			this.duplicate(record, key);
 			const account = await this.register(record, { type: "api_key", key });
+			if (discovered) {
+				account.models = discovered.map((model) => this.routed(record, native, model));
+				account.judges = openaiJudges(record, account.models);
+			}
+			account.nextDiscovery = Date.now() + DISCOVERY_INTERVAL_MS;
 			await this.save();
 			return account;
 		});

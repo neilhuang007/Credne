@@ -1,7 +1,9 @@
-import { type SpawnSyncReturns, spawnSync } from "child_process";
-import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { execFile, spawnSync } from "child_process";
+import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "fs";
 import { arch, platform } from "os";
 import { join } from "path";
+import lockfile from "proper-lockfile";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
 import { getBinDir, VERSION } from "../config.ts";
@@ -164,31 +166,16 @@ function findBinaryRecursively(rootDir: string, binaryFileName: string): string 
 	return null;
 }
 
-function formatSpawnFailure(result: SpawnSyncReturns<Buffer>): string {
-	if (result.error?.message) {
-		return result.error.message;
-	}
-	const stderr = result.stderr?.toString().trim();
-	if (stderr) {
-		return stderr;
-	}
-	const stdout = result.stdout?.toString().trim();
-	if (stdout) {
-		return stdout;
-	}
-	return `exit status ${result.status ?? "unknown"}`;
+function runExtractionCommand(command: string, args: string[]): Promise<string | null> {
+	return new Promise((resolve) => {
+		execFile(command, args, { windowsHide: true }, (error, stdout, stderr) => {
+			resolve(error ? `${command}: ${stderr.trim() || stdout.trim() || error.message}` : null);
+		}).stdin?.end();
+	});
 }
 
-function runExtractionCommand(command: string, args: string[]): string | null {
-	const result = spawnSync(command, args, { stdio: "pipe" });
-	if (!result.error && result.status === 0) {
-		return null;
-	}
-	return `${command}: ${formatSpawnFailure(result)}`;
-}
-
-function extractTarGzArchive(archivePath: string, extractDir: string, assetName: string): void {
-	const failure = runExtractionCommand("tar", ["xzf", archivePath, "-C", extractDir]);
+async function extractTarGzArchive(archivePath: string, extractDir: string, assetName: string): Promise<void> {
+	const failure = await runExtractionCommand("tar", ["xzf", archivePath, "-C", extractDir]);
 	if (failure) {
 		throw new Error(`Failed to extract ${assetName}: ${failure}`);
 	}
@@ -205,19 +192,19 @@ function getWindowsTarCommand(): string {
 	return "tar.exe";
 }
 
-function extractZipArchive(archivePath: string, extractDir: string, assetName: string): void {
+async function extractZipArchive(archivePath: string, extractDir: string, assetName: string): Promise<void> {
 	const failures: string[] = [];
 
 	if (platform() === "win32") {
 		// Windows ships bsdtar as tar.exe, which supports zip files. Prefer the
 		// System32 binary over Git Bash's GNU tar, which does not handle zip archives.
-		const tarFailure = runExtractionCommand(getWindowsTarCommand(), ["xf", archivePath, "-C", extractDir]);
+		const tarFailure = await runExtractionCommand(getWindowsTarCommand(), ["xf", archivePath, "-C", extractDir]);
 		if (!tarFailure) return;
 		failures.push(tarFailure);
 
 		const script =
 			"& { param($archive, $destination) $ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force }";
-		const powershellFailure = runExtractionCommand("powershell.exe", [
+		const powershellFailure = await runExtractionCommand("powershell.exe", [
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
@@ -231,11 +218,11 @@ function extractZipArchive(archivePath: string, extractDir: string, assetName: s
 		if (!powershellFailure) return;
 		failures.push(powershellFailure);
 	} else {
-		const unzipFailure = runExtractionCommand("unzip", ["-q", archivePath, "-d", extractDir]);
+		const unzipFailure = await runExtractionCommand("unzip", ["-q", archivePath, "-d", extractDir]);
 		if (!unzipFailure) return;
 		failures.push(unzipFailure);
 
-		const tarFailure = runExtractionCommand("tar", ["xf", archivePath, "-C", extractDir]);
+		const tarFailure = await runExtractionCommand("tar", ["xf", archivePath, "-C", extractDir]);
 		if (!tarFailure) return;
 		failures.push(tarFailure);
 	}
@@ -264,33 +251,43 @@ async function downloadTool(tool: "fd" | "rg"): Promise<string> {
 	mkdirSync(TOOLS_DIR, { recursive: true });
 
 	const downloadUrl = `https://github.com/${config.repo}/releases/download/${config.tagPrefix}${version}/${assetName}`;
-	const archivePath = join(TOOLS_DIR, assetName);
-	const binaryExt = plat === "win32" ? ".exe" : "";
-	const binaryPath = join(TOOLS_DIR, config.binaryName + binaryExt);
+	const binaryFileName = config.binaryName + (plat === "win32" ? ".exe" : "");
+	const binaryPath = join(TOOLS_DIR, binaryFileName);
+	const deadline = Date.now() + DOWNLOAD_TIMEOUT_MS;
+	let lockError: Error | undefined;
+	let release: () => Promise<void>;
+	for (let waitMs = 100; ; waitMs = Math.min(1000, waitMs * 2)) {
+		if (existsSync(binaryPath)) return binaryPath;
+		try {
+			release = await lockfile.lock(binaryPath, {
+				realpath: false,
+				onCompromised: (error) => {
+					lockError = error;
+				},
+			});
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || Date.now() >= deadline) throw error;
+			await delay(waitMs);
+		}
+	}
 
-	// Download
-	await downloadFile(downloadUrl, archivePath);
-
-	// Extract into a unique temp directory. fd and rg downloads can run concurrently
-	// during startup, so sharing a fixed directory causes races.
-	const extractDir = join(
-		TOOLS_DIR,
-		`extract_tmp_${config.binaryName}_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
-	);
-	mkdirSync(extractDir, { recursive: true });
-
+	let extractDir: string | undefined;
 	try {
+		if (existsSync(binaryPath)) return binaryPath;
+		extractDir = mkdtempSync(join(TOOLS_DIR, `extract_tmp_${config.binaryName}_`));
+		const archivePath = join(extractDir, assetName);
+		await downloadFile(downloadUrl, archivePath);
 		if (assetName.endsWith(".tar.gz")) {
-			extractTarGzArchive(archivePath, extractDir, assetName);
+			await extractTarGzArchive(archivePath, extractDir, assetName);
 		} else if (assetName.endsWith(".zip")) {
-			extractZipArchive(archivePath, extractDir, assetName);
+			await extractZipArchive(archivePath, extractDir, assetName);
 		} else {
 			throw new Error(`Unsupported archive format: ${assetName}`);
 		}
 
 		// Find the binary in extracted files. Some archives contain files directly
 		// at root, others nest under a versioned subdirectory.
-		const binaryFileName = config.binaryName + binaryExt;
 		const extractedDir = join(extractDir, assetName.replace(/\.(tar\.gz|zip)$/, ""));
 		const extractedBinaryCandidates = [join(extractedDir, binaryFileName), join(extractDir, binaryFileName)];
 		let extractedBinary = extractedBinaryCandidates.find((candidate) => existsSync(candidate));
@@ -299,23 +296,20 @@ async function downloadTool(tool: "fd" | "rg"): Promise<string> {
 			extractedBinary = findBinaryRecursively(extractDir, binaryFileName) ?? undefined;
 		}
 
-		if (extractedBinary) {
-			renameSync(extractedBinary, binaryPath);
-		} else {
+		if (!extractedBinary) {
 			throw new Error(`Binary not found in archive: expected ${binaryFileName} under ${extractDir}`);
 		}
-
-		// Make executable (Unix only)
-		if (plat !== "win32") {
-			chmodSync(binaryPath, 0o755);
-		}
+		if (lockError) throw lockError;
+		if (plat !== "win32") chmodSync(extractedBinary, 0o755);
+		renameSync(extractedBinary, binaryPath);
+		return binaryPath;
 	} finally {
-		// Cleanup
-		rmSync(archivePath, { force: true });
-		rmSync(extractDir, { recursive: true, force: true });
+		try {
+			if (extractDir) rmSync(extractDir, { recursive: true, force: true });
+		} finally {
+			if (!lockError) await release();
+		}
 	}
-
-	return binaryPath;
 }
 
 // Termux package names for tools

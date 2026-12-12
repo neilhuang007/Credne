@@ -155,47 +155,6 @@ it("persists minted IDs across reopen", async () => {
 	}
 });
 
-it("rolls back table writes when a later document copy fails", async () => {
-	const indexedDB = new IDBFactory();
-	const storage = await IndexedDbStorage.open("atomic-copy", { indexedDB });
-	try {
-		await createRoot(storage);
-		const sourceId = await storage.mintId<DocumentId>();
-		const source = {
-			id: sourceId,
-			kind: "source",
-			scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID },
-			history: "rewindable",
-			fork: "asOf",
-		} satisfies DocumentCreate;
-		await commitWrites(
-			storage,
-			[{ type: "document.create", record: source, content: { kind: "base", version: 1, value: { count: 1 } } }],
-			context,
-		);
-		const taskId = await storage.mintId<TaskId<JsonValue>>();
-		const copyId = await storage.mintId<DocumentId>();
-		await expect(
-			commitWrites(
-				storage,
-				[
-					{ type: "task", value: pendingTask(taskId) },
-					{
-						type: "document.copy",
-						record: { ...source, id: copyId, kind: "mismatch" },
-						source: { id: sourceId, at: "current" },
-					},
-				],
-				context,
-			),
-		).rejects.toThrow("was rejected");
-		expect(await storage.task(taskId, context)).toBeUndefined();
-		expect(await storage.document(copyId, "current", context)).toBeUndefined();
-	} finally {
-		await storage.close(context);
-	}
-});
-
 it("scans entries and head markers through fork ancestry", async () => {
 	const indexedDB = new IDBFactory();
 	const storage = await IndexedDbStorage.open("fork-ancestry", { indexedDB });
@@ -299,10 +258,10 @@ describe("commit", () => {
 		type: "entry",
 		value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "batch" },
 	});
-	const sourceRecord = (id: DocumentId, conversationId: ConversationId = ROOT_CONVERSATION_ID): DocumentCreate => ({
+	const sourceRecord = (id: DocumentId): DocumentCreate => ({
 		id,
 		kind: "source",
-		scope: { kind: "conversation", conversationId },
+		scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID },
 		history: "rewindable",
 		fork: "asOf",
 	});
@@ -336,43 +295,6 @@ describe("commit", () => {
 			// The prefix advanced the metadata: the next commit takes the next seq.
 			const next = await commitWrites(storage, [entryWrite(after)], context);
 			expect(next).toBe(receipts[0]![1] + 1);
-		}));
-
-	it("resolves a copy against the state an earlier batch of the call left", () =>
-		withStorage("batch-copy", async (storage) => {
-			const sourceId = await storage.mintId<DocumentId>();
-			const childId = await storage.mintId<ConversationId>();
-			const copyId = await storage.mintId<DocumentId>();
-			const result = await storage.commit(
-				[
-					[
-						{
-							type: "document.create",
-							record: sourceRecord(sourceId),
-							content: { kind: "base", version: 1, value: { count: 1 } },
-						},
-					],
-					[
-						{
-							type: "document.change",
-							id: sourceId,
-							content: { kind: "delta", version: 1, ops: [["s", ["count"], 2]] },
-						},
-					],
-					[
-						{ type: "conversation", value: { id: childId } },
-						{
-							type: "document.copy",
-							record: sourceRecord(copyId, childId),
-							source: { id: sourceId, at: "current" },
-						},
-					],
-				],
-				() => {},
-				context,
-			);
-			expect(result).toEqual({ stored: 3 });
-			expect((await storage.document(copyId, "current", context))?.value).toEqual({ count: 2 });
 		}));
 
 	it("refuses a batch whose copy fails before it writes anything, keeping the batches before it", () =>

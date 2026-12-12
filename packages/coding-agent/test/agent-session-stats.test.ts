@@ -1,6 +1,7 @@
-import { Agent } from "@earendil-works/pi-agent-core";
+import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
+	createAssistantMessageEventStream,
 	getModel,
 	streamSimple,
 	type ToolResultMessage,
@@ -10,8 +11,8 @@ import { describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { getSessionUsage, getUsageCostBreakdown } from "../src/core/session-usage.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { getUsageCostBreakdown } from "../src/core/usage-totals.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
@@ -67,7 +68,7 @@ function createToolResultMessage(usage: Usage): ToolResultMessage {
 	};
 }
 
-async function createSession() {
+async function createSession(streamFn: StreamFn = streamSimple) {
 	const settingsManager = SettingsManager.inMemory();
 	const sessionManager = SessionManager.inMemory();
 	const authStorage = AuthStorage.inMemory();
@@ -75,7 +76,7 @@ async function createSession() {
 	const session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
-			streamFn: streamSimple,
+			streamFn,
 			initialState: {
 				model,
 				systemPrompt: "You are a helpful assistant.",
@@ -288,6 +289,106 @@ describe("AgentSession.getSessionStats", () => {
 			{ key: "Tools/summaries", cost: 6, tokens: 300 },
 			{ key: `${model.provider}/${model.id}`, cost: 0.5, tokens: 100 },
 		]);
+	});
+
+	it("reconciles parent usage, latest worker snapshots, legacy reports and classifier receipts", async () => {
+		const { session, sessionManager } = await createSession();
+		try {
+			const totals = (input: number, cost: number) => ({ input, output: 0, cacheRead: 0, cacheWrite: 0, cost });
+			const metered = (input: number, cost: number): Usage => ({
+				...createUsage(input),
+				cost: { ...createUsage(input).cost, total: cost },
+			});
+			sessionManager.appendMessage({
+				...createAssistantMessage("response", 100, 1),
+				usage: metered(100, 2),
+				responseModel: "resolved-model",
+			});
+			sessionManager.appendCustomEntry("subagent-usage", { workerId: "snapshotted", usage: totals(10, 1) });
+			sessionManager.appendCustomEntry("subagent-tier-classification", {
+				classifier: "classifier/rater",
+				outcome: "failed",
+				usage: metered(5, 0.5),
+			});
+			sessionManager.appendCustomEntry("subagent-tier-classification", { outcome: "skipped" });
+			sessionManager.appendCustomEntry("subagent-usage", { workerId: "snapshotted", usage: totals(30, 3) });
+			sessionManager.appendCustomMessageEntry("subagent-result", "report", true, {
+				workerId: "snapshotted",
+				result: { usage: totals(10, 1) },
+			});
+			sessionManager.appendMessage({
+				...createToolResultMessage(metered(2, 0.25)),
+				toolName: "subagent",
+				details: { results: [{ workerId: "legacy-foreground", usage: totals(20, 2) }] },
+			});
+			const planning = { workerId: "legacy-planning", taskId: "task-1", usage: totals(10, 1) };
+			sessionManager.appendMessage({
+				...createToolResultMessage(metered(0, 0)),
+				toolName: "assign_tasks",
+				details: { results: [planning] },
+			});
+			sessionManager.appendCustomMessageEntry("planning-result", "report", true, {
+				...planning,
+				result: { workerId: planning.workerId, usage: planning.usage, messages: [{ timestamp: 100 }] },
+			});
+			sessionManager.appendCustomMessageEntry("planning-result", "report", true, {
+				workerId: planning.workerId,
+				taskId: "task-2",
+				result: { usage: totals(10, 1) },
+			});
+			sessionManager.appendCustomEntry("web-search-usage", {
+				provider: "codex",
+				model: "search",
+				input: 15,
+				output: 1,
+			});
+
+			const stats = session.getSessionStats();
+			const entries = sessionManager.getEntries();
+			const breakdown = getUsageCostBreakdown(entries);
+			expect(stats.cost).toBe(9.75);
+			expect(stats.tokens.total).toBe(193);
+			expect(getSessionUsage(entries).cost).toBe(stats.cost);
+			expect(breakdown.reduce((sum, row) => sum + row.cost, 0)).toBe(stats.cost);
+			expect(breakdown.reduce((sum, row) => sum + row.tokens, 0)).toBe(stats.tokens.total);
+			expect(breakdown).toEqual([
+				{ key: "Subagents", cost: 7, tokens: 70 },
+				{ key: `${model.provider}/resolved-model`, cost: 2, tokens: 100 },
+				{ key: "classifier/rater", cost: 0.5, tokens: 5 },
+				{ key: "Tools/summaries", cost: 0.25, tokens: 2 },
+				{ key: "Web search (codex/search)", cost: 0, tokens: 16, unpriced: true },
+			]);
+		} finally {
+			session.dispose();
+		}
+	});
+
+	it("persists bug-report summary usage even when the response cannot be used", async () => {
+		const response = createAssistantMessage("", 15, 1);
+		response.responseModel = "summary-serving-model";
+		response.usage.cost.total = 0.125;
+		const { session, sessionManager } = await createSession(() => {
+			const stream = createAssistantMessageEventStream();
+			stream.end(response);
+			return stream;
+		});
+		try {
+			await expect(session.summarizeForBugReport({ signal: new AbortController().signal })).rejects.toThrow(
+				"Bug report summary was empty",
+			);
+			expect(sessionManager.getEntries()).toEqual([
+				expect.objectContaining({
+					type: "usage",
+					kind: "bug_report_summary",
+					provider: model.provider,
+					model: "summary-serving-model",
+					usage: response.usage,
+				}),
+			]);
+			expect(session.getSessionStats().cost).toBe(0.125);
+		} finally {
+			session.dispose();
+		}
 	});
 
 	it("ignores zero-usage messages when checking for post-compaction context usage", async () => {

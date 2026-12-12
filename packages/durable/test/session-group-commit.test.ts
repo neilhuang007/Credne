@@ -9,6 +9,7 @@ import {
 	type EntryId,
 	type Seq,
 	SessionFailed,
+	type SetTimer,
 	type StorageWrite,
 	type TaskId,
 } from "@earendil-works/pi-durable";
@@ -98,14 +99,17 @@ class BatchStorage extends ControlledStorage {
 	}
 }
 
-async function open(conversations: number): Promise<{
+async function open(
+	conversations: number,
+	setTimer?: SetTimer,
+): Promise<{
 	readonly storage: BatchStorage;
 	readonly session: SessionImpl;
 	readonly ids: ConversationId[];
 	readonly published: ObservedCommit[];
 }> {
 	const storage = new BatchStorage();
-	const session = new SessionImpl(storage, Date.now, () => 600_000);
+	const session = new SessionImpl(storage, Date.now, () => 600_000, setTimer);
 	const ids = await session.commit(async (tx) => {
 		const created: ConversationId[] = [];
 		for (let n = 0; n < conversations; n++) {
@@ -256,19 +260,30 @@ describe("group commit: gates", () => {
 	it("makes each read of the entries of a conversation an unpublished commit creates wait for its creation", async () => {
 		// The Session's own helpers (newest entry, head marker), a transaction's scan, and the line's reads, each alone
 		// behind the creation, of a conversation Storage does not have yet.
-		const reads: Record<string, (session: SessionImpl, id: ConversationId) => Promise<unknown>> = {
-			latestEntryId: (session, id) => session.commit((tx) => tx.latestEntryId(id), context),
-			latestHeadMarker: (session, id) => session.commit((tx) => tx.latestHeadMarker(id), context),
-			"tx.scanEntries": (session, id) =>
-				session.commit(async (tx) => (await tx.scanEntries({ conversationId: id }, 1)).items, context),
-			"line scanEntries": (session, id) =>
-				session.readOnLine(
-					async (line) => (await line.scanEntries({ conversationId: id }, 1, undefined, context)).items,
-				),
-			"line findLatestHeadMarker": (session, id) =>
-				session.readOnLine((line) => line.findLatestHeadMarker(id, undefined, context)),
-		};
-		for (const [name, read] of Object.entries(reads)) {
+		const reads: [string, (session: SessionImpl, id: ConversationId) => Promise<unknown>, unknown][] = [
+			["latestEntryId", (session, id) => session.commit((tx) => tx.latestEntryId(id), context), undefined],
+			["latestHeadMarker", (session, id) => session.commit((tx) => tx.latestHeadMarker(id), context), undefined],
+			[
+				"tx.scanEntries",
+				(session, id) =>
+					session.commit(async (tx) => (await tx.scanEntries({ conversationId: id }, 1)).items, context),
+				[],
+			],
+			[
+				"line scanEntries",
+				(session, id) =>
+					session.readOnLine(
+						async (line) => (await line.scanEntries({ conversationId: id }, 1, undefined, context)).items,
+					),
+				[],
+			],
+			[
+				"line findLatestHeadMarker",
+				(session, id) => session.readOnLine((line) => line.findLatestHeadMarker(id, undefined, context)),
+				undefined,
+			],
+		];
+		for (const [name, read, expected] of reads) {
 			const { storage, session } = await open(0);
 			const held = storage.hold();
 			let leaked: ConversationId | undefined;
@@ -277,14 +292,11 @@ describe("group commit: gates", () => {
 			}, context);
 			await held.entered;
 			const reading = read(session, leaked!);
-			await flush();
+			const readBeforeCreation = await settled(reading);
 			held.release();
 			await creating;
-			const result = await reading.then(
-				(value) => ({ value }),
-				(error: unknown) => ({ error }),
-			);
-			expect(result, name).toEqual({ value: Array.isArray((result as { value?: unknown }).value) ? [] : undefined });
+			expect(readBeforeCreation, name).toBe(false);
+			await expect(reading, name).resolves.toEqual(expected);
 			await session.close(context);
 		}
 	});
@@ -883,36 +895,56 @@ describe("group commit: upkeep through the writer", () => {
 	});
 
 	it("stores held changes at their deadline after the call in flight", async () => {
-		const { storage, session, ids } = await open(2);
-		const [a, b] = ids as [ConversationId, ConversationId];
-		await bump(session, a);
+		let fire: (() => void) | undefined;
+		const { storage, session, ids } = await open(2, (callback, _delay, { background }) => {
+			if (background) return undefined;
+			fire = callback;
+			return () => {
+				fire = undefined;
+			};
+		});
+		const [blockerId, deferredId] = ids as [ConversationId, ConversationId];
+		await bump(session, blockerId);
+		await bump(session, deferredId);
+		await bump(session, deferredId, { persistence: { kind: "deferred", withinMs: 0 } });
+		expect(session.documentCacheSizes.held).toBe(1);
 		const held = storage.hold();
-		const first = bump(session, a);
+		const first = bump(session, blockerId);
 		await held.entered;
-		const later = bump(session, b, { persistence: { kind: "deferred", withinMs: 0 } });
-		await flush();
 		const calls = storage.calls.length;
-		held.release();
-		await Promise.all([first, later]);
-		await eventually(() => storage.calls.length === calls + 1);
-		expect(storage.calls.at(-1)!.flat()).toMatchObject([{ type: "document.create" }]);
+		try {
+			if (fire === undefined) throw new Error("Expected a timer for the held document");
+			fire();
+			await flush();
+			expect(storage.calls).toHaveLength(calls);
+		} finally {
+			held.release();
+		}
+		await first;
+		await session.readOnLine(async () => {});
+		expect(storage.calls).toHaveLength(calls + 1);
+		expect(storage.calls.at(-1)!.flat()).toMatchObject([{ type: "document.change" }]);
+		expect(session.documentCacheSizes.held).toBe(0);
 		await session.close(context);
+		expect(await notes(storage, [blockerId, deferredId])).toEqual([2, 2]);
 	});
 
 	it("drains the calls in flight and stores held changes when it closes", async () => {
-		const { storage, session, ids } = await open(2);
-		const [a, b] = ids as [ConversationId, ConversationId];
+		const { storage, session, ids, published } = await open(2);
+		const [blockerId, deferredId] = ids as [ConversationId, ConversationId];
+		await bump(session, deferredId);
 		const held = storage.hold();
-		const first = bump(session, a);
+		const first = bump(session, blockerId);
 		await held.entered;
-		const later = bump(session, b, DEFERRED);
+		const later = bump(session, deferredId, DEFERRED);
 		await flush();
 		const closing = session.close(context);
 		held.release();
 		await Promise.all([first, later]);
 		await closing;
+		expect(published.map((publication) => publication.kind)).toEqual(["stored", "stored", "memory"]);
 		expect(await session.closed).toEqual({ kind: "closed" });
-		expect(await notes(storage, [a, b])).toEqual([1, 1]);
+		expect(await notes(storage, [blockerId, deferredId])).toEqual([1, 2]);
 	});
 });
 

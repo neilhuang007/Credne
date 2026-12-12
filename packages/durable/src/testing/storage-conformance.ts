@@ -65,7 +65,6 @@ type AssertionResult = {
 	toBeGreaterThan(expected: number): void;
 	toBeUndefined(): void;
 	toEqual(expected: unknown): void;
-	toHaveLength(expected: number): void;
 	toMatchObject(expected: unknown): void;
 	readonly rejects: { toThrow(messageIncludes: string): Promise<void> };
 	readonly resolves: { toBe(expected: unknown): Promise<void> };
@@ -78,7 +77,6 @@ function assertionFacade(assertions: StorageConformanceAssertions) {
 		toBeGreaterThan: (expected) => assertions.greaterThan(actual as number, expected),
 		toBeUndefined: () => assertions.strictEqual(actual, undefined),
 		toEqual: (expected) => assertions.deepEqual(actual, expected),
-		toHaveLength: (expected) => assertions.strictEqual((actual as { readonly length: unknown }).length, expected),
 		toMatchObject: (expected) => assertions.partialDeepEqual(actual, expected),
 		rejects: {
 			toThrow: (messageIncludes) => assertions.rejects(Promise.resolve(actual), messageIncludes),
@@ -529,6 +527,7 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 			expect(firstUp.items.map(({ id }) => id)).toEqual([rootFirst, rootForkPoint]);
 			const secondUp = await storage.scanEntries(ascending, 2, firstUp.next, context);
 			expect(secondUp.items.map(({ id }) => id)).toEqual([childForkPoint, grandchildHead]);
+			// The last continuation relies on the cursor to carry the ascending order.
 			const thirdUp = await storage.scanEntries({ conversationId: grandchildId }, 2, secondUp.next, context);
 			expect(thirdUp.items.map(({ id }) => id)).toEqual([grandchildTail]);
 			expect(thirdUp.next).toBeUndefined();
@@ -650,11 +649,13 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 				const found: number[] = [];
 				let page = await scan(order, undefined);
 				found.push(...page.items.map(({ id }) => id));
-				while (page.next !== undefined) {
+				// At most four records were written. A cursor that never ends must fail rather than hang.
+				for (let pages = 1; page.next !== undefined && pages < 4; pages++) {
 					// A cursor carries its order; the query may omit it.
 					page = await scan(undefined, JSON.parse(JSON.stringify(page.next)) as Cursor);
 					found.push(...page.items.map(({ id }) => id));
 				}
+				expect(page.next).toBeUndefined();
 				return found;
 			};
 			for (const [scan, ids] of scans) {
@@ -873,11 +874,13 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 				const ids = async (query: SubmissionQuery) => {
 					const found: SubmissionId[] = [];
 					let cursor: Cursor | undefined;
-					do {
+					for (let pages = 0; pages < 3; pages++) {
 						const page = await storage.scanSubmissions(query, 1, cursor, context);
 						found.push(...page.items.map(({ id }) => id));
 						cursor = page.next;
-					} while (cursor !== undefined);
+						if (cursor === undefined) break;
+					}
+					expect(cursor).toBeUndefined();
 					return found;
 				};
 				expect(await ids({})).toEqual([firstId, secondId, otherConversationId]);
@@ -1561,9 +1564,6 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 					)
 				)?.id,
 			).toBe(firstId);
-			expect(
-				(await storage.scanDocuments({ scope: { kind: "session" }, at: "current" }, 1, undefined, context)).items,
-			).toHaveLength(1);
 			const first = await storage.scanDocuments(
 				{ scope: { kind: "session" }, at: "current" },
 				1,
@@ -1576,7 +1576,10 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 				first.next,
 				context,
 			);
-			expect([...first.items, ...second.items].map(({ id }) => id)).toEqual([firstId, secondId]);
+			expect(first.items.map(({ id }) => id)).toEqual([firstId]);
+			expect(first.next).toBeDefined();
+			expect(second.items.map(({ id }) => id)).toEqual([secondId]);
+			expect(second.next).toBeUndefined();
 			expect(
 				(
 					await storage.scanDocuments(
@@ -1637,11 +1640,15 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 						storage,
 						[
 							{
+								type: "document.change",
+								id: firstId,
+								content: { kind: "delta", version: 1, ops: [["s", ["value"], 99]] },
+							},
+							{
 								type: "document.create",
 								record: { ...record, id: secondId },
 								content: { kind: "base", version: 1, value: { value: 2 } },
 							},
-							{ type: "document.change", id: firstId, content: { kind: "delta", version: 1, ops: [] } },
 						],
 						context,
 					),
@@ -1767,8 +1774,11 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 
 				expect(await storage.task(taskId, context)).toEqual(task);
 				expect((await storage.scanTasks({ status: "pending" }, 10, undefined, context)).items).toEqual([task]);
+				expect((await storage.scanTasks({ status: "running" }, 10, undefined, context)).items).toEqual([]);
 				expect(await storage.submissionByRequest(rootId, "atomic", context)).toEqual(submission);
+				expect((await storage.scanSubmissions({ status: "unanswered" }, 10, undefined, context)).items).toEqual([]);
 				expect(await storage.entry(entryId, context)).toBeUndefined();
+				expect((await storage.scanEntries({ conversationId: rootId }, 10, undefined, context)).items).toEqual([]);
 				expect(await storage.document(conflictingDocumentId, "current", context)).toBeUndefined();
 				expect(
 					(await storage.findDocument({ kind: record.kind, scope: record.scope }, "current", context))?.id,
@@ -2126,15 +2136,33 @@ export function createStorageConformance(options: StorageConformanceOptions): re
 			expect(refused.stored).toBe(0);
 			expect(refused.refused).toBeDefined();
 			expect(await storage.conversation(laterId, context)).toBeUndefined();
+			expect(await storage.document(laterCopyId, "current", context)).toBeUndefined();
 			expect((await storage.document(sourceId, "current", context))?.value).toEqual({ count: 2 });
 		}),
 
-		createCase(options, "rejects every operation after close", async (storage) => {
-			await createRoot(storage);
+		createCase(options, "rejects reads, writes, and ID allocation after close", async (storage) => {
+			const conversationId = await createRoot(storage);
+			const entryId = idFromNumber<EntryId>(2);
+			const scope = { kind: "session" } as const;
 			await storage.close(context);
-			await expect(storage.conversation(ROOT_CONVERSATION_ID, context)).rejects.toThrow("closed");
+			await expect(storage.conversation(conversationId, context)).rejects.toThrow("closed");
+			await expect(storage.scanConversations({}, 10, undefined, context)).rejects.toThrow("closed");
+			await expect(storage.entry(entryId, context)).rejects.toThrow("closed");
+			await expect(storage.entry(conversationId, entryId, context)).rejects.toThrow("closed");
+			await expect(storage.findLatestHeadMarker(conversationId, undefined, context)).rejects.toThrow("closed");
+			await expect(storage.scanEntries({ conversationId }, 10, undefined, context)).rejects.toThrow("closed");
+			await expect(storage.task(idFromNumber<TaskId>(3), context)).rejects.toThrow("closed");
+			await expect(storage.scanTasks({}, 10, undefined, context)).rejects.toThrow("closed");
+			await expect(storage.submission(idFromNumber<SubmissionId>(4), context)).rejects.toThrow("closed");
+			await expect(storage.scanSubmissions({}, 10, undefined, context)).rejects.toThrow("closed");
+			await expect(storage.submissionByRequest(conversationId, "request", context)).rejects.toThrow("closed");
+			await expect(storage.findDocument({ kind: "closed", scope }, "current", context)).rejects.toThrow("closed");
+			await expect(storage.document(idFromNumber<DocumentId>(5), "current", context)).rejects.toThrow("closed");
+			await expect(storage.scanDocuments({ scope, at: "current" }, 10, undefined, context)).rejects.toThrow(
+				"closed",
+			);
 			await expect(
-				commitWrites(storage, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context),
+				commitWrites(storage, [{ type: "entry", value: entry(entryId, conversationId) }], context),
 			).rejects.toThrow("closed");
 			await expect(storage.mintId<ConversationId>()).rejects.toThrow("closed");
 		}),

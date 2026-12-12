@@ -145,6 +145,8 @@ describe("interactive editor history", () => {
 			editor,
 			promptHistory: store,
 			session: { isCompacting: false, isStreaming: true, prompt: vi.fn(async () => {}) },
+			promptEditorText: Reflect.get(InteractiveMode.prototype, "promptEditorText"),
+			getClipboardImageAttachments: Reflect.get(InteractiveMode.prototype, "getClipboardImageAttachments"),
 			updatePendingMessagesDisplay: vi.fn(),
 			ui: { requestRender: vi.fn() },
 		};

@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+// Transaction behavior: document drafts, tables, and their shared commit and seal rules.
+
+import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as context, withCancel } from "../../src/context/index.ts";
 import { int, local, method, obj, str } from "../../src/contracts/index.ts";
 import type { Draft } from "../../src/delta/index.ts";
@@ -395,12 +397,14 @@ describe("tables in a transaction", () => {
 				throw new Error("no");
 			}, context),
 		).rejects.toThrow("no");
+		expect(await edits.get({ id: "e1" }, context)).toBeUndefined();
 		const { context: cancelled, cancel } = withCancel(context);
 		const aborted = self.tx(async (tx) => {
 			tx.put(edits, { id: "e1", at: 1 });
-			cancel();
+			cancel(new Error("cancelled before commit"));
 		}, cancelled);
-		await expect(aborted).rejects.toThrow();
+		await expect(aborted).rejects.toThrow("cancelled before commit");
+		expect(await edits.get({ id: "e1" }, context)).toBeUndefined();
 		await expect(
 			self.tx((tx) => {
 				void tx.get(edits, { id: "e1" });
@@ -449,7 +453,7 @@ describe("tables in a transaction", () => {
 		await delivered();
 		fail();
 		gate.resolve();
-		await holding.catch(() => {});
+		await holding;
 		expect(await rejection(queued)).toMatchObject({ code: "released" });
 		await retry();
 		expect(handles[1]!.n.value).toEqual({ n: 0 });
@@ -692,12 +696,17 @@ describe("persisted documents in a transaction", () => {
 	});
 
 	it("a handler's commit held in the SQL past closeTimeout still adopts before the object ends; the store stays usable", async () => {
-		const Writer = local("app.writer", { version: 1, params: {}, members: { write: method() } });
+		const Writer = local("app.writer", {
+			version: 1,
+			params: {},
+			members: { p: obj({ n: int() }), write: method() },
+		});
 		const store = await memoryStore({ outbox: true });
 		const serve = (h: Parameters<Parameters<typeof loaded>[0]>[0]) =>
 			h.serve(Writer, (_, self) => {
 				const p = self.state(P);
 				return {
+					p,
 					write: async (ctx) => {
 						await p.change((draft) => {
 							draft.n++;
@@ -727,18 +736,23 @@ describe("persisted documents in a transaction", () => {
 		const closing = host.close(context).then(() => {
 			closed = true;
 		});
-		await new Promise((resolve) => setTimeout(resolve, 60));
-		// The drain gave up on the handler; the object's teardown still waits for the admitted step.
-		expect(errors.map(({ kind }) => kind)).toEqual(["drain_timeout"]);
-		expect(closed).toBe(false);
-		gate.resolve();
+		try {
+			// The drain gave up on the handler; teardown still waits for the admitted step.
+			await vi.waitFor(() => expect(errors.map(({ kind }) => kind)).toEqual(["drain_timeout"]));
+			expect(closed).toBe(false);
+		} finally {
+			gate.resolve();
+		}
 		await closing;
 		// The stuck call was released at the end; its commit, admitted before, is durable and was adopted.
 		expect(await call).toMatchObject({ code: "released" });
 		store.commit = commit;
 		expect(store.lastSeq).toBe(1);
 		const next = await loaded(serve, { store });
-		await (await next.host.get(Writer, {}, context)).write(context);
+		const writer = await next.host.get(Writer, {}, context);
+		expect(writer.p.value).toEqual({ n: 1 });
+		await writer.write(context);
+		expect(writer.p.value).toEqual({ n: 2 });
 		expect(store.lastSeq).toBe(2);
 		expect(next.errors).toEqual([]);
 		await next.host.close(context);

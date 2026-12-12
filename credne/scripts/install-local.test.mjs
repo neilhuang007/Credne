@@ -16,7 +16,7 @@ const brokerAssets = [
 	`bin/credne-broker${process.platform === "win32" ? ".exe" : ""}`,
 	"bin/pi-natives-LICENSE",
 	"bin/pi-natives-THIRD-PARTY-NOTICES.txt",
-	`bin/pi_natives.${process.platform}-${process.arch}${process.arch === "x64" ? "-baseline" : ""}.node`,
+	`bin/pi_natives.${process.platform}-${process.arch}.node`,
 ];
 
 function write(path, contents = "fixture") {

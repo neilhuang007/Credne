@@ -189,7 +189,8 @@ export async function startBroker(options: BrokerOptions): Promise<BrokerHandle 
 		});
 		await accounts.load();
 		// Subscriptions read their model lists in the background; the first pool request waits for them (gateway.ts).
-		for (const account of accounts.accounts.values()) void accounts.refreshSubscriptionModels(account);
+		for (const account of accounts.accounts.values())
+			if (account.record.kind === "oauth") void accounts.refreshModels(account);
 		gateway = new Gateway(accounts, options.maxConcurrency ?? 0);
 		logins = new Logins(accounts);
 		const store = accounts,
@@ -278,7 +279,7 @@ export async function startBroker(options: BrokerOptions): Promise<BrokerHandle 
 							const account = store.get(accountMatch[1]);
 							const action = accountMatch[2];
 							if (request.method === "GET" && action === "models") {
-								await store.refreshSubscriptionModels(account);
+								await store.refreshModels(account);
 								response = Response.json({ models: publicModels(account) });
 							} else if (request.method === "GET" && action === "usage")
 								response = Response.json(await accountUsage(account, request.signal));

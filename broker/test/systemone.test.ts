@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountKey } from "../src/accounts.ts";
@@ -27,6 +27,7 @@ const png =
 	"iVBORw0KGgoAAAANSUhEUgAAASwAAAEsCAAAAABcFtGpAAAAbUlEQVR4nO3BAQEAAACCIP+vbkhAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8G5gywABFNWNQAAAAABJRU5ErkJggg==";
 
 interface UpstreamCall {
+	receivedAt: number;
 	path: string;
 	body: string;
 	headers: Headers;
@@ -35,7 +36,11 @@ interface UpstreamCall {
 /** A fake TypeSafe API: `ts-*` keys list models, `limited` keys answer 429, and `status` replaces every other answer. */
 function fakeTypeSafe(extraCards: typeof cards = []) {
 	const calls: UpstreamCall[] = [];
-	const behavior = { status: 200, limited: new Set<string>() };
+	const behavior = {
+		status: 200,
+		limited: new Set<string>(),
+		reply: (_body: string): Response => Response.json(answer),
+	};
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -48,14 +53,26 @@ function fakeTypeSafe(extraCards: typeof cards = []) {
 				if (!key.startsWith("ts-good-")) return Response.json({ detail: "private diagnostic" }, { status: 401 });
 				return Response.json({ models: [...cards, ...extraCards] });
 			}
-			calls.push({ path, body: await incoming.text(), headers: incoming.headers });
+			const body = await incoming.text();
+			calls.push({ receivedAt: performance.now(), path, body, headers: incoming.headers });
 			if (behavior.limited.has(key)) return Response.json({ detail: "slow down" }, { status: 429 });
 			if (behavior.status !== 200)
 				return Response.json({ detail: "private upstream detail" }, { status: behavior.status });
-			return Response.json(answer);
+			return behavior.reply(body);
 		},
 	});
 	return { calls, behavior, server };
+}
+
+function expectRateLimitedRetries(calls: UpstreamCall[]): void {
+	// OMP permits three attempts; its per-attempt timeout can expire while the broker waits, before sending.
+	expect(calls.length).toBeGreaterThan(1);
+	expect(calls.length).toBeLessThanOrEqual(3);
+	const [initial, ...retries] = calls;
+	for (const [index, retry] of retries.entries()) {
+		expect(retry.headers.get("authorization")).toBe(initial.headers.get("authorization"));
+		expect(retry.receivedAt - calls[index].receivedAt).toBeGreaterThanOrEqual(15_000);
+	}
 }
 
 async function fixture(extra: Record<string, unknown> = {}, extraCards: typeof cards = []) {
@@ -220,7 +237,7 @@ test("System One reaches TypeSafe through OMP with the account key and cools lim
 		behavior.status = 200;
 		expect((await accountState(alpha))?.unavailable).toBe(false);
 
-		// A limited account is benched and the pool moves on within the same request.
+		// The pool benches the limited account and waits before trying the next key in the same request.
 		behavior.limited.add("ts-good-one");
 		const before = calls.length;
 		for (let index = 0; index < 2; index++) {
@@ -228,9 +245,14 @@ test("System One reaches TypeSafe through OMP with the account key and cools lim
 			expect(result.headers.get("x-credne-account")).toBe(beta);
 			await result.body?.cancel();
 		}
-		expect(
-			calls.slice(before).filter((entry) => entry.headers.get("authorization") === "Bearer ts-good-one"),
-		).toHaveLength(1);
+		const limitedCalls = calls.slice(before);
+		const keys = limitedCalls.map((call) => call.headers.get("authorization") ?? "");
+		expect([
+			["Bearer ts-good-one", "Bearer ts-good-two", "Bearer ts-good-two"],
+			["Bearer ts-good-two", "Bearer ts-good-one", "Bearer ts-good-two"],
+		]).toContainEqual(keys);
+		const [denied, fallback] = limitedCalls.slice(keys.indexOf("Bearer ts-good-one"));
+		expect(fallback.receivedAt - denied.receivedAt).toBeGreaterThanOrEqual(15_000);
 		expect(await accountState(alpha)).toMatchObject({ unavailable: true, quotaExceeded: true });
 		const settled = calls.length;
 		for (let index = 0; index < 3; index++) {
@@ -240,17 +262,20 @@ test("System One reaches TypeSafe through OMP with the account key and cools lim
 		}
 		expect(calls.length).toBe(settled + 3);
 
-		// With every account limited, the last one is OMP's to retry (it makes three tries) and its answer comes back.
-		// Then the pool refuses without calling out.
+		// The last eligible key can retry, and the provider's final 429 comes back to the caller.
 		behavior.limited.add("ts-good-two");
+		const beforeExhaustion = calls.length;
 		const exhausted = await served("p.typesafe", 429);
 		expect(object(object(await exhausted.json()).error).message).toContain("provider returned HTTP 429");
-		expect(calls.length).toBe(settled + 3 + 3);
+		const retries = calls.slice(beforeExhaustion);
+		expectRateLimitedRetries(retries);
+		expect(retries[0].headers.get("authorization")).toBe("Bearer ts-good-two");
+		// Now the pool refuses without calling out.
 		const cooling = await f.route("p.typesafe", request);
 		expect(cooling.status).toBe(429);
 		expect(Number(cooling.headers.get("retry-after"))).toBeGreaterThan(0);
 		expect(await cooling.text()).toContain("all matching accounts are cooling down");
-		expect(calls.length).toBe(settled + 3 + 3);
+		expect(calls.length).toBe(beforeExhaustion + retries.length);
 
 		behavior.limited.clear();
 		for (const key of [alpha, beta]) {
@@ -270,7 +295,81 @@ test("System One reaches TypeSafe through OMP with the account key and cools lim
 	} finally {
 		await f.close();
 	}
-}, 20000);
+}, 60_000);
+
+test("paced System One holds the account slot until each TypeSafe response body settles", async () => {
+	const f = await fixture();
+	const firstChunk = Promise.withResolvers<void>();
+	const releaseBody = Promise.withResolvers<void>();
+	const pending: Promise<Response>[] = [];
+	try {
+		const key = await f.add("paced", "ts-good-paced");
+		await writeFile(
+			join(f.home, "config.yaml"),
+			"routing:\n  account-limits:\n    typesafe-key-paced: { requests-per-minute: 60000, max-concurrency: 1 }\n",
+			{ mode: 0o600 },
+		);
+		await f.restart();
+		const { calls, behavior } = f.upstream;
+		const groups: string[][] = [];
+		behavior.reply = (body) => {
+			const names = Object.keys(object(object(JSON.parse(body)).questions));
+			groups.push(names);
+			const reply = { ...answer, answers: Object.fromEntries(names.map((name) => [name, answer.answers.easy])) };
+			if (groups.length !== 1) return Response.json(reply);
+			const encoded = JSON.stringify(reply);
+			const encoder = new TextEncoder();
+			const stream = new ReadableStream<Uint8Array>({
+				async start(controller) {
+					controller.enqueue(encoder.encode(encoded.slice(0, -1)));
+					firstChunk.resolve();
+					await releaseBody.promise;
+					controller.enqueue(encoder.encode(encoded.slice(-1)));
+					controller.close();
+				},
+			});
+			return new Response(stream, { headers: { "content-type": "application/json" } });
+		};
+		const names = Array.from({ length: 33 }, (_, index) => `question${index}`);
+		pending.push(
+			f.route(`a.${key}`, {
+				...request,
+				questions: Object.fromEntries(names.map((name) => [name, request.questions.easy])),
+			}),
+		);
+		await Promise.race([
+			firstChunk.promise,
+			pending[0].then((response) => {
+				throw new Error(`Pinned request ended before sending the first TypeSafe chunk (HTTP ${response.status})`);
+			}),
+		]);
+		// The pool and the other parallel chunk both need the same account slot.
+		pending.push(f.route("p.typesafe", request));
+		await Bun.sleep(150);
+		expect(calls).toHaveLength(1);
+		releaseBody.resolve();
+
+		const [pinned, pooled] = await Promise.all(pending);
+		expect(pinned.status).toBe(200);
+		expect(pinned.headers.get("x-credne-account")).toBe(key);
+		const pinnedAnswers = object(object(await pinned.json()).answers);
+		expect(pinnedAnswers).toEqual(Object.fromEntries(names.map((name) => [name, answer.answers.easy])));
+		expect(pooled.status).toBe(200);
+		expect(pooled.headers.get("x-credne-account")).toBe(key);
+		expect(await pooled.json()).toEqual(answer);
+		expect(
+			groups
+				.filter((group) => !group.includes("easy"))
+				.map((group) => group.length)
+				.sort((a, b) => a - b),
+		).toEqual([1, 32]);
+		expect(calls).toHaveLength(3);
+	} finally {
+		releaseBody.resolve();
+		await f.close();
+		await Promise.allSettled(pending);
+	}
+}, 10000);
 
 test("System One accepts only enabled TypeSafe and OpenAI keys, and TypeSafe accounts never serve chat", async () => {
 	const chat = Bun.serve({
@@ -370,7 +469,8 @@ test("System One serves GPT-6 Luna through OMP's OpenAI Decisions judge on OpenA
 				const keyed = incoming.headers.get("authorization") === "Bearer sk-without";
 				return Response.json({ data: [{ id: keyed ? "gpt-5.4" : luna }] });
 			}
-			decisions.push({ path, headers: incoming.headers, body: await incoming.text() });
+			const body = await incoming.text();
+			decisions.push({ receivedAt: performance.now(), path, headers: incoming.headers, body });
 			if (limited) return refusal(429, "slow down", { "retry-after": "0" });
 			return Response.json(lunaAnswer);
 		},
@@ -417,9 +517,11 @@ test("System One serves GPT-6 Luna through OMP's OpenAI Decisions judge on OpenA
 
 		// The key is shared with chat, so a failed classification neither benches the account nor moves the pool on.
 		limited = true;
+		const before = decisions.length;
 		const failed = await f.route("p.openai", lunaRequest);
 		expect(failed.status).toBe(429);
-		await failed.body?.cancel();
+		expect(object(object(await failed.json()).error).message).toContain("provider returned HTTP 429");
+		expectRateLimitedRetries(decisions.slice(before));
 		for (const key of [first, second]) {
 			const account = array(object(await (await f.call("/accounts")).json()).accounts)
 				.map(object)
@@ -432,4 +534,4 @@ test("System One serves GPT-6 Luna through OMP's OpenAI Decisions judge on OpenA
 		await f.close();
 		await openai.stop(true);
 	}
-}, 20000);
+}, 45_000);

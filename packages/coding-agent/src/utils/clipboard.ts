@@ -77,10 +77,26 @@ export async function readClipboardText(): Promise<string | null> {
 	}
 }
 
-/** Read file paths, such as Finder file copies, from the native clipboard. */
+/** Read original paths for files copied in Finder or Windows Explorer. */
 export async function readClipboardFilePaths(): Promise<string[] | null> {
-	const paths = await getNativeClipboard()?.getFilePaths?.();
-	return paths?.length ? paths : null;
+	const nativePaths = await getNativeClipboard()?.getFilePaths?.();
+	if (nativePaths !== undefined) return nativePaths?.length ? nativePaths : null;
+	if (platform() !== "win32") return null;
+
+	const script = [
+		"Add-Type -AssemblyName System.Windows.Forms",
+		"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+		"foreach ($path in [System.Windows.Forms.Clipboard]::GetFileDropList()) { [Console]::Write($path + [char]0) }",
+	].join("; ");
+	const output = await runClipboardCommand(
+		"powershell.exe",
+		["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+		{
+			timeoutMs: 5000,
+			maxBufferBytes: 1024 * 1024,
+		},
+	);
+	return output?.length ? output.toString("utf8").split("\0").filter(Boolean) : null;
 }
 
 export async function copyToClipboard(text: string): Promise<void> {

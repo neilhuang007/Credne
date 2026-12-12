@@ -2,7 +2,7 @@
 import { type Api, type Model, modelsAreEqual } from "@earendil-works/pi-ai";
 import { getPinnedAccountModels } from "../../core/model-selection.ts";
 import { isBrokerProvider } from "../../extensions/accounts/catalog.ts";
-import { findAliasRowOfModel, modelAliasRows, resolveAliasRow } from "../../extensions/subagent/model-aliases.ts";
+import { findAliasRowOfModel, latestModelsByFamily, modelAliasRows } from "../../extensions/subagent/model-aliases.ts";
 
 export interface ModelSectionRow {
 	model: Model<Api>;
@@ -44,12 +44,13 @@ export function buildModelSections(
 	const providerSection = (provider: string) =>
 		getSection(sections, `provider:${provider}`, getProviderName(provider) ?? provider);
 	const listed = new Set<Model<Api>>();
-	const pinnedModels = getPinnedAccountModels(choices, currentModel?.provider);
+	const pinned = latestModelsByFamily(getPinnedAccountModels(choices, currentModel?.provider));
+	const latest = latestModelsByFamily(choices);
 	const current = choices.find((model) => modelsAreEqual(currentModel, model));
 	// The current model is among `choices`, so its family's alias row always resolves and is listed below.
 	const currentAliasRow = current && isBrokerProvider(current.provider) ? findAliasRowOfModel(current.id) : undefined;
 	for (const row of modelAliasRows) {
-		const model = resolveAliasRow(row, pinnedModels) ?? resolveAliasRow(row, choices);
+		const model = pinned.get(row.family) ?? latest.get(row.family);
 		if (!model) continue;
 		listed.add(model);
 		const isCurrent = model === current || row === currentAliasRow;

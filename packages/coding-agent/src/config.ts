@@ -513,6 +513,14 @@ export function getInteractiveAssetsDir(): string {
 	return join(packageDir, srcOrDist, "modes", "interactive", "assets");
 }
 
+/** Resolve executable storage maintenance code from the runtime, never a user asset override. */
+export function getSessionStorageScriptPath(): string {
+	const root = getRuntimePackageDir();
+	if (isBunBinary) return join(root, "assets", "session-storage.ps1");
+	const tree = existsSync(join(root, "src")) ? "src" : "dist";
+	return join(root, tree, "modes", "interactive", "assets", "session-storage.ps1");
+}
+
 /** Get path to a bundled interactive asset */
 export function getBundledInteractiveAssetPath(name: string): string {
 	return join(getInteractiveAssetsDir(), name);

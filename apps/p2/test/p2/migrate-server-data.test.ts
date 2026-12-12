@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -83,20 +83,25 @@ test("migrate-data moves shares.sqlite and subagents.sqlite into the server's st
 	);
 	subagents.close();
 
-	// Refused until migrated; a dry run changes nothing.
+	const originals = ["shares.sqlite", "subagents.sqlite"].map(
+		(file) => [file, readFileSync(join(dataDir, file))] as const,
+	);
+	// Refused until migrated; a dry run changes neither the source data nor the target layout.
 	await assert.rejects(startServer({ dataDir, port: 0, fake: true, web: false }), /migrate-data/);
 	const dry = await migrateData({ dataDir, dryRun: true });
 	assert.deepEqual(dry.serverData, {
 		shares: { kind: "migrated", rows: 1 + 2 + 2 },
 		subagents: { kind: "migrated", rows: 1 },
 	});
-	assert.ok(existsSync(join(dataDir, "shares.sqlite")) && existsSync(join(dataDir, "subagents.sqlite")));
+	for (const [file, bytes] of originals) assert.deepEqual(readFileSync(join(dataDir, file)), bytes, file);
+	assert.equal(existsSync(join(dataDir, "server", "store.sqlite")), false);
+	assert.equal(existsSync(join(dataDir, "pre-server-data-backup")), false);
 
 	const migrated = await migrateData({ dataDir, dryRun: false });
 	assert.deepEqual(migrated.serverData, dry.serverData);
-	for (const file of ["shares.sqlite", "subagents.sqlite"]) {
+	for (const [file, bytes] of originals) {
 		assert.equal(existsSync(join(dataDir, file)), false, file);
-		assert.ok(existsSync(join(dataDir, "pre-server-data-backup", file)), file);
+		assert.deepEqual(readFileSync(join(dataDir, "pre-server-data-backup", file)), bytes, file);
 	}
 	assert.deepEqual((await migrateData({ dataDir, dryRun: false })).serverData, {
 		shares: { kind: "absent" },

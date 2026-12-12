@@ -27,10 +27,11 @@ export interface SidePanelSection {
 export class SessionEditsSection implements Component {
 	readonly stickyHeader = true;
 	private edits?: RecordedSessionEdits;
-	private cache?: { width: number; count: number; hasMore: boolean; lines: string[] };
+	private cache?: { width: number; lines: string[] };
 
 	setEdits(edits: RecordedSessionEdits): void {
 		this.edits = edits;
+		this.cache = undefined;
 	}
 
 	invalidate(): void {
@@ -39,15 +40,16 @@ export class SessionEditsSection implements Component {
 
 	render(width: number): string[] {
 		const edits = this.edits;
-		if (!edits?.paths.length) return noLines;
+		if (!edits || (!edits.paths.length && !edits.hasMore)) return noLines;
 		const count = edits.paths.length;
-		const cache = this.cache;
-		if (cache?.width === width && cache.count === count && cache.hasMore === edits.hasMore) return cache.lines;
+		if (this.cache?.width === width) return this.cache.lines;
 		const lines = [
-			theme.bold(`Session edits (${count}${edits.hasMore ? "+" : ""})`),
+			theme.bold(
+				count === 0 ? "Additional session edits not listed" : `Session edits (${count}${edits.hasMore ? "+" : ""})`,
+			),
 			...edits.paths.map((path) => muted(truncatePathStart(path, width))),
 		];
-		this.cache = { width, count, hasMore: edits.hasMore, lines };
+		this.cache = { width, lines };
 		return lines;
 	}
 }

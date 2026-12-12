@@ -7,6 +7,13 @@ import { object, type WireObject } from "./wire.ts";
 
 export class BrokerConfigError extends Error {}
 
+/** Optional admission policy for a stable broker account ID. */
+export interface AccountLimits {
+	requestsPerMinute: number;
+	maxConcurrency?: number;
+	sharedBudget?: string;
+}
+
 interface ConfigAccount {
 	id: string;
 	provider: "claude-api" | "codex" | "openai-api";
@@ -20,6 +27,7 @@ interface ConfigAccount {
 interface Config {
 	routing: { affinity: boolean; retries: number; strategy: "round-robin" | "fill-first" };
 	accounts: ConfigAccount[];
+	limits: ReadonlyMap<string, AccountLimits>;
 }
 
 /** Reads only local account and routing settings; errors never include user-supplied values. */
@@ -42,7 +50,7 @@ export async function loadBrokerConfig(home: string): Promise<Config> {
 
 	checkFields(config, "config.yaml", ["api-keys", "routing", "config-version"]);
 	const routing = config.routing == null ? {} : mapping(config.routing, "routing");
-	checkFields(routing, "routing", ["strategy", "session-affinity", "retry"]);
+	checkFields(routing, "routing", ["strategy", "session-affinity", "retry", "account-limits"]);
 	const retry = routing.retry == null ? {} : mapping(routing.retry, "routing.retry");
 	checkFields(retry, "routing.retry", ["request-retry"]);
 	const strategy = routing.strategy ?? "round-robin";
@@ -55,7 +63,48 @@ export async function loadBrokerConfig(home: string): Promise<Config> {
 		throw new BrokerConfigError("routing.retry.request-retry must be an integer from 0 to 10.");
 
 	const groups = config["api-keys"] == null ? {} : mapping(config["api-keys"], "api-keys");
-	return { routing: { strategy, affinity, retries }, accounts: configAccounts(groups) };
+	return {
+		routing: { strategy, affinity, retries },
+		accounts: configAccounts(groups),
+		limits: accountLimits(routing["account-limits"]),
+	};
+}
+
+function accountLimits(value: unknown): ReadonlyMap<string, AccountLimits> {
+	const path = "routing.account-limits";
+	const limits = new Map<string, AccountLimits>();
+	if (value === undefined) return limits;
+	const budgets = new Map<string, number>();
+	for (const [id, entry] of Object.entries(mapping(value, path))) {
+		if (!trim(id)) throw new BrokerConfigError(`${path} requires a nonempty account ID.`);
+		// Account IDs and shared budget names are user-supplied; don't include them in errors.
+		const entryPath = `${path} entry`;
+		const policy = mapping(entry, entryPath);
+		checkFields(policy, entryPath, ["requests-per-minute", "max-concurrency", "shared-budget"]);
+		const requestsPerMinute = positiveInteger(policy["requests-per-minute"], `${entryPath}.requests-per-minute`);
+		const maxConcurrency = policy["max-concurrency"];
+		const sharedBudget = policy["shared-budget"];
+		const limit: AccountLimits = { requestsPerMinute };
+		if (maxConcurrency !== undefined)
+			limit.maxConcurrency = positiveInteger(maxConcurrency, `${entryPath}.max-concurrency`);
+		if (sharedBudget !== undefined) {
+			if (typeof sharedBudget !== "string" || !trim(sharedBudget))
+				throw new BrokerConfigError(`${entryPath}.shared-budget must be a nonempty string.`);
+			const previous = budgets.get(sharedBudget);
+			if (previous !== undefined && previous !== requestsPerMinute)
+				throw new BrokerConfigError(`${path} accounts in a shared budget must have equal requests-per-minute.`);
+			budgets.set(sharedBudget, requestsPerMinute);
+			limit.sharedBudget = sharedBudget;
+		}
+		limits.set(id, limit);
+	}
+	return limits;
+}
+
+function positiveInteger(value: unknown, path: string): number {
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)
+		throw new BrokerConfigError(`${path} must be a positive safe integer.`);
+	return value;
 }
 
 const supportedGroup = ["name", "base-url", "keys", "models", "headers", "auth_index", "auth-index"];

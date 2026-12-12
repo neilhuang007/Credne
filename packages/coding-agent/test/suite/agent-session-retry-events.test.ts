@@ -169,10 +169,14 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.eventsOfType("auto_retry_start")).toEqual([]);
 	});
 
-	it("cancels retry sleep when abortRetry is called", async () => {
+	it.each([
+		["overloaded_error", 100],
+		["429 Too Many Requests", 15_000],
+		["429 Too Many Requests; retry-after-ms=25000", 25_000],
+	])("schedules and cancels retry sleep for %s", async (errorMessage, delayMs) => {
 		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 100 } } });
 		harnesses.push(harness);
-		harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })]);
+		harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage })]);
 
 		const sawRetryStart = new Promise<void>((resolve) => {
 			const unsubscribe = harness.session.subscribe((event) => {
@@ -189,6 +193,7 @@ describe("AgentSession retry and event characterization", () => {
 		await promptPromise;
 
 		expect(harness.session.isRetrying).toBe(false);
+		expect(harness.eventsOfType("auto_retry_start")).toMatchObject([{ delayMs }]);
 		expect(harness.eventsOfType("auto_retry_end").map((event) => event.finalError)).toContain("Retry cancelled");
 		expect(harness.faux.state.callCount).toBe(1);
 	});

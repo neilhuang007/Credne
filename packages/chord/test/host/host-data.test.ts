@@ -187,12 +187,19 @@ async function exportedS1(h: Host): Promise<ArchivePart[]> {
 
 /** S1's data from another store: title "one", labels a and b, one ledger entry. */
 async function archiveOfS1(metaDefinition: typeof Meta | typeof MetaV2 = Meta): Promise<ArchivePart[]> {
-	const source = await board(await memoryStore(), metaDefinition);
-	await source.board.write({ id: "S1", title: "one", labels: ["a", "b"] }, context);
-	await source.ledger.put("S1", context);
-	const parts = await exportedS1(source.host);
-	await source.host.close(context);
-	return parts;
+	const store = await memoryStore();
+	try {
+		const source = await board(store, metaDefinition);
+		try {
+			await source.board.write({ id: "S1", title: "one", labels: ["a", "b"] }, context);
+			await source.ledger.put("S1", context);
+			return await exportedS1(source.host);
+		} finally {
+			await source.host.close(context);
+		}
+	} finally {
+		await store.close(context);
+	}
 }
 
 describe("live owners", () => {
@@ -225,13 +232,23 @@ describe("live owners", () => {
 		await h.close(context);
 	});
 
-	it("follow a delete: the pinned key reads initial(), the live query is empty", async () => {
-		const { host: h, board: live } = await board(await memoryStore());
+	it("delete one address's data and update its pinned key and live query", async () => {
+		const store = await memoryStore();
+		const { host: h, board: live, ledger } = await board(store);
 		await live.write({ id: "S1", title: "one", labels: ["a"] }, context);
+		await live.write({ id: "S2", title: "two", labels: [] }, context);
+		await ledger.put("S2", context);
 		expect(await h.deleteHostData(S1, context)).toEqual({ documents: 1, rows: 1 });
 		expect(live.meta.value).toEqual({ title: "" });
 		expect(live.labels.value).toEqual([]);
 		await h.close(context);
+		const reader = await board(store);
+		expect(await reader.board.metas.get(S1, context)).toBeUndefined();
+		expect(reader.board.labels.value).toEqual([]);
+		expect(await reader.board.title("S2", context)).toBe("two");
+		expect(await reader.ledger.count("S2", context)).toBe(1);
+		await reader.host.close(context);
+		await store.close(context);
 	});
 
 	it("wait for a transaction of a table's owner without slots or queries: its two reads see the same row", async () => {
@@ -329,28 +346,31 @@ describe("older and newer tables", () => {
 		return h;
 	}
 
-	it("an older table's rows migrate through the owner's history (its owner activated for it)", async () => {
+	it("an older table's imported rows migrate through the owner's history", async () => {
 		const parts = await archiveOfS1();
 		const store = await memoryStore();
-		const first = await boardV2(store);
-		await first.close(context);
-		// The owner is not live: the import activates it to read its history.
 		const h = await boardV2(store);
 		await h.importHostData(parts, context);
 		const colors = await h.get(BoardV2, {}, context);
 		expect(await colors.colors("S1", context)).toEqual(["a=blue", "b=red"]);
 		await h.close(context);
+		await store.close(context);
 	});
 
-	it("a newer table in the archive is refused", async () => {
+	it("refuse a newer table in the archive without replacing the stored data", async () => {
 		const parts = (await archiveOfS1()).map((part) =>
 			part.kind === "table" && part.table === "test.board:labels" ? { ...part, version: 2 } : part,
 		);
-		const { host: h } = await board(await memoryStore());
-		expect(await rejection(h.importHostData(parts, context))).toMatchObject({
+		const store = await memoryStore();
+		const { host: h, board: live } = await board(store);
+		await live.write({ id: "S1", title: "old", labels: ["z"] }, context);
+		const before = await exportedS1(h);
+		expect(await rejection(h.importHostData(parts, context, { existing: "replace" }))).toMatchObject({
 			message: expect.stringContaining("at version 2 in the archive, newer than 1 here"),
 		});
+		expect(await exportedS1(h)).toEqual(before);
 		await h.close(context);
+		await store.close(context);
 	});
 });
 

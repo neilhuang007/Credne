@@ -149,7 +149,10 @@ describe("portable SQLite facade settlement", () => {
 			storage,
 			[
 				{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
-				{ type: "entry", value: { id: entryId, conversationId: ROOT_CONVERSATION_ID, kind: "probe" } },
+				{
+					type: "entry",
+					value: { id: entryId, conversationId: ROOT_CONVERSATION_ID, kind: "probe", head: entryId },
+				},
 			],
 			BACKGROUND_CONTEXT,
 		);
@@ -161,7 +164,7 @@ describe("portable SQLite facade settlement", () => {
 		expect(storage.close(BACKGROUND_CONTEXT)).toBe(closed);
 		expect((await scan).items.map((item) => item.id)).toEqual([entryId]);
 		expect((await entry)?.entry.kind).toBe("probe");
-		expect(await head).toBeUndefined();
+		expect(await head).toMatchObject({ id: entryId, head: entryId });
 		await closed;
 		await expect(
 			storage.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 10, undefined, BACKGROUND_CONTEXT),
@@ -242,11 +245,18 @@ describe("portable SQLite facade settlement", () => {
 			for (let index = 0; index < yields; index++) await Promise.resolve();
 			const replace = commitWrites(
 				storage,
-				[{ type: "document.change", id, content: { kind: "base", version: 1, value: { value: 2 } } }],
+				[{ type: "document.change", id, content: { kind: "base", version: 2, value: { value: 2 } } }],
 				BACKGROUND_CONTEXT,
 			);
 			const [stored] = await Promise.all([read, replace]);
-			expect([{ value: 1 }, { value: 2 }]).toContainEqual(stored?.value);
+			expect([
+				{ version: 1, value: { value: 1 } },
+				{ version: 2, value: { value: 2 } },
+			]).toContainEqual({ version: stored?.version, value: stored?.value });
+			expect(await storage.document(id, "current", BACKGROUND_CONTEXT)).toMatchObject({
+				version: 2,
+				value: { value: 2 },
+			});
 			await storage.close(BACKGROUND_CONTEXT);
 		}
 	});

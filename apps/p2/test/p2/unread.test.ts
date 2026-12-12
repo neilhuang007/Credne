@@ -6,24 +6,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, before, describe, it } from "node:test";
+import { describe, it } from "node:test";
 import { BACKGROUND_CONTEXT, follow } from "@p2/app/v1";
 import { Chat } from "../../plugins/chat/contract.ts";
 import { SessionReads } from "../../plugins/search/contract.ts";
 import { SearchDb } from "../../plugins/search/db.ts";
 import { Sessions } from "../../plugins/sessions/contract.ts";
+import { startServer } from "../../src/hosts/server.ts";
 import { Browser, browserTests } from "./browser.ts";
-import { type Fixture, holdIn, startFixture, until } from "./helpers.ts";
+import { clientHost, holdIn, localOwner, startFixture, until } from "./helpers.ts";
 
 describe("unread answers", () => {
-	let fixture: Fixture;
-	before(async () => {
-		fixture = await startFixture({ web: browserTests });
-	});
-	after(async () => {
-		await fixture?.close();
-	});
-
 	it("counts answers from before the read markers existed as read", () => {
 		const directory = mkdtempSync(join(tmpdir(), "p2-unread-"));
 		try {
@@ -42,7 +35,9 @@ describe("unread answers", () => {
 		}
 	});
 
-	it("tracks each session's latest root answer and the owner's read marker, persisted and monotonic", async () => {
+	it("tracks monotonic read markers and restores them and later answers after restarting", async (t) => {
+		const fixture = await startFixture();
+		t.after(() => fixture.close());
 		const owner = fixture.browser();
 		const sessions = await holdIn(owner, Sessions, {}, "owner");
 		const marks = owner.hold(SessionReads, {}, BACKGROUND_CONTEXT);
@@ -65,15 +60,24 @@ describe("unread answers", () => {
 		const second = (await until(marks.answers, (answers) => (answers?.[session.id] ?? 0) > first))?.[session.id];
 		assert(second && second > (marks.reads.value?.[session.id] ?? 0), "a new answer is unread again");
 
-		const db = new SearchDb(fixture.dataDir);
-		try {
-			assert.equal(db.reads()[session.id], first);
-			assert.equal(db.answers()[session.id], second);
-		} finally {
-			db.close();
-		}
 		for (const stop of keep) stop();
 		chat.release();
+		await fixture.server.close();
+		const restarted = await startServer({ dataDir: fixture.dataDir, port: 0, fake: true, web: false });
+		try {
+			const reopened = clientHost(await localOwner(restarted));
+			try {
+				const restored = reopened.hold(SessionReads, {}, BACKGROUND_CONTEXT);
+				const reads = await until(restored.reads, (value) => value !== undefined);
+				const answers = await until(restored.answers, (value) => value !== undefined);
+				assert.equal(reads?.[session.id], first);
+				assert.equal(answers?.[session.id], second);
+			} finally {
+				await reopened.close(BACKGROUND_CONTEXT);
+			}
+		} finally {
+			await restarted.close();
+		}
 	});
 
 	it(
@@ -81,7 +85,9 @@ describe("unread answers", () => {
 		{
 			skip: !browserTests,
 		},
-		async () => {
+		async (t) => {
+			const fixture = await startFixture({ web: true });
+			t.after(() => fixture.close());
 			const owner = fixture.browser();
 			const sessions = await holdIn(owner, Sessions, {}, "owner");
 			const marks = owner.hold(SessionReads, {}, BACKGROUND_CONTEXT);

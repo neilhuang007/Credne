@@ -19,7 +19,7 @@ export function assertBunVersion(version) {
 }
 
 export function requiredBrokerAddon() {
-	return `pi_natives.${process.platform}-${process.arch}${process.arch === "x64" ? "-baseline" : ""}.node`;
+	return `pi_natives.${process.platform}-${process.arch}.node`;
 }
 
 export function buildAccountBroker({ outDir = join(brokerDir, "dist") } = {}) {
@@ -47,11 +47,9 @@ export function buildAccountBroker({ outDir = join(brokerDir, "dist") } = {}) {
 	if (installedNative.version !== nativeVersion) {
 		throw new Error(`${nativeName}: installed ${installedNative.version}, expected ${nativeVersion}.`);
 	}
-	const addons = [requiredBrokerAddon()];
-	const modernAddon = `pi_natives.${platformTag}-modern.node`;
-	if (process.arch === "x64" && existsSync(join(nativeDir, modernAddon))) addons.push(modernAddon);
+	const addon = requiredBrokerAddon();
 	const notices = ["LICENSE", "THIRD-PARTY-NOTICES.txt"];
-	for (const asset of [...addons, ...notices]) {
+	for (const asset of [addon, ...notices]) {
 		if (!existsSync(join(nativeDir, asset))) throw new Error(`Missing broker native asset: ${join(nativeDir, asset)}`);
 	}
 
@@ -65,7 +63,7 @@ export function buildAccountBroker({ outDir = join(brokerDir, "dist") } = {}) {
 	], { cwd: brokerDir, stdio: "inherit" });
 
 	// pi-natives resolves adjacent addons dynamically, so Bun cannot discover these as static imports.
-	for (const addon of addons) cpSync(join(nativeDir, addon), join(output, addon));
+	cpSync(join(nativeDir, addon), join(output, addon));
 	for (const notice of notices) cpSync(join(nativeDir, notice), join(output, `pi-natives-${notice}`));
 	// bun:sqlite ships in the compiled runtime; pi-catalog's static models/rules JSON imports are bundled.
 	return binary;

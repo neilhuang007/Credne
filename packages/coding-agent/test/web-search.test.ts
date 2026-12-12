@@ -17,6 +17,7 @@ const broker = vi.hoisted(() => ({
 		`http://127.0.0.1:1234/credne/v1/route/a.${target.key}`,
 }));
 const fetchBroker = vi.hoisted(() => vi.fn());
+const appendEntry = vi.fn();
 vi.mock("../src/extensions/accounts/index.ts", () => ({ createAccountBrokerClient: () => broker }));
 vi.mock("../src/extensions/accounts/client.ts", async (importOriginal) => ({
 	...(await importOriginal<typeof brokerClient>()),
@@ -79,11 +80,13 @@ async function runSearch(
 		model: active,
 		sessionManager: { getSessionId: () => "session-1", getBranch: () => [] },
 	} as unknown as ExtensionContext;
+	const runtime = createExtensionRuntime();
+	runtime.appendEntry = appendEntry;
 	const extension = await loadExtensionFromFactory(
 		webSearchExtension,
 		process.cwd(),
 		createEventBus(),
-		createExtensionRuntime(),
+		runtime,
 		"builtin:web-search",
 	);
 	const tool = extension.tools.get("web_search")!.definition;
@@ -100,6 +103,7 @@ const sent = () =>
 	}));
 
 beforeEach(() => {
+	appendEntry.mockClear();
 	fetchBroker.mockReset();
 	fetchBroker.mockImplementation(async () => Response.json(found));
 });
@@ -123,6 +127,22 @@ describe("web_search on a broker subscription", () => {
 		expect(text).toContain("1. [Node.js releases](https://nodejs.org/en/about/releases) (2 days ago)");
 		expect(text).not.toContain("javascript:");
 		expect(text).toContain("Notes:\n- removed 1 source outside `-site:reddit.com`");
+	});
+
+	it("persists reported search metrics without inferring a dollar charge", async () => {
+		fetchBroker.mockImplementationOnce(async () =>
+			Response.json({ ...found, usage: { inputTokens: 200, outputTokens: 34, searchRequests: 2 } }),
+		);
+		await runSearch(session("pool:all", "claude-sonnet"), [account("a", "claude")], {
+			"key-a": served("claude-sonnet"),
+		});
+		expect(appendEntry).toHaveBeenCalledExactlyOnceWith("web-search-usage", {
+			provider: "anthropic",
+			model: "claude-haiku-4-5",
+			input: 200,
+			output: 34,
+			searchRequests: 2,
+		});
 	});
 
 	it("tries the next subscription after a usage limit and searches only on a pinned account", async () => {

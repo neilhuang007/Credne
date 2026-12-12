@@ -666,6 +666,6 @@ describe("change_agent_model", () => {
 		registerTeamTools(worker.pi, async () => [], worker.dispatch);
 		expect(worker.tools.has("change_agent_model")).toBe(false);
 		expect(tools.has("change_agent_model")).toBe(true);
-		expect(workerTools(["read", "change_agent_model"])).toEqual(["list_agents", "read", "send_agent_message"]);
+		expect(workerTools(["read", "change_agent_model"])).toEqual(["list_agents", "send_agent_message", "read"]);
 	});
 });

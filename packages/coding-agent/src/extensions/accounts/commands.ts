@@ -10,7 +10,7 @@ import {
 } from "./catalog.ts";
 import type { BrokerAccount, BrokerClient, BrokerUsage } from "./client.ts";
 import { sessionAccountCosts } from "./costs.ts";
-import { enrollAccount } from "./enrollment.ts";
+import { enrollAccount, renewAccount } from "./enrollment.ts";
 import { choosePoolModelAccount } from "./model-choice.ts";
 import { type AccountPanelLayout, type AccountPanelResult, AccountsPanel } from "./panel.ts";
 import type { AccountProviderSpec } from "./provider.ts";
@@ -29,6 +29,7 @@ export const ACCOUNT_SUBCOMMANDS = [
 	"switch",
 	"default",
 	"add",
+	"login",
 	"remove",
 	"enable",
 	"disable",
@@ -145,6 +146,17 @@ export async function runAccountCommand(
 		case "add":
 			await addAccount(deps, ctx, query);
 			return;
+		case "login": {
+			if (!ctx.hasUI) {
+				ctx.ui.notify("Signing in again needs interactive mode.", "warning");
+				return;
+			}
+			const subscriptions = (await deps.client.listAccounts()).filter((account) => account.kind === "oauth");
+			const selected = await chooseAccount(ctx, managedAccounts(subscriptions), "Sign in again", query);
+			const account = subscriptions.find((entry) => entry.key === selected?.key);
+			if (account) await signInAgain(deps, ctx, account);
+			return;
+		}
 		case "remove":
 		case "enable":
 		case "disable":
@@ -245,6 +257,17 @@ async function manageAccount(
 		await applyAccountActions(deps, ctx, [account], account.disabled ? "enable" : "disable");
 	else if (choice === actions.reset) await applyAccountActions(deps, ctx, [account], "reset");
 	else if (choice === actions.remove) await applyAccountActions(deps, ctx, [account], "remove");
+}
+
+/** Renew a subscription without changing the selected account, model or billing route. */
+export async function signInAgain(
+	deps: AccountCommandDeps,
+	ctx: ExtensionContext,
+	account: BrokerAccount,
+): Promise<void> {
+	if (!(await renewAccount(deps.client, ctx, account))) return;
+	await deps.registry.sync(ctx);
+	ctx.ui.notify(`Signed in to ${accountDisplayName(account)}. Use /continue to retry an interrupted request.`, "info");
 }
 
 type AccountAction = "remove" | "enable" | "disable" | "reset";
@@ -348,11 +371,11 @@ async function useModel(
 		ctx.ui.notify(`${spec.name} is not available. Check /accounts.`, "error");
 		return;
 	}
-	// Pi keys signatures and encrypted reasoning to provider + model, so a different account never
-	// replays the previous account's continuation state; text and tool history are kept.
 	const changedAccount = previous !== undefined && previous.provider !== model.provider;
 	const scope = persist ? "This and new sessions use" : "This session now uses";
-	const history = changedAccount ? " Conversation history is kept; earlier reasoning is replayed as a summary." : "";
+	const history = changedAccount
+		? " Conversation history is kept; the serving account determines which earlier reasoning it can replay."
+		: "";
 	ctx.ui.notify(`${scope} ${model.id} on ${spec.name}.${history}`, "info");
 }
 
@@ -523,6 +546,7 @@ function accountUsage(
 /** Short availability summary from broker state. */
 function accountState(account: BrokerAccount): string {
 	if (account.disabled) return "disabled";
+	if (account.lastError?.code === "login_required") return "sign in again with /accounts login";
 	if (account.quotaReason === "subscription_usage_limit" && account.quotaExceeded)
 		return "subscription usage limit reached";
 	if (account.retryAfter) return `cooling down until ${new Date(account.retryAfter).toLocaleTimeString()}`;

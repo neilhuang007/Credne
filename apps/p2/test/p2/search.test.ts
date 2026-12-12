@@ -83,6 +83,7 @@ describe("search (fake provider)", () => {
 		const view = await until(chat.view, (value) => Boolean(value?.entries.length));
 		const newest = Math.max(...(view?.entries ?? []).map((entry) => entry.id));
 		await poll(async () => (await cursor(fixture.server, session.id)) >= newest, 10_000, "cursor");
+		chat.release();
 	});
 
 	it("matches titles and working directories", async () => {
@@ -94,30 +95,46 @@ describe("search (fake provider)", () => {
 	});
 
 	it("catches up after the index lost a range", async () => {
+		const { id } = await sessions.create({ cwd: fixture.workspace, title: "Catch-up" }, BACKGROUND_CONTEXT);
+		const firstChat = await chatOf(id);
+		await firstChat.send({ text: "a first echidna", requestId: "before-reset" }, BACKGROUND_CONTEXT);
+		const before = await found("echidna", (value) => value.messages.length === 2);
+		firstChat.release();
+
 		await fixture.server.host.root(
-			async (ctx) => (await ctx.get(SearchIndex, {})).reset({ session: session.id }, ctx),
+			async (ctx) => (await ctx.get(SearchIndex, {})).reset({ session: id }, ctx),
 			BACKGROUND_CONTEXT,
 		);
-		assert.deepEqual((await search.search({ query: "quokka" }, BACKGROUND_CONTEXT)).messages, []);
+		assert.deepEqual((await search.search({ query: "echidna" }, BACKGROUND_CONTEXT)).messages, []);
 		// The next start of the worker scans from the server's cursor (now 0) again.
 		await fixture.server.host.root(
-			async (ctx) => (await ctx.get(Hosts, {})).stop({ session: session.id }, ctx),
+			async (ctx) => (await ctx.get(Hosts, {})).stop({ session: id }, ctx),
 			BACKGROUND_CONTEXT,
 		);
-		const chat = await chatOf(session.id);
-		await found("quokka", (value) => value.messages.length === 2);
-		await chat.send({ text: "a second wombat", requestId: "w" }, BACKGROUND_CONTEXT);
-		await found("wombat", (value) => value.messages.length === 2);
+		const chat = await chatOf(id);
+		try {
+			assert.deepEqual((await found("echidna", (value) => value.messages.length === 2)).messages, before.messages);
+			await chat.send({ text: "a second wombat", requestId: "after-reset" }, BACKGROUND_CONTEXT);
+			await found("wombat", (value) => value.messages.length === 2);
+		} finally {
+			chat.release();
+		}
 	});
 
 	it("searches archived sessions separately", async () => {
-		await sessions.archive({ id: session.id }, BACKGROUND_CONTEXT);
-		assert.deepEqual((await search.search({ query: "quokka" }, BACKGROUND_CONTEXT)).messages, []);
-		assert.equal((await search.search({ query: "quokka", archived: true }, BACKGROUND_CONTEXT)).messages.length, 2);
-		assert.deepEqual((await search.search({ query: "zebra", archived: true }, BACKGROUND_CONTEXT)).sessions, [
-			session.id,
-		]);
-		await sessions.restore({ id: session.id }, BACKGROUND_CONTEXT);
+		const { id } = await sessions.create({ cwd: fixture.workspace, title: "Ocelot archive" }, BACKGROUND_CONTEXT);
+		const chat = await chatOf(id);
+		await chat.send({ text: "message about servals", requestId: "archive-seed" }, BACKGROUND_CONTEXT);
+		const before = await found("servals", (value) => value.messages.length === 2);
+		chat.release();
+
+		await sessions.archive({ id }, BACKGROUND_CONTEXT);
+		assert.deepEqual((await search.search({ query: "servals" }, BACKGROUND_CONTEXT)).messages, []);
+		assert.deepEqual(
+			(await search.search({ query: "servals", archived: true }, BACKGROUND_CONTEXT)).messages,
+			before.messages,
+		);
+		assert.deepEqual((await search.search({ query: "ocelot", archived: true }, BACKGROUND_CONTEXT)).sessions, [id]);
 	});
 
 	it("limits a search to the given sessions before ranking and the hit limit (a sidebar list's own sessions)", async () => {

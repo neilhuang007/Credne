@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { AuthStorage, setUnpausedProviders } from "@oh-my-pi/pi-ai";
 import { createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway/server";
-import { publicModels } from "../src/accounts.ts";
+import { publicAccount, publicModels } from "../src/accounts.ts";
+import { object } from "../src/wire.ts";
 import {
 	accountKey,
 	anthropicReply,
@@ -38,7 +39,11 @@ test("a pinned request reaches the provider exactly as OMP's own gateway server 
 		// OMP's own server over the same model and key: the request the broker must not alter.
 		const storage = await AuthStorage.create(":memory:");
 		storage.keys.setRuntime("anthropic", "sk-ant-key");
-		const reference = createAuthGatewayRouter({ storage, resolveModel: () => account.models[0] });
+		const reference = createAuthGatewayRouter({
+			storage,
+			fetch: globalThis.fetch,
+			resolveModel: () => account.models[0],
+		});
 		const direct = await reference.route(
 			new Request("http://gateway/v1/pi/stream", { method: "POST", headers: piHeaders("gateway-token"), body }),
 			"loopback",
@@ -86,6 +91,10 @@ test("Claude pools favor subscriptions, fail over on limits and return to them a
 		expect(response.headers.get("x-credne-account")).toBe(accountKey(tokens.at(-1)!));
 		return tokens;
 	};
+	const expectFailoverDelay = () => {
+		const [limited, fallback] = upstream.calls.slice(-2);
+		expect(fallback.receivedAt - limited.receivedAt).toBeGreaterThanOrEqual(15_000);
+	};
 	try {
 		for (const key of apiKeys) await h.add(key, "claude-api", apiKey(key), [model, "claude-key-only"]);
 		for (const access of subscriptions) await h.add(access, "claude", subscription(access), [model]);
@@ -99,13 +108,15 @@ test("Claude pools favor subscriptions, fail over on limits and return to them a
 			const rotated = [...(await send(pool)), ...(await send(pool))];
 			expect(rotated.sort()).toEqual([...subscriptions].sort());
 			expect(await send(pool, "thread")).toEqual([affine]);
-			// A limit cuts the attempt at the provider's first answer; the pool moves on with the same request.
+			// A limit cuts the attempt at the first answer; the pool waits 15 seconds before trying the next account.
 			limited.add(affine);
 			expect(await send(pool, "thread")).toEqual(subscriptions);
+			expectFailoverDelay();
 			limited.add(subscriptions[1]);
 			const fallback = await send(pool, "thread");
 			expect(fallback).toHaveLength(2);
 			expect(fallback[0]).toBe(subscriptions[1]);
+			expectFailoverDelay();
 			const paid = fallback[1];
 			expect(apiKeys).toContain(paid);
 			expect(await send(pool, "thread")).toEqual([paid]);
@@ -120,7 +131,7 @@ test("Claude pools favor subscriptions, fail over on limits and return to them a
 		await upstream.server.stop(true);
 		setUnpausedProviders([]);
 	}
-}, 30000);
+}, 75_000);
 
 test("a pinned account is never abandoned: OMP retries, and only the final answer is recorded", async () => {
 	let refusals = 1;
@@ -139,6 +150,8 @@ test("a pinned account is never abandoned: OMP retries, and only the final answe
 		const recovered = await h.send(target, piBody("anthropic/claude-test", "pinned"));
 		expect(piText(await piEvents(recovered))).toBe("Done.");
 		expect(upstream.calls.map(callToken)).toEqual(["key-limited", "key-limited"]);
+		const [limited, retry] = upstream.calls;
+		expect(retry.receivedAt - limited.receivedAt).toBeGreaterThanOrEqual(15_000);
 		expect(state().cooldown).toBe(0);
 		// A 429 OMP gives up on benches the account, still without a failover.
 		stop = true;
@@ -272,7 +285,11 @@ test("a subscription request is sent exactly as OMP's own gateway server would s
 		});
 		const storage = await AuthStorage.create(":memory:");
 		await storage.credentials.set("anthropic", credential);
-		const reference = createAuthGatewayRouter({ storage, resolveModel: () => account.models[0] });
+		const reference = createAuthGatewayRouter({
+			storage,
+			fetch: globalThis.fetch,
+			resolveModel: () => account.models[0],
+		});
 		const direct = await reference.route(
 			new Request("http://gateway/v1/pi/stream", { method: "POST", headers: piHeaders("gateway-token"), body }),
 			"loopback",
@@ -313,7 +330,11 @@ test("a subscription that cannot serve never borrows a key from the broker's env
 		// Without the broker's lock, OMP's own gateway server falls through to the environment key.
 		const storage = await AuthStorage.create(":memory:");
 		await storage.credentials.set("anthropic", expired);
-		const reference = createAuthGatewayRouter({ storage, resolveModel: () => account.models[0] });
+		const reference = createAuthGatewayRouter({
+			storage,
+			fetch: globalThis.fetch,
+			resolveModel: () => account.models[0],
+		});
 		await (
 			await reference.route(
 				new Request("http://gateway/v1/pi/stream", { method: "POST", headers: piHeaders("gateway-token"), body }),
@@ -329,6 +350,7 @@ test("a subscription that cannot serve never borrows a key from the broker's env
 		const refused = response.ok ? (await piEvents(response)).at(-1) : await response.json();
 		expect(JSON.stringify(refused)).toMatch(/error/);
 		expect(upstream.calls).toHaveLength(0);
+		expect(publicAccount(account)).toMatchObject({ lastError: { code: "login_required" } });
 	} finally {
 		if (previous === undefined) delete process.env.ANTHROPIC_API_KEY;
 		else process.env.ANTHROPIC_API_KEY = previous;
@@ -405,6 +427,199 @@ test("the global GPT pool returns to ChatGPT before charging a previously used A
 		await upstream.server.stop(true);
 	}
 }, 30000);
+
+const handoffModel = "gpt-5.4";
+const reasoningSourceHeader = "x-credne-reasoning-source";
+const apiReasoning = {
+	type: "reasoning",
+	summary: [{ type: "summary_text", text: "Reasoning summary from ChatGPT." }],
+	encrypted_content: "opaque-encrypted-reasoning-from-chatgpt",
+};
+const encryptedReasoning = { ...apiReasoning, id: "rs_sub_turn" };
+const reasoningTool = {
+	type: "function_call",
+	id: "fc_sub_turn",
+	call_id: "call_sub_turn",
+	name: "read",
+	arguments: '{"path":"test.txt"}',
+	status: "completed",
+};
+
+async function reasoningHandoff(errorCode?: string) {
+	let rejectEncrypted = true;
+	const upstream = fakeUpstream((call) => {
+		if (call.path === "/backend-api/codex/responses")
+			return responsesReply(handoffModel, "Earlier assistant answer.", [encryptedReasoning, reasoningTool]);
+		if (errorCode && rejectEncrypted && call.body.includes(encryptedReasoning.encrypted_content)) {
+			rejectEncrypted = false;
+			return Response.json(
+				{ error: { type: "invalid_request_error", code: errorCode, message: "Invalid input." } },
+				{ status: 400 },
+			);
+		}
+		return responsesReply(handoffModel, "API answer.");
+	});
+	const h = await harness(upstream.origin, (request) =>
+		request.url === "https://chatgpt.com/backend-api/codex/responses" ||
+		request.url === "https://api.openai.com/v1/responses"
+			? upstream.server.fetch(request)
+			: new Response(null, { status: 404 }),
+	);
+	const close = async () => {
+		await h.close();
+		await upstream.server.stop(true);
+	};
+	try {
+		const access = `test.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test" } })).toString("base64url")}.test`;
+		await h.add("chatgpt", "codex", subscription(access), [handoffModel]);
+		await h.add("openai", "openai-api", apiKey("fake-openai-key"), [handoffModel], {
+			baseUrl: "https://api.openai.com",
+		});
+		await h.add("custom", "openai-api", apiKey("fake-custom-key"), [handoffModel], { baseUrl: upstream.origin });
+		const user = { role: "user", content: "Original question.", timestamp: 1 };
+		const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }];
+		const source = await h.send(
+			`a.${accountKey("chatgpt")}`,
+			piBody(handoffModel, "reasoning-handoff", { context: { messages: [user], tools } }),
+		);
+		const message = object((await piEvents(source)).find((event) => event.type === "done")?.message);
+		expect(message).toMatchObject({ provider: "openai-codex", api: "openai-codex-responses", model: handoffModel });
+		expect(upstream.calls.map(callToken)).toEqual([access]);
+		const reasoningSource = source.headers.get(reasoningSourceHeader);
+		expect(reasoningSource).toBe("chatgpt");
+		const marked: Record<string, unknown> = { ...message, credneReasoningSource: reasoningSource };
+		upstream.calls.length = 0;
+		const content = (message.content as unknown[]).map(object);
+		const result = {
+			role: "toolResult",
+			toolCallId: content.find((block) => block.type === "toolCall")?.id,
+			toolName: "read",
+			content: [{ type: "text", text: "The tool result." }],
+			isError: false,
+			timestamp: 3,
+		};
+		const followUp = { role: "user", content: "Follow-up question.", timestamp: 4 };
+		const send = (assistant: Record<string, unknown>, target = "openai", continuation: unknown[] = []) =>
+			h.send(
+				`a.${accountKey(target)}`,
+				piBody(handoffModel, "reasoning-handoff", {
+					context: { messages: [user, assistant, result, followUp, ...continuation], tools },
+				}),
+			);
+		return { calls: upstream.calls, message, marked, content, send, close };
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+test.each(["thinkingSignature", "providerPayload"])(
+	"ChatGPT encrypted reasoning from %s reaches the official API, then recovers without ciphertext",
+	async (storage) => {
+		const h = await reasoningHandoff("invalid_encrypted_content");
+		try {
+			const assistant = { ...h.marked };
+			if (storage === "thinkingSignature") {
+				const thinking = h.content.find((block) => block.type === "thinking");
+				expect(JSON.parse(String(thinking?.thinkingSignature))).toEqual(encryptedReasoning);
+				delete assistant.providerPayload;
+			} else {
+				expect(h.message.providerPayload).toMatchObject({
+					type: "openaiResponsesHistory",
+					provider: "openai-codex",
+					dt: true,
+					items: [encryptedReasoning, expect.anything(), expect.anything()],
+				});
+				// Only the append-only payload carries the blob and summary in this case.
+				assistant.content = h.content.filter((block) => block.type !== "thinking");
+			}
+			const response = await h.send(assistant);
+			expect(response.headers.get(reasoningSourceHeader)).toBeNull();
+			const events = await piEvents(response);
+			expect(piText(events)).toBe("API answer.");
+			expect(h.calls.map(callToken)).toEqual(["fake-openai-key", "fake-openai-key"]);
+			const [attempt, recovered] = h.calls;
+			const first = JSON.parse(attempt.body);
+			expect(first.model).toBe(handoffModel);
+			expect(first.input).toContainEqual(apiReasoning);
+			// The only occurrence is the native reasoning item, not any message text or tool data.
+			expect(attempt.body.split(encryptedReasoning.encrypted_content)).toHaveLength(2);
+			expect(recovered.body).not.toContain(encryptedReasoning.encrypted_content);
+			expect(recovered.body).toContain(encryptedReasoning.summary[0].text);
+			for (const call of h.calls) {
+				expect(call.path).toBe("/v1/responses");
+				const body = JSON.parse(call.body);
+				expect(body.input).toEqual(
+					expect.arrayContaining([
+						expect.objectContaining({ type: "function_call", call_id: reasoningTool.call_id, name: "read" }),
+						expect.objectContaining({
+							type: "function_call_output",
+							call_id: reasoningTool.call_id,
+							output: "The tool result.",
+						}),
+					]),
+				);
+				for (const text of ["Original question.", "Earlier assistant answer.", "Follow-up question."])
+					expect(call.body).toContain(text);
+			}
+
+			const recoveredTurn = object(events.find((event) => event.type === "done")?.message);
+			expect(recoveredTurn.providerPayload).toMatchObject({ encryptedReasoningFloor: true });
+			const next = await h.send(assistant, "openai", [
+				recoveredTurn,
+				{ role: "user", content: "Another question.", timestamp: 6 },
+			]);
+			expect(piText(await piEvents(next))).toBe("API answer.");
+			expect(h.calls.map(callToken)).toEqual(["fake-openai-key", "fake-openai-key", "fake-openai-key"]);
+			expect(h.calls[2].body).not.toContain(encryptedReasoning.encrypted_content);
+		} finally {
+			await h.close();
+		}
+	},
+);
+
+test("ChatGPT encrypted reasoning accepted by the API needs only one request", async () => {
+	const h = await reasoningHandoff();
+	try {
+		const response = await h.send(h.marked);
+		expect(piText(await piEvents(response))).toBe("API answer.");
+		expect(h.calls.map(callToken)).toEqual(["fake-openai-key"]);
+		expect(JSON.parse(h.calls[0].body).input).toContainEqual(apiReasoning);
+	} finally {
+		await h.close();
+	}
+});
+
+test("ChatGPT encrypted reasoning requires a marked same-model turn and a first-party API destination", async () => {
+	const h = await reasoningHandoff("invalid_encrypted_content");
+	try {
+		for (const [assistant, target] of [
+			[h.message, "openai"],
+			[{ ...h.marked, model: "gpt-5.3-codex" }, "openai"],
+			[h.marked, "custom"],
+		] as const) {
+			const response = await h.send(assistant, target);
+			expect(response.headers.get(reasoningSourceHeader)).toBeNull();
+			expect(piText(await piEvents(response))).toBe("API answer.");
+		}
+		expect(h.calls.map(callToken)).toEqual(["fake-openai-key", "fake-openai-key", "fake-custom-key"]);
+		for (const call of h.calls) expect(call.body).not.toContain(encryptedReasoning.encrypted_content);
+	} finally {
+		await h.close();
+	}
+});
+
+test("ChatGPT encrypted reasoning handoff does not retry an unrelated API 400", async () => {
+	const h = await reasoningHandoff("invalid_value");
+	try {
+		const response = await h.send(h.marked);
+		expect((await piEvents(response)).at(-1)).toMatchObject({ type: "error" });
+		expect(h.calls.map(callToken)).toEqual(["fake-openai-key"]);
+		expect(JSON.parse(h.calls[0].body).input).toContainEqual(apiReasoning);
+	} finally {
+		await h.close();
+	}
+});
 
 test("the route refuses what it cannot place and keeps the broker's own credential from the provider", async () => {
 	const upstream = fakeUpstream(() => anthropicReply());

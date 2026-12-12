@@ -645,7 +645,7 @@ pi.on("before_agent_start", async (event, ctx) => {
   //   .closingSections - XML-wrapped sections rendered after cwd, at the end of the prompt
   //   .appendSystemPrompt - text from --append-system-prompt flags
   //   .cwd - working directory
-  //   .contextFiles - AGENTS.md files and other loaded context files
+  //   .contextFiles - AGENTS.md files and other loaded context files (sent as a message, not in the system prompt)
   //   .skills - loaded skills
 
   return {

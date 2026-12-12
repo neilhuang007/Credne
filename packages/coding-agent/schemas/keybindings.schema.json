@@ -301,7 +301,7 @@
     },
     "app.clipboard.pasteImage": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Paste files on macOS, images, or text from clipboard"
+      "description": "Paste clipboard images, text, or file paths from Explorer or Finder"
     },
     "app.sidePanel.toggle": {
       "$ref": "#/$defs/KeybindingValue",

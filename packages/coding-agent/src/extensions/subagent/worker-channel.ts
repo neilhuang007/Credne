@@ -10,7 +10,11 @@ export const workerRequestSchema = Type.Union([
 		key: Type.String({ minLength: 1 }),
 		sharedKey: Type.Optional(Type.String({ minLength: 1 })),
 	}),
-	Type.Object({ type: Type.Literal("cache_ready"), key: Type.String({ minLength: 1 }) }),
+	Type.Object({
+		type: Type.Literal("cache_ready"),
+		key: Type.String({ minLength: 1 }),
+		startedAt: Type.Optional(Type.Integer({ minimum: 0 })),
+	}),
 	Type.Object({
 		type: Type.Literal("send"),
 		to: Type.String({ minLength: 1 }),

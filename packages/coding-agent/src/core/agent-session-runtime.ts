@@ -1,4 +1,5 @@
 import { constants, copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { link, rm } from "node:fs/promises";
 import { basename, join, parse } from "node:path";
 import { pathsEqual, resolvePath } from "../utils/paths.ts";
 import type { AgentSession } from "./agent-session.ts";
@@ -11,8 +12,15 @@ import type {
 } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
-import { assertSessionCwdExists } from "./session-cwd.ts";
-import { SessionManager } from "./session-manager.ts";
+import {
+	availableArchiveImportPath,
+	isArchiveSessionPath,
+	SESSION_ARCHIVE_SUFFIX,
+	stageSessionArchive,
+} from "./session-archive.ts";
+import { assertSessionCwdExists, MissingSessionCwdError } from "./session-cwd.ts";
+import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
+import { pinSessionStorage, type SessionStoragePin, scheduleSessionStorage } from "./session-storage-maintenance.ts";
 
 /**
  * Result returned by runtime creation.
@@ -53,6 +61,9 @@ export class SessionImportFileNotFoundError extends Error {
 	}
 }
 
+/** A compressed import failed before replacing the current runtime. */
+export class CompressedSessionImportError extends Error {}
+
 function extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string {
 	if (typeof content === "string") {
 		return content;
@@ -74,6 +85,8 @@ function extractUserMessageText(content: string | Array<{ type: string; text?: s
 export class AgentSessionRuntime {
 	private rebindSession?: (session: AgentSession) => Promise<void>;
 	private beforeSessionInvalidate?: () => void;
+	private storagePin?: SessionStoragePin;
+	private stopStorageMaintenance?: () => void;
 	private _session: AgentSession;
 	private _services: AgentSessionServices;
 	private readonly createRuntime: CreateAgentSessionRuntimeFactory;
@@ -92,6 +105,7 @@ export class AgentSessionRuntime {
 		this.createRuntime = createRuntime;
 		this._diagnostics = _diagnostics;
 		this._modelFallbackMessage = _modelFallbackMessage;
+		this.bindStorage(pinSessionStorage(_services.agentDir, _session.sessionFile));
 	}
 
 	get services(): AgentSessionServices {
@@ -177,7 +191,14 @@ export class AgentSessionRuntime {
 		this.session.dispose();
 	}
 
-	private apply(result: CreateAgentSessionRuntimeResult): void {
+	private bindStorage(pin: SessionStoragePin | undefined): void {
+		this.storagePin?.release();
+		this.storagePin = pin;
+		if (pin) this.stopStorageMaintenance ??= scheduleSessionStorage(pin.agentDir);
+	}
+
+	private apply(result: CreateAgentSessionRuntimeResult, pin?: SessionStoragePin): void {
+		this.bindStorage(pin ?? pinSessionStorage(result.services.agentDir, result.session.sessionFile));
 		this._session = result.session;
 		this._services = result.services;
 		this._diagnostics = result.diagnostics;
@@ -207,18 +228,25 @@ export class AgentSessionRuntime {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
-		const sessionManager = SessionManager.open(sessionPath, undefined, options?.cwdOverride);
-		assertSessionCwdExists(sessionManager, this.cwd);
-		await this.teardownCurrent("resume", sessionManager.getSessionFile());
-		this.apply(
-			await this.createRuntime({
-				cwd: sessionManager.getCwd(),
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
-				projectTrustContext: options?.projectTrustContextFactory?.(sessionManager.getCwd()),
-			}),
-		);
+		let pin = pinSessionStorage(this.services.agentDir, sessionPath);
+		try {
+			const sessionManager = SessionManager.open(sessionPath, undefined, options?.cwdOverride);
+			assertSessionCwdExists(sessionManager, this.cwd);
+			await this.teardownCurrent("resume", sessionManager.getSessionFile());
+			this.apply(
+				await this.createRuntime({
+					cwd: sessionManager.getCwd(),
+					agentDir: this.services.agentDir,
+					sessionManager,
+					sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
+					projectTrustContext: options?.projectTrustContextFactory?.(sessionManager.getCwd()),
+				}),
+				pin,
+			);
+			pin = undefined;
+		} finally {
+			pin?.release();
+		}
 		await this.finishSessionReplacement(options?.withSession);
 		return { cancelled: false };
 	}
@@ -350,7 +378,7 @@ export class AgentSessionRuntime {
 	}
 
 	/**
-	 * Import a session JSONL file and switch runtime state to the imported session.
+	 * Import a session JSONL or JSONL.ZST file and switch runtime state to the imported session.
 	 *
 	 * @returns `{ cancelled: true }` when cancelled by `session_before_switch`, otherwise `{ cancelled: false }`.
 	 * @throws {SessionImportFileNotFoundError} When the input path does not exist.
@@ -360,6 +388,10 @@ export class AgentSessionRuntime {
 		const resolvedPath = resolvePath(inputPath);
 		if (!existsSync(resolvedPath)) {
 			throw new SessionImportFileNotFoundError(resolvedPath);
+		}
+
+		if (resolvedPath.endsWith(SESSION_ARCHIVE_SUFFIX)) {
+			return this.importCompressedBranch(resolvedPath, { kind: "resume", cwdOverride });
 		}
 
 		const sessionDir = this.session.sessionManager.getSessionDir();
@@ -394,6 +426,73 @@ export class AgentSessionRuntime {
 			if (!sourceAlreadyStored) rmSync(destinationPath, { force: true });
 			throw error;
 		}
+		return this.activateImportedSession(sessionManager, previousSessionFile);
+	}
+
+	/** Import an archive as a fork in a new cwd, keeping the archive as its parent. */
+	async forkFromCompressedJsonl(
+		inputPath: string,
+		cwd: string,
+		projectTrustContextFactory: (cwd: string) => ProjectTrustContext,
+	): Promise<{ cancelled: boolean }> {
+		return this.importCompressedBranch(resolvePath(inputPath), { kind: "fork", cwd, projectTrustContextFactory });
+	}
+
+	private async importCompressedBranch(
+		source: string,
+		target: CompressedImportTarget,
+	): Promise<{ cancelled: boolean }> {
+		const previous = this.session;
+		let publishedFile: string | undefined;
+		let sessionManager: SessionManager;
+		try {
+			try {
+				const dir =
+					previous.sessionManager.getSessionDir() || getDefaultSessionDir(this.cwd, this.services.agentDir);
+				const staged = await stageSessionArchive(source, dir, this.cwd, target);
+				try {
+					if (this.session !== previous) return { cancelled: true };
+					const path = availableArchiveImportPath(dir, staged.stem, previous.sessionFile);
+					const beforeResult = await this.emitBeforeSwitch("resume", path);
+					if (
+						beforeResult.cancelled ||
+						this.session !== previous ||
+						isArchiveSessionPath(path, previous.sessionFile)
+					) {
+						return { cancelled: true };
+					}
+					await link(staged.path, path);
+					publishedFile = path;
+					sessionManager = SessionManager.open(path, dir, staged.cwd);
+				} finally {
+					await staged.cleanup();
+				}
+			} catch (error) {
+				if (error instanceof MissingSessionCwdError) throw error;
+				throw new CompressedSessionImportError(error instanceof Error ? error.message : String(error), {
+					cause: error,
+				});
+			}
+			if (this.session !== previous) return { cancelled: true };
+			return await this.activateImportedSession(sessionManager, previous.sessionFile, {
+				projectTrustContextFactory: target.kind === "fork" ? target.projectTrustContextFactory : undefined,
+				onActivated: () => {
+					publishedFile = undefined;
+				},
+			});
+		} finally {
+			if (publishedFile) await rm(publishedFile, { force: true });
+		}
+	}
+
+	private async activateImportedSession(
+		sessionManager: SessionManager,
+		previousSessionFile: string | undefined,
+		options?: {
+			projectTrustContextFactory?: (cwd: string) => ProjectTrustContext;
+			onActivated: () => void;
+		},
+	): Promise<{ cancelled: boolean }> {
 		await this.teardownCurrent("resume", sessionManager.getSessionFile());
 		this.apply(
 			await this.createRuntime({
@@ -401,8 +500,12 @@ export class AgentSessionRuntime {
 				agentDir: this.services.agentDir,
 				sessionManager,
 				sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
+				...(options?.projectTrustContextFactory && {
+					projectTrustContext: options.projectTrustContextFactory(sessionManager.getCwd()),
+				}),
 			}),
 		);
+		options?.onActivated();
 		await this.finishSessionReplacement();
 		return { cancelled: false };
 	}
@@ -420,9 +523,16 @@ export class AgentSessionRuntime {
 		});
 		this.beforeSessionInvalidate?.();
 		this.session.dispose();
+		this.stopStorageMaintenance?.();
+		this.storagePin?.release();
+		this.storagePin = undefined;
 		await this.services.modelRuntime.settleCredentialWrites();
 	}
 }
+
+type CompressedImportTarget =
+	| { kind: "resume"; cwdOverride?: string }
+	| { kind: "fork"; cwd: string; projectTrustContextFactory: (cwd: string) => ProjectTrustContext };
 
 /**
  * Create the initial runtime from a runtime factory and initial session target.
@@ -440,14 +550,19 @@ export async function createAgentSessionRuntime(
 	},
 ): Promise<AgentSessionRuntime> {
 	assertSessionCwdExists(options.sessionManager, options.cwd);
-	const result = await createRuntime(options);
-	return new AgentSessionRuntime(
-		result.session,
-		result.services,
-		createRuntime,
-		result.diagnostics,
-		result.modelFallbackMessage,
-	);
+	const startupPin = pinSessionStorage(options.agentDir, options.sessionManager.getSessionFile());
+	try {
+		const result = await createRuntime(options);
+		return new AgentSessionRuntime(
+			result.session,
+			result.services,
+			createRuntime,
+			result.diagnostics,
+			result.modelFallbackMessage,
+		);
+	} finally {
+		startupPin?.release();
+	}
 }
 
 export {

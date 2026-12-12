@@ -1,3 +1,5 @@
+// Object attempts: activation, failure, cleanup, table migrations, and call handling.
+
 import { createHook } from "node:async_hooks";
 import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -886,6 +888,10 @@ describe("eager migrations at activation (slice 6a §9)", () => {
 		});
 		expect(errors).toMatchObject([{ kind: "activation_failed", failure: { kind: "broken" } }]);
 		expect(store.table(TABLE)).toMatchObject({ version: 2, state: "migrating" });
+		const storedNotes = () => store.read((db) => db.all(`SELECT at, note FROM "${TABLE}" ORDER BY id`), context);
+		expect(await storedNotes()).toEqual(
+			Array.from({ length: 250 }, (_, at) => ({ at, note: at < 100 ? `#${at}` : null })),
+		);
 		crash = false;
 		patched.length = 0;
 		held.retry();
@@ -893,6 +899,7 @@ describe("eager migrations at activation (slice 6a §9)", () => {
 		expect(patched).toHaveLength(150);
 		expect(patched[0]).toBe("e100");
 		expect(store.table(TABLE)).toMatchObject({ version: 2, state: "ready" });
+		expect(await storedNotes()).toEqual(Array.from({ length: 250 }, (_, at) => ({ at, note: `#${at}` })));
 		held.release();
 		await host.close(context);
 		await store.close(context);

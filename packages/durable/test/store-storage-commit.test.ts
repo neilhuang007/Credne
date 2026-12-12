@@ -121,7 +121,10 @@ const macrotask = (): Promise<void> => new Promise((resolve) => setTimeout(resol
 
 /** The store's outbox commits, by seq. */
 async function outboxSeqs(store: ChordStore): Promise<number[]> {
-	const rows = await store.read((executor) => executor.all<{ seq: number }>("SELECT seq FROM chord_outbox"), context);
+	const rows = await store.read(
+		(executor) => executor.all<{ seq: number }>("SELECT seq FROM chord_outbox ORDER BY seq"),
+		context,
+	);
 	return rows.map((row) => row.seq);
 }
 
@@ -148,7 +151,7 @@ describe("one transaction per call", () => {
 			expect((await storage.entry(id, context))?.commitSeq).toBe(last + 1 + index);
 		}
 		const outbox = await store.read(
-			(executor) => executor.all<{ seq: number }>("SELECT seq FROM chord_outbox WHERE seq > ?", last),
+			(executor) => executor.all<{ seq: number }>("SELECT seq FROM chord_outbox WHERE seq > ? ORDER BY seq", last),
 			context,
 		);
 		expect(outbox.map((row) => row.seq)).toEqual([last + 1, last + 2, last + 3]);
@@ -591,7 +594,7 @@ describe("failures: a rollback rejects, an unknown outcome stops the store", () 
 });
 
 describe("durability", () => {
-	it("keeps every batch of a stored call across a crash: reopened, the seqs, rows, documents and ids are there", async () => {
+	it("makes every stored batch visible from a second connection before the writer closes", async () => {
 		const path = await storePath();
 		const { store, storage } = await counted(path);
 		const entry = await storage.mintId<EntryId>();
@@ -614,12 +617,12 @@ describe("durability", () => {
 			context,
 		);
 		const minted = await storage.mintId<EntryId>();
-		// A crash: the store is never closed; another process opens the file.
+		// Keep the writer open: its close must not be what makes the data durable.
 		const { store: other, storage: reopened } = await reopen(path);
 		expect((await reopened.entry(entry, context))?.commitSeq).toBe(seqs[0]);
 		expect((await reopened.document(document, seqs[1]!, context))?.value).toEqual({ n: 1 });
 		expect((await reopened.document(document, "current", context))?.value).toEqual({ n: 2 });
-		expect(await reopened.mintId<EntryId>()).toBeGreaterThan(document);
+		expect(await reopened.mintId<EntryId>()).toBe(minted);
 		expect(await commitWrites(reopened, [entryWrite(minted)], context)).toBe(seqs[2]! + 1);
 		await other.close(context);
 		await store.close(context);
@@ -741,9 +744,14 @@ describe("other users of the store", () => {
 			});
 		await macrotask();
 		expect(settled).toBe(false);
-		await parts.return?.();
+		const puts = [];
+		for await (const part of parts) {
+			if (part.kind === "put" && part.table === "harness:entries") puts.push(part.row);
+		}
+		expect(puts).toEqual([]);
 		expect(await series).toEqual({ stored: 1 });
 		expect(store.lastSeq).toBe(last + 1);
+		expect((await storage.entry(entry, context))?.commitSeq).toBe(last + 1);
 		await store.close(context);
 	});
 });

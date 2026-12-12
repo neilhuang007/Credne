@@ -1,4 +1,4 @@
-import type { ExtensionCommandContext } from "../../core/extensions/types.ts";
+import type { ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import type {
 	BrokerAccount,
@@ -258,12 +258,24 @@ async function addApiKeyAccount(
 	return account;
 }
 
+/** Renew only the named subscription, using the same consent and callback flow as enrollment. */
+export async function renewAccount(
+	client: BrokerClient,
+	ctx: ExtensionContext,
+	account: BrokerAccount,
+): Promise<boolean> {
+	const way = { provider: account.provider, title: account.email ?? account.label ?? account.provider };
+	const renewed = await signInAccount(client, ctx, way, account.key);
+	return renewed?.key === account.key;
+}
+
 async function signInAccount(
 	client: BrokerClient,
-	ctx: ExtensionCommandContext,
-	way: AddWay,
+	ctx: ExtensionContext,
+	way: Pick<AddWay, "provider" | "title">,
+	accountKey?: string,
 ): Promise<BrokerAccount | undefined> {
-	const started = await client.startLogin(way.provider);
+	const started = await client.startLogin(way.provider, accountKey);
 	const login = started.type === "acknowledge-risk" ? await acknowledgeLoginRisk(client, ctx, started) : started;
 	if (!login) return undefined;
 	openBrowser(login.url);
@@ -277,7 +289,7 @@ async function signInAccount(
 
 async function acknowledgeLoginRisk(
 	client: BrokerClient,
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	login: Extract<BrokerLogin, { type: "acknowledge-risk" }>,
 ): Promise<BrokerLoginAuthorization | undefined> {
 	try {
@@ -298,7 +310,7 @@ const LOGIN_POLL_MS = 1_000;
 
 async function waitForLogin(
 	client: BrokerClient,
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	login: BrokerLoginAuthorization,
 	title: string,
 ): Promise<BrokerAccount | undefined> {

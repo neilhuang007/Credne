@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { isCacheWarmReplay } from "../../core/cache-warmer.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { OMP_NATIVE_API } from "../accounts/omp-native.ts";
 import { brokerPromptCacheKind } from "../accounts/provider.ts";
@@ -30,27 +31,42 @@ interface CachePrefix {
  */
 export function registerWorkerCache(pi: ExtensionAPI, requestParent?: RequestParent): void {
 	if (!process.env.PI_SUBAGENT_WORKER_ID) return;
-	let prefix: CachePrefix | undefined;
-	let isReady = false;
+	let instructions: string | undefined;
+	pi.on("before_agent_start", ({ systemPromptOptions: { customPrompt } }) => {
+		const protocol = customPrompt?.match(/^(?:[\s\S]*?\n)?# Agent Teammate Communication\r?\n[\s\S]*?(?=\n#{1,6} )/);
+		instructions = protocol?.[0].trimEnd() ?? customPrompt;
+	});
+	let admitted: CacheIdentity | undefined;
+	let pending: (CachePrefix & { startedAt: number }) | undefined;
 	const resetPrefix = () => {
-		prefix = undefined;
-		isReady = false;
+		admitted = undefined;
+		pending = undefined;
 	};
 	pi.on("model_select", resetPrefix);
 	pi.on("thinking_level_select", resetPrefix);
 	pi.on("before_provider_request", async (event, ctx) => {
 		// Provider payloads are a wire boundary: each adapter owns its request shape.
-		const next = preparePayload(event.payload, ctx, isReady ? prefix?.identity : undefined);
-		if (!next) return;
-		prefix = { identity: next.identity, readiness: next.readiness };
-		if (!isReady) await requestParent?.({ type: "cache_wait", ...prefix.identity }, undefined);
+		const next = preparePayload(event.payload, ctx, instructions, admitted);
+		if (isCacheWarmReplay()) return next?.payload;
+		if (!next) {
+			resetPrefix();
+			return;
+		}
+		if (!admitted) await requestParent?.({ type: "cache_wait", ...next.identity }, undefined);
+		pending =
+			!admitted || admitted.sharedKey === next.identity.sharedKey
+				? { identity: next.identity, readiness: next.readiness, startedAt: Date.now() }
+				: undefined;
 		return next.payload;
 	});
 	pi.on("provider_stream_event", async (event, ctx) => {
-		if (!prefix || isReady || event.provider !== ctx.model?.provider || event.model !== ctx.model.id) return;
-		if (!isPrefixReadable(event.api, prefix.readiness, event.data)) return;
-		isReady = true;
-		await requestParent?.({ type: "cache_ready", key: prefix.identity.key }, undefined);
+		if (!pending || isCacheWarmReplay() || event.provider !== ctx.model?.provider || event.model !== ctx.model.id)
+			return;
+		if (!isPrefixReadable(event.api, pending.readiness, event.data)) return;
+		const { identity, startedAt } = pending;
+		pending = undefined;
+		admitted ??= identity;
+		await requestParent?.({ type: "cache_ready", key: admitted.key, startedAt }, undefined);
 	});
 }
 
@@ -72,7 +88,7 @@ const prefixFields = {
 	output_config: Type.Optional(Type.Unknown()),
 	reasoning: Type.Optional(Type.Unknown()),
 	tool_choice: Type.Optional(Type.Unknown()),
-	betas: Type.Optional(Type.Unknown()),
+	betas: Type.Optional(Type.Array(Type.String())),
 	cache_control: Type.Optional(Type.Unknown()),
 };
 
@@ -117,7 +133,8 @@ type WireMessage = Static<typeof messageSchema>;
 function preparePayload(
 	payload: unknown,
 	ctx: ExtensionContext,
-	identity: CacheIdentity | undefined,
+	instructions: string | undefined,
+	admitted: CacheIdentity | undefined,
 ): (CachePrefix & { payload: unknown }) | undefined {
 	if (ctx.model?.api === OMP_NATIVE_API) {
 		if (!Value.Check(ompPayloadSchema, payload) || payload.options.cacheRetention === "none") return undefined;
@@ -126,25 +143,30 @@ function preparePayload(
 		const { context, options } = payload;
 		if (kind === "anthropic" && options.cacheRetention === undefined && process.env.PI_CACHE_RETENTION === "none")
 			return undefined;
-		const prefix =
-			identity ??
-			identifyPrefix(
-				{
-					model: payload.modelId,
-					tools: kind === "anthropic" ? [context.tools, context.inactiveTools] : context.tools,
-					reasoning: options.reasoning,
-					tool_choice: options.toolChoice,
-				},
-				context.systemPrompt,
-				context.messages,
-				ctx,
-			);
+		const system = context.systemPrompt;
+		const prefix = identifyPrefix(
+			{
+				model: payload.modelId,
+				tools: kind === "anthropic" ? [context.tools, context.inactiveTools] : context.tools,
+				reasoning: options.reasoning,
+				tool_choice: options.toolChoice,
+			},
+			system,
+			context.messages,
+			ctx,
+			kind === "anthropic" ? brokerClaudeHead(system) : openAIHead(system, context.messages, instructions),
+			admitted,
+		);
 		if (kind === "anthropic") {
 			// OMP marks its request head, not the block before the task. Don't gate a reference it cannot warm.
 			return {
 				identity: { key: prefix.sharedKey, sharedKey: prefix.sharedKey },
 				readiness: "response-start",
-				payload: { ...payload, cacheAffinity: "anthropic-shared-prefix", cacheAffinityKey: routingKey(prefix) },
+				payload: {
+					...payload,
+					cacheAffinity: "anthropic-shared-prefix",
+					cacheAffinityKey: routingKey(admitted ?? prefix),
+				},
 			};
 		}
 		return {
@@ -153,33 +175,47 @@ function preparePayload(
 			payload: {
 				...payload,
 				cacheAffinity: "shared-prefix",
-				options: { ...options, promptCacheKey: routingKey(prefix) },
+				options: { ...options, promptCacheKey: routingKey(admitted ?? prefix) },
 			},
 		};
 	}
 	if (Value.Check(anthropicPayloadSchema, payload)) {
-		const marked = markConversationEnd(payload);
+		const marked = markConversationEnd(payload, instructions);
 		if (!marked) return undefined;
 		return {
-			payload: marked,
-			identity: identity ?? identifyPrefix(marked, marked.system, marked.messages, ctx),
+			payload: marked.payload,
+			identity: identifyPrefix(payload, payload.system, payload.messages, ctx, marked.head, admitted),
 			readiness: "response-start",
 		};
 	}
 	if (Value.Check(responsesPayloadSchema, payload)) {
-		const prefix = identity ?? identifyPrefix(payload, payload.instructions, payload.input, ctx);
+		const prefix = identifyPrefix(
+			payload,
+			payload.instructions,
+			payload.input,
+			ctx,
+			openAIHead(payload.instructions, payload.input, instructions),
+			admitted,
+		);
 		return {
 			identity: prefix,
 			readiness: "response-end",
-			payload: { ...payload, prompt_cache_key: routingKey(prefix) },
+			payload: { ...payload, prompt_cache_key: routingKey(admitted ?? prefix) },
 		};
 	}
 	if (Value.Check(chatPayloadSchema, payload)) {
-		const prefix = identity ?? identifyPrefix(payload, undefined, payload.messages, ctx);
+		const prefix = identifyPrefix(
+			payload,
+			undefined,
+			payload.messages,
+			ctx,
+			openAIHead(undefined, payload.messages, instructions),
+			admitted,
+		);
 		return {
 			identity: prefix,
 			readiness: "response-end",
-			payload: { ...payload, prompt_cache_key: routingKey(prefix) },
+			payload: { ...payload, prompt_cache_key: routingKey(admitted ?? prefix) },
 		};
 	}
 	return undefined;
@@ -189,19 +225,52 @@ function routingKey(identity: CacheIdentity): string {
 	return `subagent-${identity.sharedKey.slice(0, 48)}`;
 }
 
+interface SharedHead {
+	system: unknown;
+	preamble?: WireMessage[];
+}
+
+function brokerClaudeHead(system?: string[]): SharedHead | undefined {
+	if (!system) return undefined;
+	const suffix = system.findIndex((block) => block.startsWith("<project-context>") || block.startsWith("<memories>"));
+	return suffix > 0 ? { system: system.slice(0, suffix) } : undefined;
+}
+
+function openAIHead(
+	system: string | string[] | undefined,
+	messages: WireMessage[],
+	instructions?: string,
+): SharedHead | undefined {
+	if (!instructions) return undefined;
+	if (typeof system === "string" && system.startsWith(instructions)) return { system: instructions };
+	if (Array.isArray(system) && system[0]?.startsWith(instructions)) return { system: [instructions] };
+	const first = messages[0];
+	if (
+		(first?.role === "developer" || first?.role === "system") &&
+		typeof first.content === "string" &&
+		first.content.startsWith(instructions)
+	) {
+		return { system, preamble: [{ ...first, content: instructions }] };
+	}
+	return undefined;
+}
+
 function identifyPrefix(
 	payload: Omit<PrefixFields, "input" | "prompt_cache_key">,
 	system: unknown,
 	messages: WireMessage[],
 	ctx: ExtensionContext,
+	head: SharedHead | undefined,
+	admitted: CacheIdentity | undefined,
 ): CacheIdentity {
 	const firstUser = messages.findIndex((message) => message.role === "user");
 	const content = messages[firstUser]?.content;
 	const conversation = typeof content === "string" ? undefined : content?.[0]?.text;
+	const preamble = messages.slice(0, Math.max(0, firstUser));
 	const sharedKey = createHash("sha256")
 		.update(
 			JSON.stringify([
-				ctx.cwd,
+				head ? undefined : ctx.cwd,
 				ctx.model?.provider,
 				ctx.model?.api,
 				ctx.model?.baseUrl,
@@ -209,8 +278,8 @@ function identifyPrefix(
 				payload.model,
 				ctx.thinkingLevel,
 				payload.tools,
-				system,
-				messages.slice(0, Math.max(0, firstUser)),
+				head ? head.system : system,
+				head?.preamble ?? preamble,
 				payload.thinking,
 				payload.output_config,
 				payload.reasoning,
@@ -219,19 +288,27 @@ function identifyPrefix(
 			]),
 		)
 		.digest("hex");
+	if (admitted?.sharedKey === sharedKey) return admitted;
 	const key = createHash("sha256")
-		.update(JSON.stringify([sharedKey, conversation?.startsWith(PARENT_CONVERSATION_TAG) ? conversation : undefined]))
+		.update(
+			JSON.stringify([
+				sharedKey,
+				head ? [system, preamble] : undefined,
+				conversation?.startsWith(PARENT_CONVERSATION_TAG) ? conversation : undefined,
+			]),
+		)
 		.digest("hex");
 	return { key, sharedKey };
 }
 
-/** Keeps the system, reference and growing tail within four slots, including automatic caching. */
-function markConversationEnd(payload: AnthropicPayload): AnthropicPayload | undefined {
-	const marker = payload.system.at(-1)?.cache_control;
-	if (marker === undefined) return undefined;
-	const system = payload.system.map((block, index) =>
-		index === payload.system.length - 1 ? block : withoutMarker(block),
-	);
+/** Preserves the full system, reference and tail; spend spare slots on the common instructions and tools. */
+function markConversationEnd(
+	payload: AnthropicPayload,
+	instructions?: string,
+): { payload: AnthropicPayload; head?: SharedHead } | undefined {
+	const last = payload.system.at(-1);
+	if (!last || last.cache_control === undefined) return undefined;
+	const marker = last.cache_control;
 	const firstUser = payload.messages.findIndex((message) => message.role === "user");
 	const firstContent = payload.messages[firstUser]?.content;
 	const reference =
@@ -241,13 +318,24 @@ function markConversationEnd(payload: AnthropicPayload): AnthropicPayload | unde
 	const tail = payload.messages
 		.flatMap((message) => (typeof message.content === "string" ? [] : (message.content ?? [])))
 		.findLast((block) => block.cache_control !== undefined);
-	// The tool-only checkpoint can hit after a system change. Give it the remaining slot, if any.
-	const used =
+	let used =
 		1 +
 		Number(reference !== undefined) +
 		Number(tail !== undefined && tail !== reference) +
 		Number(payload.cache_control !== undefined);
-	const toolCheckpoint = used < 4 ? payload.tools?.findLast((tool) => tool.cache_control !== undefined) : undefined;
+	const system = payload.system.slice(0, -1).map(withoutMarker);
+	let head: SharedHead | undefined;
+	if (used < 4 && instructions && last.text?.startsWith(instructions) && last.text.length > instructions.length) {
+		system.push({ ...last, text: instructions });
+		head = { system: [...system] };
+		system.push({ ...last, text: last.text.slice(instructions.length) });
+		used++;
+	} else {
+		system.push(last);
+	}
+	const toolBudget = head && payload.betas?.some((beta) => beta.startsWith("message-threads-")) ? 3 : 4;
+	const toolCheckpoint =
+		used < toolBudget ? payload.tools?.findLast((tool) => tool.cache_control !== undefined) : undefined;
 	const tools = payload.tools?.map((tool) => (tool === toolCheckpoint ? tool : withoutMarker(tool)));
 	const messages = payload.messages.map((message) => {
 		if (typeof message.content === "string" || !message.content) return message;
@@ -259,7 +347,7 @@ function markConversationEnd(payload: AnthropicPayload): AnthropicPayload | unde
 			}),
 		};
 	});
-	return { ...payload, system, ...(tools ? { tools } : {}), messages };
+	return { payload: { ...payload, system, ...(tools ? { tools } : {}), messages }, head };
 }
 
 function withoutMarker<T extends { cache_control?: unknown }>(block: T): Omit<T, "cache_control"> {

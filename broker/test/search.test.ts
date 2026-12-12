@@ -158,16 +158,18 @@ test("search refuses API keys and pool routes, and a usage limit benches the acc
 		const limited = await search(h, "claude-plan", searchBody("claude-opus-5-5", "q"));
 		expect(limited.status).toBe(429);
 		expect(plan.cooldown).toBeGreaterThan(Date.now());
-		// The swap and then the session model were tried, as in OMP.
+		// The swap model's 429 delays the fallback to the session model.
 		expect(upstream.calls.map((call) => JSON.parse(call.body).model)).toEqual([
 			"claude-haiku-4-5",
 			"claude-opus-5-5",
 		]);
+		const [swap, fallback] = upstream.calls;
+		expect(fallback.receivedAt - swap.receivedAt).toBeGreaterThanOrEqual(15_000);
 	} finally {
 		await h.close();
 		await upstream.server.stop(true);
 	}
-});
+}, 25_000);
 
 test("results outside the query's site: scope are removed, as OMP's search pipeline does", async () => {
 	const answer = (sources: { url: string; title: string }[]) =>

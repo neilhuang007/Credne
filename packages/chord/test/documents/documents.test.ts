@@ -1,3 +1,5 @@
+// Document lifecycle and the telemetry reported by commits and cancellations.
+
 import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { describe, expect, it, vi } from "vitest";
 import { type Context, BACKGROUND_CONTEXT as context, withCancel, withTelemetry } from "../../src/context/index.ts";
@@ -214,6 +216,7 @@ describe("commits in telemetry (slice 9)", () => {
 		const Keeper = local("app.keeper", { version: 1, params: {}, members: { touch: method() } });
 		const telemetry = new InMemoryTelemetryContext();
 		let write: ((fn: (tx: Tx, rows: TableOf<typeof Rows>) => void, ctx: Context) => Promise<void>) | undefined;
+		const store = await memoryStore();
 		const { host } = await loaded(
 			(h) =>
 				h.serve(Keeper, (_, self) => {
@@ -221,24 +224,27 @@ describe("commits in telemetry (slice 9)", () => {
 					write = (fn, ctx) => self.tx((tx) => fn(tx, rows), ctx);
 					return { touch: async () => null };
 				}),
-			{ telemetry, store: await memoryStore() },
+			{ telemetry, store },
 		);
 		await telemetry.startSpan({ name: "work" }, async (span) => {
 			const traced = withTelemetry(span, context);
 			await write!((tx, rows) => {
-				for (const id of [1, 2, 3]) tx.put(rows, { id, text: "a" });
+				for (const id of [1, 2, 3]) tx.put(rows, { id, text: id === 3 ? "c" : "a" });
 			}, traced);
 			await write!((tx, rows) => {
 				tx.updateWhere(rows, (row) => eq(row.text, "a"), { text: "b" });
 				tx.delete(rows, { id: 9 });
 			}, traced);
+			await write!((tx, rows) => tx.delete(rows, { id: 3 }), traced);
 		});
 		const work = telemetry.getSpans().find(({ name }) => name === "work");
 		expect(work!.events.map(({ attributes }) => [attributes.documents, attributes.ops, attributes.rows])).toEqual([
 			[0, 0, 3],
-			[0, 0, 3],
+			[0, 0, 2],
+			[0, 0, 1],
 		]);
 		await host.close(context);
+		await store.close(context);
 	});
 
 	it("times nothing when nothing records", async () => {

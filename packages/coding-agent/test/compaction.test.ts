@@ -3,7 +3,8 @@ import type { AssistantMessage, Usage } from "@earendil-works/pi-ai/compat";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { tryModel } from "../src/core/compaction/block-condenser.ts";
 import {
 	type CompactionSettings,
 	calculateContextTokens,
@@ -189,6 +190,49 @@ function extractText(messages: AgentMessage[]): string {
 // ============================================================================
 // Unit tests
 // ============================================================================
+
+describe("Compaction request retry", () => {
+	it.each([
+		["429 Too Many Requests: upstream is throttled", 15_000],
+		["429 Too Many Requests; retry-after-ms=25000", 25_000],
+		["503 Service Unavailable", 5_000],
+	])("waits before retrying %s", async (errorMessage, delayMs) => {
+		vi.useFakeTimers();
+		try {
+			const complete = vi
+				.fn<() => Promise<AssistantMessage>>()
+				.mockResolvedValueOnce({ ...createAssistantMessage(""), stopReason: "error", errorMessage })
+				.mockResolvedValueOnce(createAssistantMessage("recovered"));
+			const pending = tryModel("Summarize", "Earlier work", complete, undefined);
+
+			await vi.advanceTimersByTimeAsync(delayMs - 1);
+			expect(complete).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1);
+			await expect(pending).resolves.toEqual({ ok: true, text: "recovered" });
+			expect(complete).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps the first failure if its retry delay would overflow the timer", async () => {
+		vi.useFakeTimers();
+		try {
+			const errorMessage = "429 Too Many Requests; retry-after-ms=2147483648";
+			const complete = vi
+				.fn<() => Promise<AssistantMessage>>()
+				.mockResolvedValue({ ...createAssistantMessage(""), stopReason: "error", errorMessage });
+			const pending = tryModel("Summarize", "Earlier work", complete, undefined);
+
+			await vi.advanceTimersByTimeAsync(0);
+			expect(vi.getTimerCount()).toBe(0);
+			await expect(pending).resolves.toEqual({ ok: false, reason: errorMessage });
+			expect(complete).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
 
 describe("Token calculation", () => {
 	it("should calculate total context tokens from usage", () => {

@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, normalizeContext, type RetryPolicy, uuidv7 } from "@earendil-works/pi-ai";
-import type { Api, Model, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai/compat";
+import type { Api, AssistantMessage, Model, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai/compat";
 import { VERSION } from "../config.ts";
 import { getPiUserAgent } from "../utils/pi-user-agent.ts";
 import { writeZipArchive } from "../utils/zip.ts";
@@ -324,11 +324,12 @@ interface GenerateBugReportSummaryOptions {
 	streamFn?: StreamFn;
 	retry?: RetryPolicy;
 	sessionId?: string;
+	onResponse?: (response: AssistantMessage) => void;
 }
 
 /** Ask the session model for a report when the user does not share the transcript. */
 export async function generateBugReportSummary(options: GenerateBugReportSummaryOptions): Promise<string> {
-	const { model } = options;
+	const { model, onResponse, streamFn } = options;
 	const contextWindow = model.contextWindow > 0 ? model.contextWindow : 128_000;
 	const messages = selectMessages(options.messages, Math.floor(contextWindow * 0.6));
 	const hint = options.hint?.trim();
@@ -353,6 +354,15 @@ export async function generateBugReportSummary(options: GenerateBugReportSummary
 			? { reasoning: options.thinkingLevel }
 			: {}),
 	};
+	// Observe every settled attempt before the retry loop can discard its response.
+	const meteredStream: StreamFn | undefined =
+		onResponse && streamFn
+			? async (...args) => {
+					const stream = await streamFn(...args);
+					onResponse(await stream.result());
+					return stream;
+				}
+			: undefined;
 	const response = await completeSummarization(
 		model,
 		normalizeContext({
@@ -360,9 +370,10 @@ export async function generateBugReportSummary(options: GenerateBugReportSummary
 			messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
 		}),
 		requestOptions,
-		options.streamFn,
+		meteredStream ?? streamFn,
 		options.retry,
 	);
+	if (!meteredStream) onResponse?.(response);
 	if (response.stopReason === "aborted") throw new Error("Bug report summary was cancelled");
 	const failure = getSummarizationFailure(response, "Bug report summary");
 	if (failure) throw new Error(failure);

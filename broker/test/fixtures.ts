@@ -10,6 +10,7 @@ import { Gateway } from "../src/gateway.ts";
 import { object } from "../src/wire.ts";
 
 export interface UpstreamCall {
+	receivedAt: number;
 	path: string;
 	headers: Headers;
 	/** The request body as text; gzip is undone, as a provider would. */
@@ -72,29 +73,44 @@ export function anthropicReply(text = "Done.", tool?: { id: string; name: string
 	});
 }
 
-/** An OpenAI Responses stream that says `text`. */
-export function responsesReply(model: string, text = "Done"): Response {
+/** An OpenAI Responses stream with optional reasoning or tool output before `text`. */
+export function responsesReply(model: string, text = "Done", preceding: Record<string, unknown>[] = []): Response {
 	const part = { type: "output_text", text, annotations: [] };
 	const item = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [part] };
+	const outputIndex = preceding.length;
 	const frames = [
 		{ type: "response.created", response: { id: "resp_1", model, status: "in_progress", output: [] } },
-		{ type: "response.output_item.added", output_index: 0, item: { ...item, content: [], status: "in_progress" } },
+		...preceding.flatMap((native, index) => [
+			{ type: "response.output_item.added", output_index: index, item: native },
+			{ type: "response.output_item.done", output_index: index, item: native },
+		]),
+		{
+			type: "response.output_item.added",
+			output_index: outputIndex,
+			item: { ...item, content: [], status: "in_progress" },
+		},
 		{
 			type: "response.content_part.added",
-			output_index: 0,
+			output_index: outputIndex,
 			content_index: 0,
 			item_id: item.id,
 			part: { ...part, text: "" },
 		},
-		{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: text },
-		{ type: "response.output_item.done", output_index: 0, item },
+		{
+			type: "response.output_text.delta",
+			output_index: outputIndex,
+			content_index: 0,
+			item_id: item.id,
+			delta: text,
+		},
+		{ type: "response.output_item.done", output_index: outputIndex, item },
 		{
 			type: "response.completed",
 			response: {
 				id: "resp_1",
 				model,
 				status: "completed",
-				output: [item],
+				output: [...preceding, item],
 				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
 			},
 		},
@@ -119,6 +135,7 @@ export function fakeUpstream(respond: (call: UpstreamCall) => Response | Promise
 			const bytes = new Uint8Array(await request.arrayBuffer());
 			const raw = request.headers.get("content-encoding") === "gzip" ? Bun.gunzipSync(bytes) : bytes;
 			const call: UpstreamCall = {
+				receivedAt: performance.now(),
 				path: new URL(request.url).pathname,
 				headers: request.headers,
 				body: new TextDecoder().decode(raw),

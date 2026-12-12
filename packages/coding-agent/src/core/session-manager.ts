@@ -1,3 +1,4 @@
+import { inflateSync, constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
 	type AgentMessage,
 	type AgentSystemMessage,
@@ -32,6 +33,7 @@ import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { createZstdFrameValidator } from "../utils/zstd-frame.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -247,6 +249,8 @@ export interface SessionInfo {
 	messageCount: number;
 	firstMessage: string;
 	allMessagesText: string;
+	/** Progress-only row with a partial count, search text, and file-based activity time. */
+	isPreview?: true;
 }
 
 export type ReadonlySessionManager = Pick<
@@ -364,14 +368,13 @@ export function migrateSessionEntries(entries: FileEntry[]): void {
 export function parseSessionEntries(content: string): FileEntry[] {
 	const entries: FileEntry[] = [];
 	const lines = content.trim().split("\n");
+	const reportBudget = { remaining: EAGER_WORKER_REPORT_BYTES };
 
 	for (const line of lines) {
-		if (!line.trim()) continue;
-		try {
-			const entry = JSON.parse(line) as FileEntry;
+		const entry = parseSessionEntryLine(line);
+		if (entry) {
+			unpackWorkerReportDetails(entry, reportBudget);
 			entries.push(entry);
-		} catch {
-			// Skip malformed lines
 		}
 	}
 
@@ -492,23 +495,17 @@ export function buildContextEntries(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionEntry[] {
-	const path = buildSessionPath(entries, leafId, byId);
-	let compaction: CompactionEntry | null = null;
+	return contextEntriesFromPath(buildSessionPath(entries, leafId, byId));
+}
 
-	for (const entry of path) {
-		if (entry.type === "compaction") {
-			compaction = entry;
-		}
-	}
+function contextEntriesFromPath(path: SessionEntry[]): SessionEntry[] {
+	const compaction = path.findLast((entry) => entry.type === "compaction");
 
 	if (!compaction) {
 		return path;
 	}
 
-	const compactionIdx = path.findIndex((entry) => entry.id === compaction.id);
-	if (compactionIdx < 0) {
-		return path;
-	}
+	const compactionIdx = path.lastIndexOf(compaction);
 
 	const contextEntries: SessionEntry[] = [compaction];
 	let foundFirstKept = false;
@@ -560,9 +557,12 @@ export function buildSessionProjection(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionProjection {
-	const path = buildSessionPath(entries, leafId, byId);
+	return projectSessionPath(buildSessionPath(entries, leafId, byId));
+}
+
+function projectSessionPath(path: SessionEntry[]): SessionProjection {
 	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = buildContextEntries(entries, leafId, byId);
+	const contextEntries = contextEntriesFromPath(path);
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
@@ -616,6 +616,118 @@ export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultA
 	return sessionDir;
 }
 
+// Keep report metadata self-contained in the entry so a copied branch needs no private worker files.
+const WORKER_REPORT_CODEC = "zstd-base64-v1";
+const WORKER_REPORT_COMPRESSION = {
+	params: { [zlibConstants.ZSTD_c_compressionLevel]: 3, [zlibConstants.ZSTD_c_checksumFlag]: 1 },
+};
+const EAGER_WORKER_REPORT_BYTES = 64 * 1024 * 1024;
+const MIN_WORKER_REPORT_BYTES = 8 * 1024;
+const MAX_WORKER_REPORT_WINDOW_LOG = 24;
+const MAX_WORKER_REPORT_BYTES = 2 ** MAX_WORKER_REPORT_WINDOW_LOG;
+const workerReportNotices: ReadonlySet<string> = new Set(["subagent-result", "planning-result"]);
+const workerReportTools: ReadonlySet<string> = new Set(["subagent", "assign_task", "assign_tasks"]);
+
+function workerReportDetailsOwner(entry: FileEntry) {
+	if (entry.type === "custom_message" && workerReportNotices.has(entry.customType)) return entry;
+	if (entry.type !== "message") return;
+	// A session can contain malformed legacy entries, including an absent message.
+	const message = entry.message;
+	if (message?.role === "toolResult" && workerReportTools.has(message.toolName)) return message;
+	if (message?.role === "custom" && workerReportNotices.has(message.customType)) return message;
+}
+
+function serializeSessionEntryLine(entry: FileEntry): string {
+	const owner = workerReportDetailsOwner(entry);
+	if (owner?.details !== undefined && !("packedWorkerReportDetails" in owner)) {
+		const json = JSON.stringify(owner.details);
+		if (json !== undefined && json.length <= MAX_WORKER_REPORT_BYTES) {
+			const bytes = Buffer.byteLength(json);
+			if (bytes >= MIN_WORKER_REPORT_BYTES && bytes <= MAX_WORKER_REPORT_BYTES) {
+				const compressed = zstdCompressSync(json, WORKER_REPORT_COMPRESSION);
+				const packedWorkerReportDetails = { codec: WORKER_REPORT_CODEC, bytes, data: "" };
+				const encodedBytes = 4 * Math.ceil(compressed.length / 3);
+				if (encodedBytes + JSON.stringify({ packedWorkerReportDetails }).length <= bytes * 0.9) {
+					packedWorkerReportDetails.data = compressed.toString("base64");
+					const packed = { ...owner, details: undefined, packedWorkerReportDetails };
+					return `${JSON.stringify(entry.type === "message" ? { ...entry, message: packed } : packed)}\n`;
+				}
+			}
+		}
+	}
+	return `${JSON.stringify(entry)}\n`;
+}
+
+function unpackWorkerReportDetails(entry: FileEntry, budget: { remaining: number }): void {
+	const owner = workerReportDetailsOwner(entry);
+	if (!owner || owner.details !== undefined || !("packedWorkerReportDetails" in owner)) return;
+	// Session files are untrusted. Bound both encoded input and inflated output before decoding.
+	const packed = owner.packedWorkerReportDetails;
+	if (!packed || typeof packed !== "object" || !("codec" in packed)) return;
+	if (packed.codec !== WORKER_REPORT_CODEC && packed.codec !== "deflate-base64-v1") return;
+	if (
+		!("bytes" in packed) ||
+		typeof packed.bytes !== "number" ||
+		!Number.isSafeInteger(packed.bytes) ||
+		packed.bytes < MIN_WORKER_REPORT_BYTES ||
+		packed.bytes > MAX_WORKER_REPORT_BYTES ||
+		!("data" in packed) ||
+		typeof packed.data !== "string" ||
+		packed.data.length === 0 ||
+		packed.data.length > packed.bytes ||
+		packed.data.length % 4 !== 0 ||
+		!/^[A-Za-z0-9+/]+={0,2}$/.test(packed.data)
+	)
+		return;
+	const { bytes, codec, data } = packed;
+	try {
+		const details = decodeWorkerReportDetails(codec, bytes, data);
+		if (bytes <= budget.remaining) {
+			budget.remaining -= bytes;
+			owner.details = details;
+		} else {
+			const assign = (value: unknown) => {
+				Object.defineProperty(owner, "details", { value, enumerable: true, configurable: true, writable: true });
+			};
+			Object.defineProperty(owner, "details", {
+				enumerable: true,
+				configurable: true,
+				get() {
+					const value = decodeWorkerReportDetails(codec, bytes, data);
+					assign(value);
+					return value;
+				},
+				set: assign,
+			});
+		}
+		delete owner.packedWorkerReportDetails;
+	} catch {
+		// Keep an unreadable envelope intact on a fork, but still expose the outer message/content.
+	}
+}
+
+function decodeWorkerReportDetails(
+	codec: typeof WORKER_REPORT_CODEC | "deflate-base64-v1",
+	bytes: number,
+	data: string,
+): unknown {
+	const compressed = Buffer.from(data, "base64");
+	let json: Buffer;
+	if (codec === WORKER_REPORT_CODEC) {
+		const frame = createZstdFrameValidator();
+		frame.push(compressed);
+		frame.finish();
+		json = zstdDecompressSync(compressed, {
+			maxOutputLength: bytes,
+			params: { [zlibConstants.ZSTD_d_windowLogMax]: MAX_WORKER_REPORT_WINDOW_LOG },
+		});
+	} else {
+		json = inflateSync(compressed, { maxOutputLength: bytes });
+	}
+	if (json.length !== bytes) throw new Error("Incorrect worker report size");
+	return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+}
+
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE = 4096;
 /** Bound synchronous header discovery while allowing large cwd and custom metadata fields. */
@@ -640,35 +752,53 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
+	const entries = readStoredSessionEntries(filePath);
+	const reportBudget = { remaining: EAGER_WORKER_REPORT_BYTES };
+	for (const entry of entries) unpackWorkerReportDetails(entry, reportBudget);
+	return entries;
+}
+
+function readStoredSessionEntries(filePath: string): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
 	const entries: FileEntry[] = [];
-	let pending = "";
+	let hasUnterminatedLine = false;
 	const fd = openSync(resolvedFilePath, "r");
 	try {
 		const decoder = new StringDecoder("utf8");
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
+		const lineChunks: string[] = [];
 
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
 
-			pending += decoder.write(buffer.subarray(0, bytesRead));
+			const chunk = decoder.write(buffer.subarray(0, bytesRead));
 			let lineStart = 0;
-			let newlineIndex = pending.indexOf("\n", lineStart);
+			let newlineIndex = chunk.indexOf("\n", lineStart);
 			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending.slice(lineStart, newlineIndex));
+				let line = chunk.slice(lineStart, newlineIndex);
+				if (lineChunks.length > 0) {
+					lineChunks.push(line);
+					line = lineChunks.join("");
+					lineChunks.length = 0;
+				}
+				const entry = parseSessionEntryLine(line);
 				if (entry) entries.push(entry);
 				lineStart = newlineIndex + 1;
-				newlineIndex = pending.indexOf("\n", lineStart);
+				newlineIndex = chunk.indexOf("\n", lineStart);
 			}
-			pending = pending.slice(lineStart);
+			if (lineStart < chunk.length) lineChunks.push(chunk.slice(lineStart));
 		}
 
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		const finalChunk = decoder.end();
+		if (finalChunk) lineChunks.push(finalChunk);
+		if (lineChunks.length > 0) {
+			hasUnterminatedLine = true;
+			const finalEntry = parseSessionEntryLine(lineChunks.join(""));
+			if (finalEntry) entries.push(finalEntry);
+		}
 	} finally {
 		closeSync(fd);
 	}
@@ -680,7 +810,7 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 		return [];
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
+	if (hasUnterminatedLine) appendFileSync(resolvedFilePath, "\n");
 	return entries;
 }
 
@@ -811,11 +941,21 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
+interface SessionInfoReadResult {
+	info: SessionInfo;
+	mtime: number;
+}
+
+const SESSION_PREVIEW_MIN_BYTES = 64 * 1024;
+const SESSION_PREVIEW_WAIT_MS = 25;
+const SESSION_PREVIEW_TEXT_LIMIT = 4096;
+
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
 	resolvedCwd?: string,
-): Promise<{ info: SessionInfo; mtime: number } | null> {
+	resolvePreview?: (preview: SessionInfoReadResult) => void,
+): Promise<SessionInfoReadResult | null> {
 	try {
 		const stats = await stat(filePath);
 		signal?.throwIfAborted();
@@ -826,6 +966,8 @@ async function buildSessionInfo(
 		const allMessages: string[] = [];
 		let name: string | undefined;
 		let lastActivityTime: number | undefined;
+		let publishPreview: (() => void) | undefined;
+		let previewTimer: ReturnType<typeof setTimeout> | undefined;
 
 		// No signal for the stream: leaving the loop early stops readline from listening for the stream's
 		// errors, so a later abort would destroy it with an 'error' no listener handles (#11956).
@@ -844,6 +986,30 @@ async function buildSessionInfo(
 					if (entry.type !== "session" || typeof (entry as { id?: unknown }).id !== "string") return null;
 					if (resolvedCwd && !sessionCwdMatches(getSessionHeaderCwd(entry), resolvedCwd)) return null;
 					header = entry;
+					if (resolvePreview && stats.size > SESSION_PREVIEW_MIN_BYTES) {
+						publishPreview = () => {
+							clearTimeout(previewTimer);
+							publishPreview = undefined;
+							if (signal?.aborted) return;
+							const text = firstMessage.slice(0, SESSION_PREVIEW_TEXT_LIMIT);
+							resolvePreview({
+								mtime: stats.mtimeMs,
+								info: {
+									path: filePath,
+									id: entry.id,
+									cwd: getSessionHeaderCwd(entry) ?? "",
+									parentSessionPath: entry.parentSession,
+									created: new Date(typeof entry.timestamp === "string" ? entry.timestamp : NaN),
+									modified: stats.mtime,
+									messageCount,
+									firstMessage: text.trim() ? text : `Session ${entry.id}`,
+									allMessagesText: text,
+									isPreview: true,
+								},
+							});
+						};
+						previewTimer = setTimeout(publishPreview, SESSION_PREVIEW_WAIT_MS);
+					}
 					continue;
 				}
 
@@ -870,9 +1036,11 @@ async function buildSessionInfo(
 				allMessages.push(textContent);
 				if (!firstMessage && message.role === "user") {
 					firstMessage = textContent;
+					publishPreview?.();
 				}
 			}
 		} finally {
+			if (previewTimer !== undefined) clearTimeout(previewTimer);
 			signal?.removeEventListener("abort", onAbort);
 			stream.destroy();
 		}
@@ -916,7 +1084,7 @@ export type SessionListProgress = (
 	loaded: number,
 	/** Number of files discovered so far; may grow while scanning project directories. */
 	total: number,
-	/** Sessions loaded so far, sorted by activity. Present on periodic updates. */
+	/** Sessions seen so far, including previews, sorted by activity. Present on periodic updates. */
 	partialSessions?: readonly SessionInfo[],
 ) => void;
 
@@ -978,15 +1146,13 @@ async function* discoverSessionFileBatches(dirs: string[], signal?: AbortSignal)
 	}
 }
 
-interface ListedSession {
-	info: SessionInfo;
-	mtime: number;
+interface ListedSession extends SessionInfoReadResult {
 	dirIndex: number;
 	filename: string;
 }
 
-function sortedSessionInfos(sessions: ListedSession[], scope: "directory" | "all"): SessionInfo[] {
-	return sessions
+function sortedSessionInfos(sessions: Iterable<ListedSession>, scope: "directory" | "all"): SessionInfo[] {
+	return [...sessions]
 		.sort(
 			(a, b) =>
 				b.info.modified.getTime() - a.info.modified.getTime() ||
@@ -1004,10 +1170,13 @@ async function listSessionInfos(
 	signal?: AbortSignal,
 	resolvedCwd?: string,
 ): Promise<SessionInfo[]> {
-	const sessions: ListedSession[] = [];
+	const sessions = new Map<string, ListedSession>();
 	const publishInterval = scope === "all" ? ALL_SESSION_LIST_PUBLISH_INTERVAL : CURRENT_SESSION_LIST_PUBLISH_INTERVAL;
 	let total = 0;
 	let loaded = 0;
+	let previewsPublished = 0;
+	const canPreview = () =>
+		sessions.size < MAX_CONCURRENT_SESSION_INFO_LOADS && previewsPublished < MAX_CONCURRENT_SESSION_INFO_LOADS;
 	async function* discoverFiles() {
 		for await (const { dir, dirIndex, filenames } of discoverSessionFileBatches(dirs, signal)) {
 			total += filenames.length;
@@ -1022,14 +1191,30 @@ async function listSessionInfos(
 			if (file.done) return;
 			signal?.throwIfAborted();
 			const { path, dirIndex, filename } = file.value;
-			const result = await buildSessionInfo(path, signal, resolvedCwd);
+			const preview = onProgress && canPreview() ? Promise.withResolvers<SessionInfoReadResult>() : undefined;
+			const final = buildSessionInfo(path, signal, resolvedCwd, preview?.resolve);
+			if (preview) {
+				const early = await Promise.race([preview.promise, final]);
+				signal?.throwIfAborted();
+				if (early?.info.isPreview && canPreview()) {
+					previewsPublished++;
+					sessions.set(path, { ...early, dirIndex, filename });
+					onProgress?.(loaded, total, sortedSessionInfos(sessions.values(), scope));
+				}
+			}
+			const result = await final;
 			signal?.throwIfAborted();
-			if (result) sessions.push({ ...result, dirIndex, filename });
+			const wasPreview = onProgress && sessions.get(path)?.info.isPreview;
+			if (result) sessions.set(path, { ...result, dirIndex, filename });
+			else if (wasPreview) sessions.delete(path);
 			loaded++;
-			// Fill the first viewport as rows finish, then batch updates when the list is larger.
+			if (!onProgress) continue;
+			// Fill and enrich the first viewport immediately; batch updates for later rows.
 			const publish =
-				(result && sessions.length <= MAX_CONCURRENT_SESSION_INFO_LOADS) || loaded % publishInterval === 0;
-			onProgress?.(loaded, total, publish ? sortedSessionInfos(sessions, scope) : undefined);
+				wasPreview ||
+				(result && sessions.size <= MAX_CONCURRENT_SESSION_INFO_LOADS) ||
+				loaded % publishInterval === 0;
+			onProgress(loaded, total, publish ? sortedSessionInfos(sessions.values(), scope) : undefined);
 		}
 	};
 
@@ -1038,7 +1223,7 @@ async function listSessionInfos(
 		if (dirs.length === 0) return [];
 		await Promise.all(Array.from({ length: MAX_CONCURRENT_SESSION_INFO_LOADS }, () => worker()));
 		signal?.throwIfAborted();
-		const result = sortedSessionInfos(sessions, scope);
+		const result = sortedSessionInfos(sessions.values(), scope);
 		if (loaded > 0) onProgress?.(loaded, total, result);
 		signal?.throwIfAborted();
 		return result;
@@ -1204,7 +1389,7 @@ export class SessionManager {
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+				writeFileSync(fd, serializeSessionEntryLine(entry));
 			}
 		} finally {
 			closeSync(fd);
@@ -1255,14 +1440,14 @@ export class SessionManager {
 			const fd = openSync(this.sessionFile, "wx");
 			try {
 				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
+					writeFileSync(fd, serializeSessionEntryLine(e));
 				}
 			} finally {
 				closeSync(fd);
 			}
 			this.flushed = true;
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			appendFileSync(this.sessionFile, serializeSessionEntryLine(entry));
 		}
 	}
 
@@ -1586,7 +1771,7 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildContextEntries(): SessionEntry[] {
-		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
+		return contextEntriesFromPath(this.getBranch());
 	}
 
 	/**
@@ -1594,7 +1779,7 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		return projectSessionPath(this.getBranch());
 	}
 
 	buildSessionContext(): SessionContext {
@@ -1918,11 +2103,12 @@ export class SessionManager {
 	 * @param cwd Working directory
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
-	static continueRecent(cwd: string, sessionDir?: string): SessionManager {
+	static continueRecent(cwd: string, sessionDir?: string, beforeOpen?: (path: string) => void): SessionManager {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
 		if (mostRecent) {
+			beforeOpen?.(mostRecent);
 			return new SessionManager(cwd, dir, mostRecent, true);
 		}
 		return new SessionManager(cwd, dir, undefined, true);
@@ -1948,7 +2134,7 @@ export class SessionManager {
 	): SessionManager {
 		const resolvedSourcePath = resolvePath(sourcePath);
 		const resolvedTargetCwd = resolvePath(targetCwd);
-		const sourceEntries = loadEntriesFromFile(resolvedSourcePath);
+		const sourceEntries = readStoredSessionEntries(resolvedSourcePath);
 		if (sourceEntries.length === 0) {
 			throw new Error(`Cannot fork: source session file is empty or invalid: ${resolvedSourcePath}`);
 		}
@@ -1986,10 +2172,10 @@ export class SessionManager {
 		// is slow where open/close is expensive (e.g. filesystem security monitors).
 		const fd = openSync(newSessionFile, "wx");
 		try {
-			writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
+			writeFileSync(fd, serializeSessionEntryLine(newHeader));
 			for (const entry of sourceEntries) {
 				if (entry.type !== "session") {
-					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+					writeFileSync(fd, serializeSessionEntryLine(entry));
 				}
 			}
 		} finally {

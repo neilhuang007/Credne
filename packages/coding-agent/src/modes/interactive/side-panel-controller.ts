@@ -272,16 +272,16 @@ export class SidePanelController {
 		// A panel opened before the baseline is captured waits for it.
 		this.baseline ??= this.loadBaseline();
 		const baseline = this.baseline;
-		const edits = await this.editHistory.update(this.host.getSessionManager(), load.signal);
-		if (!load.signal.aborted && this.panel === panel) {
-			this.sessionEdits?.setEdits(edits);
-			this.host.ui.requestRender();
-		}
 		const saved = await waitForBaseline(baseline, load.signal);
 		const snapshot = saved && !load.signal.aborted ? await loadChanges(saved, load.signal, this.runGit) : undefined;
+		const edits =
+			snapshot && !load.signal.aborted
+				? await this.editHistory.update(this.host.getSessionManager(), load.signal, snapshot)
+				: undefined;
 		if (this.step?.abort === load) this.step = undefined;
 		// close() aborted this load, or the panel was closed and opened again: drop the result.
-		if (snapshot === undefined || load.signal.aborted || this.panel !== panel) return;
+		if (!snapshot || !edits || load.signal.aborted || this.panel !== panel) return;
+		this.sessionEdits?.setEdits(edits);
 		panel.setChanges(snapshot);
 		this.snapshot = snapshot;
 		this.pendingDiffs = snapshot.status === "ready" ? [...snapshot.files] : [];

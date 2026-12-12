@@ -6,6 +6,7 @@ import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
 import { getSessionUsage } from "../../../core/session-usage.ts";
 import type { UsageTotals } from "../../../core/usage-totals.ts";
+import { supportsOpenAIFastMode } from "../../../extensions/accounts/provider.ts";
 import { theme } from "../theme/theme.ts";
 
 /**
@@ -199,6 +200,12 @@ export class FooterComponent implements Component {
 
 		// Add model name on the right side, plus thinking level if model supports it
 		const modelName = state.model?.id || "no-model";
+		const fastIndicator =
+			state.model &&
+			this.session.fastMode &&
+			supportsOpenAIFastMode(state.model, this.session.modelRuntime.getProvider(state.model.provider))
+				? " (fast)"
+				: "";
 
 		let statsLeftWidth = visibleWidth(statsLeft);
 
@@ -212,11 +219,10 @@ export class FooterComponent implements Component {
 		const minPadding = 2;
 
 		// Add thinking level indicator if model supports reasoning
-		let rightSideWithoutProvider = modelName;
+		let rightSideWithoutProvider = `${modelName}${fastIndicator}`;
 		if (state.model?.reasoning) {
 			const thinkingLevel = state.thinkingLevel || "off";
-			rightSideWithoutProvider =
-				thinkingLevel === "off" ? `${modelName} • thinking off` : `${modelName} • ${thinkingLevel}`;
+			rightSideWithoutProvider += thinkingLevel === "off" ? " • thinking off" : ` • ${thinkingLevel}`;
 		}
 		// A virtual model routes each request; show where the latest response went.
 		const routed = this.session.routedModel;

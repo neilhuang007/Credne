@@ -1,10 +1,10 @@
 # Planning tools
 
-The main agent owns the plan, updates individual tasks, and assigns tasks to new or existing workers. The permanent system prompt uses the supplied OpenAI planning instructions, with `update_plan` references adapted to Credne's planning tools. The first `enter_plan_mode` call on a conversation branch appends the plan examples as text in its tool response, alongside the current plan. Later calls return only the current plan snapshot. It does not add an approval gate or restrict editing. A small edit can still be completed directly.
+The main agent owns the plan, updates individual tasks, and assigns tasks to new or existing workers. Use planning for complex work or an explicit request for a plan. The first `enter_plan_mode` call on a conversation branch returns examples and the current plan. Later calls return only the current plan snapshot. Planning does not add an approval gate or restrict editing.
 
 To edit the prompts:
 
-- Main system prompt and planning instructions: `MAIN_AGENT_PROMPT` in `packages/coding-agent/src/core/main-agent-prompt.ts`, adapted from `internal/context-management/oai-sys-prompt.md`. The adaptation uses Credne's identity and tools, omits unsupported Codex approval modes, and retains Credne's subagent policy.
+* The main prompt in `packages/coding-agent/src/core/main-agent-prompt.ts` combines the Codex base with Claude Code guidance on communication, delegation and planning.
 - Examples returned on entering plan mode: `PLANNING_GUIDANCE` in `packages/coding-agent/src/extensions/planning/guidance.ts`.
 - Concise task field descriptions: `packages/coding-agent/src/extensions/planning/schema.ts`. Plan-level parameters and tool descriptions are in `packages/coding-agent/src/extensions/planning/index.ts`.
 
@@ -12,7 +12,7 @@ The examples stay out of the permanent system prompt. API mechanics remain in to
 
 The session records that examples have been shown, so reloads, resumes, compaction, and forks that inherit the entry do not insert them again. A new session or a branch before the first entry receives them on its first call. Starting another plan in the same conversation does not repeat them.
 
-Task creation and update instructions are excerpts from the local Claude Code `TaskCreate` and `TaskUpdate` references, with `TaskGet` replaced by `get_plan`. Credne maps Claude's `subject` field to `name`. Execution order, success criteria, relevant paths, assignment notifications, and automatic worker completion are Credne additions whose essential semantics remain in the tool schemas.
+The planning instructions adapt Claude Code's `EnterPlanMode`, `TaskCreate`, `TaskUpdate` and `TaskList` to Credne's revision checks. Credne maps Claude's `subject` field to `name`. Execution order, success criteria, relevant paths, assignment notifications and automatic worker completion are Credne additions.
 
 `create_plan` records the objective and a flat list of tasks without starting workers. Its task list may be empty. Each task requires only `name`, `description`, and `order`. Use `task_create` to add a task and `task_update` to update individual fields or status. The main agent chooses which ready tasks to run through `assign_tasks` or `assign_task`.
 
@@ -81,7 +81,9 @@ New planned workers use the bundled `worker` profile. Reused workers retain thei
 
 Foreground assignment waits for the first run of each assigned worker; later continuations remain separate runs. Aborting a foreground call interrupts its assigned runs and waits for them to stop. Use `cancel_tasks` to cancel the workers permanently. An already aborted call starts no workers. Both modes record completion checkpoints and complete successful tasks directly. Background results and later continuations can wake an idle main agent; initial foreground results do not start an extra parent turn.
 
-Use the latest revision returned by the tools. A stale revision is rejected rather than overwriting a worker result that arrived in the meantime.
+Use the latest revision returned by the tools. For example, `task_update` returns the updated task, plan revision and up to four ready task IDs in `readyTaskIds`. Use these directly when you have the task details. Call `get_plan` for missing information or after a stale revision is rejected. The revision check protects worker results that arrive between requests.
+
+Snapshots use compact JSON. When a snapshot exceeds 12,000 bytes, the tool returns complete lines from the formatted version with a truncation notice. The full plan stays in session state.
 
 After reading the architecture documentation, the main agent can call `checkpoint_context({name: "Documentation reviewed", description: "Routing and storage contracts identified"})`. On a subsequent call, `get_subagent_context` returns that milestone alongside conversation boundaries, worker reports, messages, and completed local tasks. A worker can inherit history through its checkpoint number. This selects conversation history, not an earlier version of the working files. See [Context and model controls](subagents.md#context-and-model-controls) for safe tool batch boundaries.
 

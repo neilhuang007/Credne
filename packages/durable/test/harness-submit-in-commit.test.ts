@@ -276,9 +276,19 @@ describe("submit inside the caller's commit", () => {
 		const setup = chatSetup();
 		setup.faux.setResponses([fauxAssistantMessage([fauxText("answer")])]);
 		// No `resume()`: the admission asks for progress itself.
-		const { harness, root } = await openChat(new ControlledStorage(), setup);
-		const id = await harness.commit((tx) => root.submit(tx, { type: "input", content: "hi" }), context);
+		const storage = new ControlledStorage();
+		const { harness, root } = await openChat(storage, setup);
+		const held = storage.holdCommits();
+		const admitting = harness.commit((tx) => root.submit(tx, { type: "input", content: "hi" }), context);
+		await held.entered;
+		try {
+			expect(setup.faux.state.callCount).toBe(0);
+		} finally {
+			held.release();
+		}
+		const id = await admitting;
 		expect(await settledStatus(harness, id)).toMatchObject({ type: "input", status: "done" });
+		expect(setup.faux.state.callCount).toBe(1);
 		await harness.close(context);
 	});
 

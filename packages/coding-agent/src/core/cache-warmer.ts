@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	type Api,
 	CACHE_WARMING_MAX_AGE_MS,
@@ -21,6 +22,13 @@ import type { SessionEntry, SessionManager, UsageEntry } from "./session-manager
 import type { CacheWarmingMode } from "./settings-manager.ts";
 
 export type { CacheWarmingAction, CacheWarmingDecision };
+
+const cacheWarmReplay = new AsyncLocalStorage<true>();
+
+/** Whether the current provider callback belongs to an optional replay rather than an agent turn. */
+export function isCacheWarmReplay(): boolean {
+	return cacheWarmReplay.getStore() === true;
+}
 
 /** Prompt size of the most recent real request on the branch, as reported by the provider. */
 function lastPromptTokens(entries: SessionEntry[]): number {
@@ -272,7 +280,9 @@ export class CacheWarmer {
 			...(run.confirmedCache ? { brokerCacheRefresh: true } : {}),
 		};
 		try {
-			const message = await this.models.streamSimple(run.model, run.context, options).result();
+			const message = await cacheWarmReplay.run(true, () =>
+				this.models.streamSimple(run.model, run.context, options).result(),
+			);
 			if (!this.validateRun(run)) return;
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				this.stop("cache refresh failed");
@@ -286,6 +296,11 @@ export class CacheWarmer {
 				extensionOverride ? "extension override" : undefined,
 			);
 			this.onWarmed?.(entry);
+			// The cost estimate assumes a capped reply. Keep the actual charge but don't repeat an overrun.
+			if (options.maxTokens !== undefined && message.usage.output > options.maxTokens) {
+				if (this.run === run) this.stop("cache refresh exceeded its output limit");
+				return;
+			}
 			// Repeated full writes cost more than letting this entry expire.
 			if (message.usage.cacheRead <= 0 || message.usage.cacheWrite > 0) {
 				if (this.run === run) this.stop("cache refresh missed the cache");

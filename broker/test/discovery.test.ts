@@ -51,7 +51,7 @@ test("a ChatGPT subscription serves the models its provider lists, and the pool 
 		);
 		expect(plan.models.some((model) => model.id === newModel)).toBe(false);
 
-		await Promise.all([h.accounts.refreshSubscriptionModels(plan), h.accounts.refreshSubscriptionModels(plan)]);
+		await Promise.all([h.accounts.refreshModels(plan), h.accounts.refreshModels(plan)]);
 		// Concurrent callers share one read with the account's own sign-in.
 		expect(listings).toHaveLength(1);
 		expect(listings[0]!.headers.get("authorization")).toBe(`Bearer ${access}`);
@@ -71,7 +71,7 @@ test("a ChatGPT subscription serves the models its provider lists, and the pool 
 		expect(upstream.calls.map(callToken)).toEqual([access]);
 
 		// Within the discovery interval, another model request reads nothing.
-		await h.accounts.refreshSubscriptionModels(plan);
+		await h.accounts.refreshModels(plan);
 		expect(listings).toHaveLength(1);
 	} finally {
 		await h.close();
@@ -79,7 +79,7 @@ test("a ChatGPT subscription serves the models its provider lists, and the pool 
 	}
 });
 
-test("a failed listing keeps the bundled models, and API keys are never listed this way", async () => {
+test("a failed listing keeps the current models and configured model restrictions skip discovery", async () => {
 	const upstream = fakeUpstream(() => responsesReply(newModel));
 	const external: string[] = [];
 	const h = await harness(upstream.origin, (request) => {
@@ -89,14 +89,15 @@ test("a failed listing keeps the bundled models, and API keys are never listed t
 	try {
 		const plan = await h.add("plan", "codex", subscription(access), []);
 		const bundled = plan.models.map((model) => model.id);
-		await h.accounts.refreshSubscriptionModels(plan);
+		await h.accounts.refreshModels(plan);
 		expect(plan.models.map((model) => model.id)).toEqual(bundled);
 		expect(external.length).toBeGreaterThan(0);
 
-		const key = await h.add("paid", "openai-api", apiKey("test-key"), [newModel]);
+		const key = await h.add("paid", "openai-api", apiKey("test-key"), [newModel], { source: "config" });
 		const before = external.length;
-		await h.accounts.refreshSubscriptionModels(key);
+		await h.accounts.refreshModels(key);
 		expect(external).toHaveLength(before);
+		expect(upstream.calls).toHaveLength(0);
 		expect(key.models.map((model) => model.id)).toEqual([newModel]);
 	} finally {
 		await h.close();
@@ -119,10 +120,10 @@ test("a Claude subscription lists its models with its own sign-in at the Anthrop
 	});
 	try {
 		const plan = await h.add("claude-plan", "claude", subscription("sk-ant-oat01-plan"), [], { disabled: true });
-		await h.accounts.refreshSubscriptionModels(plan);
+		await h.accounts.refreshModels(plan);
 		expect(h.external).toHaveLength(0);
 		await h.accounts.mutate(plan, "enable");
-		await h.accounts.refreshSubscriptionModels(plan);
+		await h.accounts.refreshModels(plan);
 		expect(upstream.calls).toHaveLength(0);
 		expect(plan.models.every((model) => new URL(model.baseUrl).origin === "https://api.anthropic.com")).toBe(true);
 		const [listing] = listings;
@@ -135,6 +136,40 @@ test("a Claude subscription lists its models with its own sign-in at the Anthrop
 		const response = await h.send("p.claude", piBody(claudeModel, "chat"));
 		expect(response.headers.get("x-credne-account")).toBe(accountKey("claude-plan"));
 		expect(piText(await piEvents(response))).toBe("Hello.");
+	} finally {
+		await h.close();
+		await upstream.server.stop(true);
+	}
+});
+
+test("OpenAI key refresh discovers new chat releases once and keeps them across outages", async () => {
+	const latest = "gpt-9.12-astra";
+	let offline = false;
+	const upstream = fakeUpstream((call) => {
+		if (offline) return new Response(null, { status: 503 });
+		if (call.path === "/v1/responses") return responsesReply(latest);
+		return Response.json({
+			data: [latest, "gpt-image-1", "text-embedding-3-small", "gpt-6-luna"].map((id) => ({ id })),
+		});
+	});
+	const h = await harness(upstream.origin);
+	try {
+		const key = await h.add("paid", "openai-api", apiKey("test-key"), ["gpt-6.2-astra"]);
+		await Promise.all([h.accounts.refreshModels(key), h.accounts.refreshModels(key)]);
+		await h.accounts.refreshModels(key);
+		expect(upstream.calls.map(callToken)).toEqual(["test-key"]);
+		expect(publicModels(key).map(({ id, kind }) => ({ id, kind }))).toEqual([
+			{ id: "gpt-6-luna", kind: "chat" },
+			{ id: latest, kind: "chat" },
+		]);
+		expect(key.judges.map((model) => model.id)).toEqual(["gpt-6-luna"]);
+		expect(piText(await piEvents(await h.send("p.openai", piBody(latest, "chat"))))).toBe("Done");
+		offline = true;
+		key.nextDiscovery = 0;
+		await h.accounts.refreshModels(key);
+		await h.accounts.refreshModels(key);
+		expect(upstream.calls.map((call) => call.path)).toEqual(["/v1/models", "/v1/responses", "/v1/models"]);
+		expect(key.models.map((model) => model.id)).toContain(latest);
 	} finally {
 		await h.close();
 		await upstream.server.stop(true);
