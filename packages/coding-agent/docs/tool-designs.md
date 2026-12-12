@@ -1,65 +1,79 @@
 # Harness tool designs
 
-Use this page to discuss how a proposed tool should behave before implementing it. Each entry separates the agreed direction from proposals and open decisions. For tools already available, see [Planning tools](planning.md) and [Codemode](codemode.md).
+See also [Planning tools](planning.md) and [Codemode](codemode.md).
 
-## greppi: a context filter for grep
+## Searching with greppi
 
-**Status: design only.** `greppi` is not an installed command. The inputs and commands below illustrate the routing contract, not a finished CLI.
-
-### What greppi adds to grep
-
-1. **One optional input: a question.** The main agent can attach a question to an ordinary grep command. The wrapper uses it to choose lookup or Explorer; it never passes the question to `grep` as a search pattern. Without a question, the command takes the grep route directly.
-2. **One output filter for source excerpts.** After grep finds matches, BM25 shortlists excerpts and Jev selects the lines that help with the task. This layer runs whether or not the agent supplied a question. The harness supplies task context automatically; there is no second input for keywords or context. The filter changes what the agent reads, not grep’s exit status or the bytes passed to a pipe or redirected to a file.
-
-### Terminal contract
-
-`greppi` is a wrapper around the installed `grep`, invoked through the agent’s existing shell tool. Start with a valid `grep` command and change only the executable name. There is no JSON tool call, required `pattern` field or separate keyword list. The shell handles quoting, redirects and pipes as usual. On the grep route, pass the original grep arguments and stdin to the actual executable in the caller’s working directory. The host grep owns pattern syntax, options, file traversal, diagnostics and exit status; do not translate the request into ripgrep or implement a subset of grep flags.
+A recursive search can return thousands of lines. The Bash tool normally shows the tail, so the first definition can disappear. Credne provides `greppi` inside its Bash tool to show a ranked selection of source lines. It uses the installed `grep`. You can still run plain `grep` for the complete search.
 
 ```sh
 greppi -rn 'read_magic' src/
+greppi --question 'Where is the auth module?' -- -rni 'auth' src/
 greppi -n -e 'read_magic' -e 'MAGIC_PREFIX' src/format.py
-git diff | greppi -F 'MAGIC_PREFIX'
-greppi -rlF 'read_magic' src/ | sort
+greppi --question 'How does a malformed header reach the UI?' -- -rn 'read_magic' src/
 ```
 
-### Routing contract
+### Lookup and Explorer
 
-An optional wrapper-only question lets the main agent request routing before grep runs. For example: `greppi --question 'How does this error reach the UI?' -- -rn 'read_magic' src/`. This illustrates a wrapper prefix; the exact prefix syntax is not settled. In this form, everything after the separator belongs to grep. Without a wrapper prefix, the entire argument list belongs to grep, including its own `--`, repeated `-e`, or a pattern file supplied with `-f`.
+A command without a question always runs grep. It can still use Jev to select evidence for the current task.
 
-| Caller and input | Route |
-| --- | --- |
-| Main agent or subagent, grep arguments only | Run the fast route directly. No routing question and no delegation. |
-| Main agent, question attached to a grep command | Classify the question as **lookup** or **trace** before searching. A lookup executes the supplied command; a trace gives Explorer the question and the command as its starting point. |
-| Subagent, `question` supplied | Question mode is unavailable. Reject the call without routing or delegating; the subagent can retry with a grep pattern. |
+When you have a question, put `--question '...' --` before the grep arguments in a direct Bash command. This works even for a simple lookup and when Explorer is unavailable. Everything after the separator belongs to grep, including another `--`, repeated `-e` options or a pattern file supplied with `-f`. The wrapper keeps the question separate from the pattern.
 
-The routing decision is: **Can one concrete grep search produce the requested result, or must someone follow what a match leads to and decide where to look next?** A lookup takes the fast route. A trace goes to Explorer with the original question and any supplied search hint. The distinction is the work needed, not whether the question starts with “where” or asks for file paths.
+* In the main agent, when `subagent` is available, Jev checks whether answering the question requires multiple rounds of search. For a lookup such as finding the definition of `read_magic`, grep runs with the supplied pattern. Every batch of source lines is then scored against the same question.
+* Following an error from `read_magic` through its callers to the UI can take several searches. If Jev scores the need for that trace at 0.7 or higher and `subagent` is available, Credne gives the existing Explorer the question and the original lookup. Explorer starts with only this task. The parent receives its report through the ordinary tool hooks and records the nested call.
+* An uncertain decision, an unavailable classifier or disabled delegation leaves the search on the lookup route. No chat model invents search terms or decides whether to delegate.
+* Every worker, including Explorer, can use Greppi with or without a question. A worker's question guides line scoring only. Workers skip the routing classifier and can never launch Explorer through Greppi.
 
-- **Lookup:** “List every file containing `read_magic`.” One literal search gives the requested paths. “Show the definition of `read_magic`” is also a lookup, but the output is source lines.
-- **Trace:** “Which files take a malformed header from `read_magic` to the error shown to the user?” The output is still paths, but finding them requires following calls and error handling. One grep result cannot establish the answer.
+### Shell behavior
 
-**Recursion boundary:** The harness exposes only grep mode to every subagent, including Explorer. Explorer may issue several grep-mode calls as it follows the pipeline. Those calls may use Jev to filter results, but cannot dispatch another Explorer. Caller identity comes from the harness, not a model-supplied flag. This restriction applies to `greppi`, not to the subagent’s other tools.
+Use pipes or redirects to process the complete output in another command.
 
-### Fast route: grep first, then filter
+```sh
+git diff | greppi -F 'MAGIC_PREFIX'
+greppi -rlF 'read_magic' src/ | sort
+greppi -rn 'read_magic' src/ > matches.txt
+```
 
-1. Execute the caller’s grep request, not a model-written substitute. A small model never has to invent keywords. A grep error is reported as a grep error, not interpreted as a lack of relevant evidence.
-2. For source excerpts, group nearby matches and use BM25 (a keyword relevance score) to shortlist candidates when needed. Keep paths and original line numbers. The proposed source window is up to 50 lines above and below a hit.
-3. Ask Jev which candidates help with **this task** and which lines within them are worth returning. A candidate can be rejected entirely: the highest-ranked line in an irrelevant passage is still irrelevant. Render kept lines in source order and mark omitted runs with `[...]`. Report when a shortlist or output cap made the search partial.
+The shell owns quoting, expansions and input. A direct command can route a literal question even when a grep argument contains a glob or a simple variable. In that case a lookup keeps native grep output because the wrapper cannot know the expanded paths. Compound commands, pipes, redirects and commands with substitutions run as ordinary grep calls. A question prefix in a pipeline is consumed locally. Counts, filenames, quiet checks, byte offsets, NUL output, explicit context switches and unrecognized output modes also keep native grep output.
 
-**Trim what the agent reads, not what another program consumes.** If `greppi -rlF 'read_magic' src/ | sort` runs, `sort` must receive every path grep wrote, not a ranked subset or `[...]`. Counts, quiet checks, byte offsets and NUL-delimited output likewise keep their grep meaning. Trimming is for source excerpts presented to the agent. A grep hit that Jev discards is still a hit for the process exit status. An empty Jev selection is not grep’s “no match.”
+For a direct source search, Credne adds `-n --null` to identify match locations. It restores the caller's original line and path prefixes before writing the Bash result for programs and any full output file. This requires grep with `--null` support, including GNU grep in Git Bash. Normal Bash output limits still apply. Grep errors retain their diagnostics and exit status. When binary notices accompany source matches, Credne shows a sample of the first notice and ranks the matches without reading neighboring lines. If Jev selects no evidence, the response says that grep matched and still reports success.
 
-### What Jev uses to judge a match
+### How the filter works
 
-The routing question (“lookup or trace?”) and the filtering question (“which evidence helps?”) are separate decisions. On the fast route, the harness supplies the filter with:
+1. Grep runs once. Credne groups the matching lines by file and removes duplicate locations. BM25F ranks up to 12 files by weighting terms in paths, declarations, other code and imports separately. It uses the patterns and either the explicit question or the first line of the latest user request. An exact declaration of a named symbol gets a boost. File arguments can signal interest in tests or documentation, which otherwise receive lower priority. Flags, the command name and pattern file names stay out of the ranking query.
+2. Greppi takes one hit from each file in turn. With Jev available, one `awk` process reads up to 50 lines on each side of the first 12 hits through the same Bash backend. It merges overlapping ranges and discards surrounding lines from files whose hits changed. Greppi skips blank lines before scoring.
+3. Jev evaluates one independent [Noul question](https://docs.typesafe.ai/primitives/noul) per candidate line. Each question asks whether that line helps with the task. Lines in the same batch share the source context, with literal hits marked `match`. Greppi sends up to four batches concurrently with a shared three second deadline. Every batch goes straight to line scoring, including when the search exceeds 255 lines. See TypeSafe's [reranking](https://docs.typesafe.ai/cookbooks/rerank_typesafe) and [parallel questions](https://docs.typesafe.ai/cookbooks/parallel_questions) examples.
+4. Greppi keeps lines scoring at least 0.3. It orders files by their highest line probability, reserves that line from each file, then fills the remaining slots with the strongest evidence across files. It selects up to 12 scored lines. A best score below 0.7 indicates partial evidence. A successful search with no qualifying lines still reports that grep matched.
+5. If Jev is unavailable, Greppi shows locally ranked hits. When only part of a search fails, it retains literal hits from the unscored portion alongside the scored evidence. Rejected lines stay out. The response fits up to 50 source lines within 8 KiB, including any fallback hits. Within each file the lines appear in source order. Grep uses `path:line:text` for matches, `path-line-text` for context and `--` between disjoint groups. Use plain `grep` for an exhaustive search.
 
-- **The combined user prompt:** the request for the current task together with applicable user follow-ups, preserving corrections in order. If present, the model’s `question` is the narrower purpose of this search, kept separate from the user’s words.
-- **Up to 500 preceding lines of visible context** available to the calling agent immediately before this tool call. Use the current branch and context, not unrelated session history. Keep message roles distinguishable from tool output. This is not private model reasoning, and it is not 500 surrounding lines of source.
-- **The actual grep request and candidate source:** pattern, flags, path, match locations and numbered context. Conversation explains why to look; source is the evidence for what to return.
+### Where results can be lost
 
-For example, an Explorer could run `greppi -rn 'read_magic' src/` without a wrapper question. If its task and recent visible context say “find where malformed headers are rejected,” Jev can keep the comparison and error line even when neither repeats `read_magic`. If the task instead says “inventory every caller before renaming it,” pruning callers as uninteresting would defeat the search. These examples describe the judgment, not final classifier prompt wording.
+* Greppi keeps a bounded prefix of matches for ranking. Each match contributes up to 512 characters of source. The collection budget starts at 8,388,608 units and accounts for each path, excerpt and 64 units of overhead. A term late in a long line can trigger grep without appearing in the excerpt.
+* BM25F weights declarations by 4, paths by 3, ordinary source by 1 and imports by 0.25. Unless the search indicates otherwise, documentation scores are multiplied by 0.15 and test scores by 0.4. The shortlist stops at 12 files, 3,060 hits or 192,000 characters of paths and hit text, whichever applies first.
+* The 12 context reads are shared across files. With 12 matching files, only one hit per file gets a surrounding range. If reading fails or a hit changes, Jev can still judge the original matches. Without Jev, Greppi skips context collection.
+* Four concurrent requests can process more than four batches. Routing, reading context and scoring have separate deadlines. The three seconds for scoring apply to all batches together. The Bash result's `wall_time_seconds` for a lookup covers grep and output collection. Measure the entire tool call to include routing and scoring.
+* If 12 files qualify, the best line from each fills all 12 scoring slots. Use a narrower query or read the file to get more detail.
 
-### Decisions still open
+### What Jev sees
 
-- **Where trimming happens:** How does Credne identify output intended for the model rather than a pipe, redirection or other machine consumer? Captured agent output is often not a TTY either. How do we collect nearby source lines for filtering without changing grep’s output format or consuming stdin twice?
-- **Question routing:** What wrapper prefix is unambiguous? What does the caller see when routing is uncertain, grep finds nothing, or Jev is unavailable? A shortlist miss is not proof that the code does not exist.
-- **Context transport and budget:** How does a shell-shaped call receive caller identity and visible context from the harness? How are the combined prompt and 500-line suffix bounded in bytes or tokens, deduplicated, and handled after compaction? A single tool-output line can be large. Subagents should not acquire parent history that was never passed to them.
-- **Scoring and evaluation:** Choose shortlist size, window overlap, per-line thresholds and readable output size by comparing plain grep, command-only filtering, and task-context filtering on the same searches. Measure correct paths and evidence lines retained as well as bytes returned, input sent to Jev, and latency. TypeSafe’s [reranking cookbook](https://docs.typesafe.ai/cookbooks/rerank_typesafe.md) covers the shortlist; its [line-search cookbook](https://docs.typesafe.ai/cookbooks/semantic_find.md) separates answer existence from relative line scores.
+The routing question uses just the explicit question and the lookup command.
+
+> Does answering `question` require multiple rounds of search beyond `command` and its surrounding code?
+
+* True means “The search must follow related code across several files or directories to reach a conclusion.”
+* False means “A direct lookup can locate the requested file, declaration, value or behavior in the matches or nearby code.”
+
+For the first candidate line of a search with a question, the relevance check reads as follows.
+
+> Does line `L000` in `document.F0` help with the task in `question`?
+
+* True means “The line locates the requested code or provides evidence needed to understand the answer.”
+* False means “The line only shares search terms or adds no useful evidence for this task.”
+
+The line and file identifiers change within each batch. Without an explicit question, the goal field becomes `request` when user text is available, otherwise `command`.
+
+On the lookup route the filter receives the original command, any explicit question, numbered candidate source, up to four recent user requests in order, and up to 500 preceding lines of visible assistant text and tool output. It reads the caller's current branch after compaction and context edits. It excludes thinking, images, system instructions and tool metadata. A worker sees only its own context.
+
+Each long user request keeps its beginning and end within 1,024 characters. The recent assistant and tool text has a separate budget of about 3,072 characters. A batch has up to 192 questions and a 16,000 byte budget for source paths, text and line labels. The question and command each use up to 2,048 characters. Search terms always come from the actual command. The session records each Jev call as `greppi` usage under the classifier model. Explorer records its own work separately. A standalone Bash tool returns combined classifier usage to its caller.
+
+The Bash guidance adapts Claude Code's `tool-description-bash-alternative-content-search.md` and `tool-description-grep-compact-lean-rewrite.md`. The classifier wording adapts Claude Code's `tool-description-grep.md` and `system-prompt-subagent-delegation-cost-guidance.md` for routing, and `system-prompt-agent-thread-notes.md` and `agent-prompt-read-only-search-agent.md` for relevance. The implementation and tests are in `src/core/tools/greppi*.ts` and `test/greppi.test.ts`.

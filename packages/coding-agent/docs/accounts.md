@@ -142,6 +142,8 @@ The classifier is registered with the other models of the account from the catal
 
 Jev is TypeSafe's classifier model. Credne prefers it for the [subagent tier classifier](subagents.md#tier-classifier) and the [relevance gate](configuration.md#relevance-gate). Setting [workflowGuidance](configuration.md#optional-workflow-instructions) to `"jev"` also sends current request text to Jev to select planning and delegation details. The default is `"full"`.
 
+[Greppi](tool-designs.md#what-jev-sees) can send a search question, source lines from matching files and recent visible conversation to TypeSafe. This includes searches by workers. When Jev is unavailable, Greppi ranks grep matches locally with BM25F.
+
 Add a TypeSafe API key with `/accounts add jev` or `/accounts add typesafe`. Name the account, then paste the key. The broker checks it against TypeSafe's model list before storing the account.
 
 A TypeSafe account has no chat models, so it never adds models to a model list or to `pool:all`. It offers the Jev models its key lists as classifiers, which appear in `ctx.modelRegistry.getAvailableOfType("classifier")` and work with `classify()`:

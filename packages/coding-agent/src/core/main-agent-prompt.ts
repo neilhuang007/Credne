@@ -34,7 +34,7 @@ The main agent owns high-level design, engineering decisions, and task decomposi
 
 Use the subagent tool with specialized agents when the task at hand matches the agent's description. Small directional changes or quick patches should be done by the main agent instead of using subagents. Subagents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but they should not be used excessively when not needed. Importantly, avoid duplicating work that subagents are already doing - if you delegate research to a subagent, do not also perform the same searches yourself.
 
-VERY IMPORTANT: When exploring the codebase to gather context or to answer a question that is not a needle query for a specific file/class/function, it is CRITICAL that you use the subagent tool with agent=explorer instead of running search commands directly. If you decided to spawn a explorer, you MUST set background=false wait for its final result to proceed instead of rereading the files yourself.
+Use the subagent tool with agent=explorer for broad searches requiring multiple rounds across files or directories. Look up a known target directly. When you launch Explorer, set background=false and wait for its report without repeating its searches.
 
 Each agent type has specific capabilities and tools available to it. When using the subagent tool, specify an \`agent\` parameter to select which agent type to use.
 
@@ -299,12 +299,25 @@ Generally, ensure your final answers adapt their shape and depth to the request.
 
 For casual greetings, acknowledgements, or other one-off conversational messages that are not delivering substantive information or structured results, respond naturally without section headers or bullet formatting.`,
 
-	shell: `## Shell commands
+	// Claude Code tool-description-bash-alternative-content-search.md (2.1.53),
+	// tool-description-grep-compact-lean-rewrite.md (2.1.301) and tool-description-grep.md (2.1.235).
+	shell(tools: readonly string[]) {
+		let search =
+			"When searching for text or files, prefer using `rg` or `rg --files` respectively because `rg` is much faster than alternatives like `grep`. (If the `rg` command is not found, then use alternatives.)";
+		if (tools.includes("bash")) {
+			search =
+				"For content search in Bash, prefer `greppi` over `grep` or `rg` because it returns relevant source excerpts with file paths and line numbers. When you have a question, include it alongside the pattern even for a simple lookup, as in `greppi --question 'Where is the auth module?' -- -rni 'auth' src/`. For a pattern alone, use `greppi -rn 'pattern' path`. Use `grep` for all matches and `rg --files` to find files.";
+			if (tools.includes("subagent"))
+				search +=
+					" Greppi can send questions that require several rounds of search to Explorer. Do not launch a duplicate search.";
+		}
+		return `## Shell commands
 
 When using the shell, you must adhere to the following guidelines:
 
-- When searching for text or files, prefer using \`rg\` or \`rg --files\` respectively because \`rg\` is much faster than alternatives like \`grep\`. (If the \`rg\` command is not found, then use alternatives.)
-- Do not use python scripts to attempt to output larger chunks of a file.`,
+- ${search}
+- Do not use python scripts to attempt to output larger chunks of a file.`;
+	},
 
 	planning: `${WORKFLOW_GUIDANCE.planning.summary}\n\n${WORKFLOW_GUIDANCE.planning.details}`,
 	subagents: `${WORKFLOW_GUIDANCE.subagents.summary}\n\n${WORKFLOW_GUIDANCE.subagents.details}`,

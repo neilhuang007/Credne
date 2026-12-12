@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
+import { type ClassifierResult, contentText } from "@earendil-works/pi-ai";
 import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
@@ -12,7 +13,8 @@ import {
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
-import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import type { ExtensionContext, ExtensionToolContext, ToolDefinition } from "../extensions/types.ts";
+import { GreppiSearch } from "./greppi.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -240,6 +242,10 @@ function resolveSpawnContext(
 }
 
 export interface BashToolOptions {
+	/** The worker flag belongs to the active session and can change on reload. */
+	isWorker?: () => boolean;
+	/** Session accounting receives Jev receipts directly. Standalone tools return usage instead. */
+	onGreppiResult?: (result: ClassifierResult) => void;
 	/** Custom operations for command execution. Default: local shell */
 	operations?: BashOperations;
 	/** Command prefix prepended to every command (for example shell setup commands) */
@@ -291,16 +297,34 @@ export function createShellToolDefinition(
 			{ command, timeout }: { command: string; timeout?: number },
 			signal?: AbortSignal,
 			onUpdate?,
-			ctx?: ExtensionContext,
+			ctx?: ExtensionToolContext,
 		) {
-			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
-			const spawnContext = resolveSpawnContext(
-				resolvedCommand,
-				ctx?.cwd || cwd,
-				spawnHook,
-				exposeSessionEnvironment,
-				ctx,
-			);
+			const greppi =
+				config.name === "bash" && /\bgreppi\b/.test(command)
+					? new GreppiSearch(command, options?.isWorker?.() ?? false, ctx, signal, options?.onGreppiResult)
+					: undefined;
+			if (greppi?.request.question) {
+				const startedAt = performance.now();
+				const report = await greppi.explore();
+				if (report) {
+					const structuredContent: BashToolOutput = {
+						output: contentText(report.content),
+						truncated: false,
+						exit_code: report.isError ? 1 : 0,
+						wall_time_seconds: Math.round((performance.now() - startedAt) / 100) / 10,
+					};
+					return { ...report, structuredContent };
+				}
+			}
+			const prepare = (cmd: string) =>
+				resolveSpawnContext(
+					commandPrefix ? `${commandPrefix}\n${cmd}` : cmd,
+					ctx?.cwd || cwd,
+					spawnHook,
+					exposeSessionEnvironment,
+					ctx,
+				);
+			const spawnContext = prepare(greppi?.request.command ?? command);
 			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix });
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
@@ -349,12 +373,16 @@ export function createShellToolDefinition(
 
 			const handleData = (data: Buffer) => {
 				if (!acceptingOutput) return;
-				output.append(data);
+				const raw = greppi?.request.source?.read(data) ?? data;
+				if (!raw.length) return;
+				output.append(raw);
 				scheduleOutputUpdate();
 			};
 
 			const finishOutput = async () => {
 				acceptingOutput = false;
+				const tail = greppi?.request.source?.read();
+				if (tail?.length) output.append(tail);
 				output.finish();
 				clearUpdateTimer();
 				emitOutputUpdate();
@@ -436,10 +464,24 @@ export function createShellToolDefinition(
 						content: [{ type: "text", text: appendStatus(outputText, `Command exited with code ${exitCode}`) }],
 						details,
 						structuredContent,
+						usage: greppi?.usage,
 						isError: true,
 					};
 				}
-				return { content: [{ type: "text", text: outputText }], details, structuredContent };
+				let text = outputText;
+				if (greppi?.request.source) {
+					const excerpts = await greppi.excerpts(async (read, onData, readSignal) => {
+						const context = prepare(read);
+						await ops.exec(context.command, context.cwd, {
+							onData,
+							signal: readSignal,
+							timeout,
+							env: context.env,
+						});
+					}, snapshot.fullOutputPath);
+					if (excerpts !== undefined) text = excerpts;
+				}
+				return { content: [{ type: "text", text }], details, structuredContent, usage: greppi?.usage };
 			} finally {
 				clearUpdateTimer();
 			}

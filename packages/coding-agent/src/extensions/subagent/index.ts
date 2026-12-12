@@ -289,7 +289,10 @@ const HIDE_DELEGATION_TOOLS = { hiddenDeclarations: DELEGATION_TOOLS };
 /** Whether the entry is the result of a delegating call; the first one on a branch revealed DELEGATION_TOOLS. */
 function isDelegation(entry: SessionEntry): boolean {
 	return (
-		entry.type === "message" && entry.message.role === "toolResult" && DELEGATING_TOOLS.has(entry.message.toolName)
+		entry.type === "message" &&
+		entry.message.role === "toolResult" &&
+		(DELEGATING_TOOLS.has(entry.message.toolName) ||
+			entry.message.nestedCalls?.calls.some((call) => DELEGATING_TOOLS.has(call.name)) === true)
 	);
 }
 

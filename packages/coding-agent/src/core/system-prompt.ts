@@ -122,7 +122,7 @@ function buildRules(
 		} else if (hasPowerShell) {
 			addRule("Use PowerShell for file operations like listing, searching, and finding files");
 		} else {
-			addRule("Use bash for file operations like ls, rg, find");
+			addRule("Use bash for file operations like listing, searching, and finding files");
 		}
 	}
 
@@ -170,7 +170,7 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		const rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
 		if (rules) promptSections.rules = `# Tool Guidelines\n\n${rules}`;
 		if (declaredTools.includes("bash") || declaredTools.includes("powershell"))
-			promptSections.shell_commands = MAIN_AGENT_PROMPT.shell;
+			promptSections.shell_commands = MAIN_AGENT_PROMPT.shell(declaredTools);
 		for (const name of WORKFLOW_NAMES) {
 			if (declaredTools.includes(WORKFLOW_GUIDANCE[name].tool)) promptSections[name] = MAIN_AGENT_PROMPT[name];
 		}

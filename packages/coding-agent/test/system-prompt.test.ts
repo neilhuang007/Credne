@@ -78,6 +78,18 @@ describe("buildSystemPrompt", () => {
 
 			expect(prompt).toContain(expected);
 		});
+
+		test("offers questions in Bash even when Explorer is unavailable", () => {
+			const build = (selectedTools: string[], hiddenTools?: string[]) =>
+				buildSystemPrompt({ cwd: "/repo", selectedTools, hiddenTools });
+			expect(build(["bash"])).toContain("greppi -rn");
+			expect(build(["bash"])).toContain("greppi --question 'Where is the auth module?' -- -rni 'auth' src/");
+			expect(build(["bash"])).not.toContain("send questions");
+			expect(build(["powershell", "subagent"])).not.toContain("greppi");
+			expect(build(["bash", "subagent"], ["bash"])).not.toContain("greppi");
+			expect(build(["bash", "subagent"], ["subagent"])).toEqual(build(["bash"]));
+			expect(build(["bash", "subagent"])).toContain("send questions");
+		});
 	});
 
 	test("keeps extension metadata out of the prompt while including the active tool's instructions", () => {

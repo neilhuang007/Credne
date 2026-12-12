@@ -242,7 +242,11 @@ describe("subagent request layout", () => {
 			const harness = await worker(cwd, undefined, profile);
 			const requests = capture(harness);
 			await harness.session.prompt("Inspect the change.");
-			return getInitialSystemMessage(requests[0].messages)!.toolsAdded!;
+			const head = getInitialSystemMessage(requests[0].messages)!;
+			const prompt = getSystemMessageText(head);
+			expect(prompt).toContain("greppi --question");
+			expect(prompt).toContain("Greppi never calls Explorer");
+			return head.toolsAdded!;
 		};
 		const implementation = await declarations("worker");
 		expect(implementation.map((tool) => tool.name)).toEqual([

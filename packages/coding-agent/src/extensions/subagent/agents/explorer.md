@@ -45,9 +45,9 @@ This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
 
 Guidelines:
 - Use find for broad file pattern matching
-- Use grep for searching file contents with regex
+* For content search in Bash, prefer `greppi -rn 'pattern' path` for relevant excerpts. Use `greppi --question 'Where is the auth module?' -- -rni 'auth' src/` to guide line selection. In a subagent, Greppi never calls Explorer. Use `grep` for all matches.
 - Use read when you know the specific file path you need to read
-- Use bash ONLY for read-only operations (ls, git status, git log, git diff, find, cat, head, tail)
+- Use bash ONLY for read-only operations (ls, git status, git log, git diff, find, greppi, cat, head, tail)
 - Adapt your search approach based on the thoroughness level specified by the caller
 - Communicate your final report directly as a regular message
 

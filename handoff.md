@@ -33,7 +33,9 @@ A includes all visible workflow instructions and makes no workflow classifier ca
 
 Inspect the first system message and later `core:workflow-guidance` reminders. Look for `workflow_guidance` usage when the provider reports it. An unchanged full prompt can mean the classifier judged both sections useful or that it was unavailable. Record fallbacks separately. A later request can bring back details without changing the original prefix.
 
-As a rendering check with `/app` and only `read`, `bash`, `edit`, `write`, `enter_plan_mode` and `subagent`, full instructions occupy 27,446 UTF8 bytes. Deferring both details leaves 16,572. These sizes measure text only. Real sessions can have other tools and instructions.
+As a rendering check with `/app` and only `read`, `bash`, `edit`, `write`, `enter_plan_mode` and `subagent`, full instructions occupy 27,646 UTF8 bytes. Deferring both details leaves 16,772. These sizes measure text only. Real sessions can have other tools and instructions.
+
+The current Bash prompt for `/app` occupies 14,327 bytes and recommends [Greppi](packages/coding-agent/docs/tool-designs.md#searching-with-greppi). The Terminal Bench adapter still pins the original 14,086 byte text. Keep the runtime fixed when comparing prompts. Record Greppi use and classifier usage separately, since a new build can filter search results even when the original prompt is supplied. With only Bash available, Greppi can score lines but cannot launch Explorer.
 
 ## What to measure
 

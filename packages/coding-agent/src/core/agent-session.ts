@@ -4386,7 +4386,12 @@ export class AgentSession {
 				)
 			: createAllToolDefinitions(this._cwd, {
 					read: { autoResizeImages },
-					bash: { commandPrefix: shellCommandPrefix, shellPath },
+					bash: {
+						commandPrefix: shellCommandPrefix,
+						shellPath,
+						isWorker: () => this._isWorker(),
+						onGreppiResult: this._classifierReceipt("greppi"),
+					},
 				});
 
 		this._baseToolDefinitions = new Map(
