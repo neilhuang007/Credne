@@ -21,9 +21,8 @@ export default defineProvider({
 				// feature behind an opt-in header, which the typesafe-system-one API sends.
 				// https://github.com/typesafe-ai/typesafe-sdk-js (v0.7.0 changelog)
 				input: ["text", "image"],
-				// The canonical models.dev entry has no direct-provider pricing. System One reports token usage,
-				// so classify() results carry token counts but price them at zero.
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				// Direct Jev pricing is per million input tokens. https://docs.typesafe.ai/models
+				cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: metadata.limit?.context || 64000,
 				compat: { imageInput: "assets", sendImageOptInHeader: true },
 			},

@@ -140,7 +140,9 @@ The classifier is registered with the other models of the account from the catal
 
 ## Jev (TypeSafe) accounts
 
-Jev is TypeSafe's classifier model. Credne uses it to rate delegated tasks for the [subagent tier classifier](subagents.md#tier-classifier) and to decide whether a context file is related to a prompt for the [relevance gate](configuration.md#relevance-gate), ahead of `gpt-6-luna`. Add a TypeSafe API key with `/accounts add jev` (or `/accounts add typesafe`): name the account, then paste the key. The broker checks the key against TypeSafe's model list before it stores the account.
+Jev is TypeSafe's classifier model. Credne prefers it for the [subagent tier classifier](subagents.md#tier-classifier) and the [relevance gate](configuration.md#relevance-gate). Setting [workflowGuidance](configuration.md#optional-workflow-instructions) to `"jev"` also sends current request text to Jev to select planning and delegation details. The default is `"full"`.
+
+Add a TypeSafe API key with `/accounts add jev` or `/accounts add typesafe`. Name the account, then paste the key. The broker checks it against TypeSafe's model list before storing the account.
 
 A TypeSafe account has no chat models, so it never adds models to a model list or to `pool:all`. It offers the Jev models its key lists as classifiers, which appear in `ctx.modelRegistry.getAvailableOfType("classifier")` and work with `classify()`:
 
@@ -149,7 +151,7 @@ A TypeSafe account has no chat models, so it never adds models to a model list o
 | `acct:<id>` of a TypeSafe key | The Jev models the key lists, for example `jev-latest` | That key, never another account. |
 | `pool:typesafe` | The same models | An enabled TypeSafe key. |
 
-Requests use the same loopback connection and per-run token as chat. Pi posts to `/credne/v1/route/<target>/systemone`, and the broker's oh-my-pi runtime forwards the System One request to TypeSafe with the account's key, including the `TypeSafe-Danger-Zone-Images` header that image input needs. The classifier copies its limits and input types from the built-in `typesafe` entry, which prices it at zero.
+Requests use the same loopback connection and per-run token as chat. Pi posts to `/credne/v1/route/<target>/systemone`, and the broker's oh-my-pi runtime forwards the System One request to TypeSafe with the account's key, including the `TypeSafe-Danger-Zone-Images` header that image input needs. Credne uses the provider's reported cost when supplied, including an explicit zero. Otherwise it estimates Jev usage at the [published rate](https://typesafe.ai/pricing) of $0.042 per million input tokens. Output is free. These charges are separate from a chat subscription.
 
 Jev is part of the intended setup, but Credne works without it. At session start in interactive mode, once Credne has refreshed the account list from the running broker, it shows one warning if no enabled TypeSafe account exists: `No Jev account. Add one with /accounts add jev; decisions fall back to gpt-6-luna or the session model.` The warning is shown once per Credne process. It never prompts or blocks. Without a Jev account, an OpenAI API key that lists `gpt-6-luna` rates tasks; with neither, the session's chat model does.
 

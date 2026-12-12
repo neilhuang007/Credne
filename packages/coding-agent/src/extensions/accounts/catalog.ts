@@ -8,6 +8,7 @@ import type {
 	ModelThinkingLevel,
 	ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
+import { TYPESAFE_CLASSIFIER_MODELS } from "@earendil-works/pi-ai/providers/typesafe.models";
 import type { BrokerAccount, BrokerAccountKind, BrokerModel } from "./client.ts";
 import { OMP_NATIVE_API, type OmpIdentity } from "./omp-native.ts";
 
@@ -37,6 +38,7 @@ export const BROKER_PLACEHOLDER_URL = "http://127.0.0.1/credne-broker";
 const OPENAI_API_PROVIDER = "openai-api";
 /** Broker provider key of TypeSafe (Jev) API keys. */
 export const TYPESAFE_PROVIDER = "typesafe";
+const JEV_MODEL_ID = "jev-latest";
 /** The only classifier of an OpenAI API key: the model of OpenAI's Decisions API. */
 const LUNA_MODEL_ID = "gpt-6-luna";
 /** The API of every account classifier: the broker's `systemone` route speaks TypeSafe's System One wire. */
@@ -66,7 +68,7 @@ const CLASSIFIER_SOURCES = new Map<string, ClassifierSource>([
 		TYPESAFE_PROVIDER,
 		{
 			catalogProvider: "typesafe",
-			catalogModelId: "jev-latest",
+			catalogModelId: JEV_MODEL_ID,
 			catalogApi: SYSTEM_ONE_API,
 			serves: (model) => model.kind === "classifier",
 		},
@@ -145,7 +147,7 @@ export function readCatalog(path: string): AccountCatalog {
 		.map((entry) => ({
 			...entry,
 			upstream: readUpstream(entry.upstream),
-			classifiers: readClassifiers(entry.classifiers),
+			classifiers: readClassifiers(entry.classifiers, entry.provider),
 		}));
 	// Older catalogs omitted pool:all and pool:claude when they were served locally.
 	return { version: 3, accounts, pools: buildPools(accounts) };
@@ -171,12 +173,17 @@ export function upstreamIdentity(
 }
 
 /** The classifier models of a catalog file entry that this version serves. Entries of other APIs, such as Decisions, are dropped. */
-function readClassifiers(value: unknown): ClassifierModel<ClassifierApi>[] | undefined {
+function readClassifiers(value: unknown, provider: string): ClassifierModel<ClassifierApi>[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	return value.filter(
+	const classifiers = value.filter(
 		(entry): entry is ClassifierModel<ClassifierApi> =>
 			entry?.type === "classifier" && entry.api === SYSTEM_ONE_API && typeof entry.id === "string",
 	);
+	// Older caches stored zero for Jev. Use the same rate as a fresh broker sync even when starting offline.
+	if (provider === TYPESAFE_PROVIDER) {
+		for (const model of classifiers) model.cost = TYPESAFE_CLASSIFIER_MODELS[JEV_MODEL_ID].cost;
+	}
+	return classifiers;
 }
 
 /** Write the catalog atomically; concurrent harness processes write equivalent broker-derived data. */

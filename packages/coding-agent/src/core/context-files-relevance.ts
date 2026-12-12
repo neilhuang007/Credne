@@ -53,6 +53,7 @@ export async function judgeContextFiles(
 	firstTurn: AssistantMessage,
 	files: ContextFile[],
 	models: ClassifierModels,
+	onResult?: (result: ClassifierResult) => void,
 ): Promise<ContextFilesJudgement | undefined> {
 	if (prompt.trim() === "") return undefined;
 	const startedAt = Date.now();
@@ -73,6 +74,7 @@ export async function judgeContextFiles(
 				},
 				{ signal },
 			);
+			onResult?.(result);
 			return { path: file.path, ...readAnswer(result, signal), ...(result.usage && { usage: result.usage }) };
 		}),
 	);

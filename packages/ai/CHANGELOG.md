@@ -29,6 +29,7 @@
 - The Codex adapter now routes shared prompt-cache keys consistently over HTTP and WebSocket without sharing request IDs or conversation state.
 
 - Model request retries now wait at least 15 seconds after HTTP 429 rate limits.
+* Jev classifier costs use the reported TypeSafe total when available and the published input rate otherwise.
 
 ### Removed
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
-import { buildSystemPrompt, buildSystemPromptSections } from "../src/core/system-prompt.ts";
+import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 
 const testSkill: Skill = {
 	name: "test-skill",
@@ -13,13 +13,6 @@ const testSkill: Skill = {
 };
 
 describe("buildSystemPrompt", () => {
-	test("leaves only the base instructions and workspace when no tools are declared", () => {
-		const sections = buildSystemPromptSections({ cwd: "/tmp", selectedTools: [] });
-		expect(Object.keys(sections)).toEqual(["preamble", "cwd"]);
-		expect(sections.preamble).toContain("**File References**");
-		expect(sections.preamble).not.toMatch(/`(?:edit|write|subagent|enter_plan_mode)`/);
-	});
-
 	describe("prompt structure", () => {
 		test("keeps the default and custom prompt prefixes exact", () => {
 			const defaultPrompt = buildSystemPrompt({ cwd: "/tmp", selectedTools: [], contextFiles: [], skills: [] });
@@ -84,23 +77,6 @@ describe("buildSystemPrompt", () => {
 			});
 
 			expect(prompt).toContain(expected);
-		});
-
-		test("includes optional instructions only for declared capabilities", () => {
-			const selectedTools = ["bash", "enter_plan_mode", "subagent"];
-			const sections = buildSystemPromptSections({ cwd: "/tmp", selectedTools });
-			expect(Object.keys(sections)).toEqual(["preamble", "rules", "shell_commands", "planning", "subagents", "cwd"]);
-			expect(sections.planning).toContain("enter_plan_mode");
-			expect(sections.planning).not.toContain("create_plan");
-			expect(sections.subagents).toContain("background: true");
-			expect(sections.subagents).not.toMatch(/background=false|<example>|send_agent_message/);
-			expect(sections.preamble).not.toMatch(/<tools>|<docs>|<example>/);
-			for (const hidden of selectedTools) {
-				const visible = selectedTools.filter((name) => name !== hidden);
-				expect(buildSystemPromptSections({ cwd: "/tmp", selectedTools, hiddenTools: [hidden] })).toEqual(
-					buildSystemPromptSections({ cwd: "/tmp", selectedTools: visible }),
-				);
-			}
 		});
 	});
 

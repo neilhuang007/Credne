@@ -84,6 +84,18 @@ For example, with an `AGENTS.md` that describes how to deploy a project, you typ
 
 The [`contextFiles.relevanceGate`](settings.md#sessions-and-context) setting turns the gate off, or to `shadow`, which holds nothing back, sends every file with your first prompt, and records what the classifier answers after the first turn. Use `shadow` to see how the classifier judges your runs before letting it decide.
 
+### Optional workflow instructions
+
+By default, `"workflowGuidance": "full"` includes complete planning and delegation instructions for visible tools. This mode makes no workflow requests to Jev. To try shorter instructions, set `"workflowGuidance": "jev"` in `settings.json` and start a fresh session.
+
+In `jev` mode, the main agent still sees when to use each tool, who owns the work and how to check results. For example, a request to find a definition rarely needs the rules for updating plan task IDs. If the next request asks for a plan, Credne can add those rules before the next response without rewriting the opening prompt.
+
+When details are missing, Credne asks Jev once per new text request, combining both decisions. Only the first and last parts of a long request are sent, up to 2,048 characters total. A probability below 0.3 defers the corresponding detail. An uncertain answer, failure or timeout after one second includes it.
+
+The first request puts selected details directly in the system prompt. If a later request needs a deferred section, Credne adds it as a `<system-reminder>` before that request. The account broker sends later reminders as user messages. Changing the system prompt at that point would rewrite the start of the conversation and risk losing cached input. A visible reminder is never repeated and can be restored after compaction. The session records the classifier cost as `workflow_guidance`.
+
+New sessions without Jev keep the full instructions. Workers, prompt replacements and hidden tools skip this decision. The context file gate and the subagent tier classifier have independent settings.
+
 ### Upkeep
 
 A context file goes stale: a script it names is renamed, or a line about work in progress stays after the work is done. A stale line misleads every later session. Upkeep is a background worker that checks the project's context files against the codebase and corrects or removes what no longer holds.

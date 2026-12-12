@@ -451,6 +451,13 @@ export const SettingsSchema = Type.Object(
 		warnings: Type.Optional(WarningSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		subagents: Type.Optional(SubagentSettingsSchema),
+		workflowGuidance: Type.Optional(
+			Type.Union([Type.Literal("full"), Type.Literal("jev")], {
+				description:
+					'Include full planning and delegation instructions. Set to "jev" to let Jev defer details based on the current request.',
+				default: SETTINGS_DEFAULTS.workflowGuidance,
+			}),
+		),
 		contextFiles: Type.Optional(ContextFilesSettingsSchema),
 		sessionDir: Type.Optional(
 			Type.String({

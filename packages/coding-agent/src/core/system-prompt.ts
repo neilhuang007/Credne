@@ -3,8 +3,18 @@
  */
 
 import { getSystemMessageText } from "@earendil-works/pi-ai";
-import { MAIN_AGENT_PROMPT } from "./main-agent-prompt.ts";
+import { MAIN_AGENT_PROMPT, WORKFLOW_GUIDANCE } from "./main-agent-prompt.ts";
 import type { Skill } from "./skills.ts";
+
+export type Workflow = keyof typeof WORKFLOW_GUIDANCE;
+export const WORKFLOW_NAMES = Object.keys(WORKFLOW_GUIDANCE) as Workflow[];
+
+export interface WorkflowGuidance {
+	/** Sections whose opening system text contains only the summary. */
+	deferred: readonly Workflow[];
+	/** Deferred details to keep visible in the conversation during this run. */
+	reminders: readonly Workflow[];
+}
 
 export interface BuildSystemPromptOptions {
 	/** Custom system prompt (replaces the default prefix). */
@@ -18,6 +28,8 @@ export interface BuildSystemPromptOptions {
 	 * They are reachable only through another tool, so the tool list and rules leave them out too.
 	 */
 	hiddenTools?: string[];
+	/** Undefined keeps all workflow details in the system prompt. */
+	workflowGuidance?: WorkflowGuidance;
 	/** Optional one-line tool snippets keyed by tool name. */
 	toolSnippets?: Record<string, string>;
 	/** Guideline bullets contributed by each tool, keyed by tool name. */
@@ -69,6 +81,7 @@ export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOption
 		forceSystemPrompt: input.forceSystemPrompt,
 		selectedTools: [...(input.selectedTools ?? ["read", "bash", "edit", "write"])],
 		hiddenTools: [...(input.hiddenTools ?? [])],
+		workflowGuidance: input.workflowGuidance,
 		toolSnippets: { ...(input.toolSnippets ?? {}) },
 		toolGuidelines: Object.fromEntries(
 			Object.entries(input.toolGuidelines ?? {}).map(([name, guidelines]) => [name, [...guidelines]]),
@@ -120,6 +133,11 @@ function buildRules(
 	return rules.map((rule) => `* ${rule}`).join("\n");
 }
 
+/** Wrap a named section exactly as it appears in a recorded system message. */
+export function renderSystemPromptSection(name: string, content: string): string {
+	return `<${name}>\n${content}\n</${name}>`;
+}
+
 /** Build the ordered, independently replaceable sections of the structured system prompt. */
 export function buildSystemPromptSections(input: BuildSystemPromptOptions): SystemPromptSections {
 	const options = normalizeBuildSystemPromptOptions(input);
@@ -153,13 +171,20 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		if (rules) promptSections.rules = `# Tool Guidelines\n\n${rules}`;
 		if (declaredTools.includes("bash") || declaredTools.includes("powershell"))
 			promptSections.shell_commands = MAIN_AGENT_PROMPT.shell;
-		if (declaredTools.includes("enter_plan_mode")) promptSections.planning = MAIN_AGENT_PROMPT.planning;
-		if (declaredTools.includes("subagent")) promptSections.subagents = MAIN_AGENT_PROMPT.subagents;
+		for (const name of WORKFLOW_NAMES) {
+			if (declaredTools.includes(WORKFLOW_GUIDANCE[name].tool)) promptSections[name] = MAIN_AGENT_PROMPT[name];
+		}
 	}
 
 	if (appendSystemPrompt) promptSections.addendum = appendSystemPrompt;
 	for (const [name, content] of Object.entries(customSections)) {
 		if (content) promptSections[name] = content;
+	}
+	// The planning extension also contributes the default section. A custom section stays opaque.
+	if (options.workflowGuidance && !customPrompt) {
+		for (const name of options.workflowGuidance.deferred) {
+			if (promptSections[name] === MAIN_AGENT_PROMPT[name]) promptSections[name] = WORKFLOW_GUIDANCE[name].summary;
+		}
 	}
 	promptSections.cwd = cwd.replace(/\\/g, "/");
 	for (const [name, content] of Object.entries(closingSections)) {
@@ -168,7 +193,7 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 
 	const sections: SystemPromptSections = { preamble: promptSections.preamble };
 	for (const [name, content] of Object.entries(promptSections)) {
-		if (name !== "preamble") sections[name] = `<${name}>\n${content}\n</${name}>`;
+		if (name !== "preamble") sections[name] = renderSystemPromptSection(name, content);
 	}
 	return sections;
 }

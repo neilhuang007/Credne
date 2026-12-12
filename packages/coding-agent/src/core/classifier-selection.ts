@@ -12,12 +12,25 @@ export async function selectClassifier(
 	models: Pick<ClassifierModels, "getAvailableOfType">,
 	signal: AbortSignal,
 ): Promise<ClassifierModel<ClassifierApi> | undefined> {
+	const available = await availableClassifiers(models, signal);
+	return available.toSorted((a, b) => classifierRank(a) - classifierRank(b))[0];
+}
+
+/** Select Jev for tasks that should stay local when it is unavailable. */
+export async function selectJev(
+	models: Pick<ClassifierModels, "getAvailableOfType">,
+	signal: AbortSignal,
+): Promise<ClassifierModel<ClassifierApi> | undefined> {
+	const available = await availableClassifiers(models, signal);
+	return available.find((model) => model.api === "typesafe-system-one" && /(^|\/)jev($|-)/i.test(model.id));
+}
+
+async function availableClassifiers(models: Pick<ClassifierModels, "getAvailableOfType">, signal: AbortSignal) {
 	try {
-		const available = await models.getAvailableOfType("classifier", undefined, { signal });
-		return available.toSorted((a, b) => classifierRank(a) - classifierRank(b))[0];
+		return await models.getAvailableOfType("classifier", undefined, { signal });
 	} catch {
 		// A credential lookup that fails or runs into the deadline means no classifier for this call.
-		return undefined;
+		return [];
 	}
 }
 

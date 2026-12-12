@@ -368,7 +368,7 @@ export default function planningExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "enter_plan_mode",
 		label: "Enter planning",
-		description: "Open the planning tools and check the current plan for a complex task.",
+		description: "Use this tool proactively when you're about to start a non-trivial implementation task.",
 		parameters: Type.Object({}),
 		executionMode: "sequential",
 		prepareLoadout: () => (planOpen ? undefined : HIDE_PLAN_MODE_TOOLS),
@@ -389,9 +389,38 @@ export default function planningExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "create_plan",
 		label: "Create plan",
-		description: `Create a structured task list to track progress on complex work. Check the current plan first to avoid duplicate tasks. If it has unfinished work, use revise_plan.
+		description: `Use this tool to create a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.
+It also helps the user understand the progress of the task and overall progress of their requests.
 
-Give each task a clear, actionable name and describe the outcome. Tasks start as pending. Mark a task running when you start work and done when you finish.`,
+## When to Use This Tool
+
+Use this tool proactively in these scenarios:
+
+- Complex multi-step tasks - When a task requires 3 or more distinct steps or actions
+- Non-trivial and complex tasks - Tasks that require careful planning or multiple operations
+- Plan mode - When using plan mode, create a task list to track the work
+- User explicitly requests todo list - When the user directly asks you to use the todo list
+- User provides multiple tasks - When users provide a list of things to be done (numbered or comma-separated)
+- After receiving new instructions - Immediately capture user requirements as tasks
+- When you start working on a task - Mark it as running BEFORE beginning work
+- After completing a task - Mark it as done and add any new follow-up tasks discovered during implementation
+
+## When NOT to Use This Tool
+
+Skip using this tool when:
+- There is only a single, straightforward task
+- The task is trivial and tracking it provides no organizational benefit
+- The task can be completed in less than 3 trivial steps
+- The task is purely conversational or informational
+
+NOTE that you should not use this tool if there is only one trivial task to do. In this case you are better off just doing the task directly.
+
+All tasks are created with status \`pending\`.
+
+## Tips
+
+- Create tasks with clear, specific names that describe the outcome
+- Check get_plan first to avoid creating duplicate tasks`,
 		parameters: Type.Object({
 			objective: Type.String({ description: "Overall outcome the plan should achieve." }),
 			tasks: Type.Array(taskCreateSchema, {
@@ -435,9 +464,34 @@ Give each task a clear, actionable name and describe the outcome. Tasks start as
 	pi.registerTool({
 		name: "task_update",
 		label: "Update task",
-		description: `Update a task's details when requirements change, or mark its progress from pending to running to done. Mark it done only when the work is complete. If tests fail, implementation is partial or a blocker remains, keep it running and record the blocker.
+		description: `Use this tool to update a task in the task list.
 
-Use the latest plan revision. The result includes the updated task, revision and readyTaskIds. Use get_plan if you lack the current state or a revision is rejected.`,
+## When to Use This Tool
+
+**Mark tasks as resolved:**
+- When you have completed the work described in a task
+- When a task is no longer needed or has been superseded
+- After resolving, call get_plan to find your next task
+
+- ONLY mark a task as done when you have FULLY accomplished it
+- If you encounter errors, blockers, or cannot finish, keep the task as running
+- When blocked, create a new task describing what needs to be resolved
+- Never mark a task as done if:
+  - Tests are failing
+  - Implementation is partial
+  - You encountered unresolved errors
+  - You couldn't find necessary files or dependencies
+
+**Update task details:**
+- When requirements change or become clearer
+
+## Status Workflow
+
+Status progresses: \`pending\` → \`running\` → \`done\`
+
+## Staleness
+
+Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 		parameters: taskUpdateSchema,
 		executionMode: "sequential",
 		async execute(_id, args, _signal, _update, ctx) {
@@ -473,7 +527,8 @@ Use the latest plan revision. The result includes the updated task, revision and
 	pi.registerTool({
 		name: "get_plan",
 		label: "Get plan",
-		description: "Check overall progress, inspect one task or refresh a missing or stale plan revision.",
+		description:
+			"Use this tool to list all tasks in the task list.\n\n## When to Use This Tool\n\n- To check overall progress on the project",
 		parameters: Type.Object({
 			taskId: Type.Optional(Type.String({ description: "Task ID to inspect; omit to return the whole plan." })),
 		}),

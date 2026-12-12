@@ -36,6 +36,7 @@ import {
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import {
+	type ClassifierResult,
 	contentText,
 	getCurrentSystemMessage,
 	getCurrentTools,
@@ -186,6 +187,7 @@ import {
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelStateData,
 } from "./virtual-models.ts";
+import { selectWorkflowGuidance, workflowReminders } from "./workflow-guidance.ts";
 
 /**
  * Stream functions that resolve auth through a given ModelRuntime themselves, such as the one
@@ -483,8 +485,8 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
-	/** Queued user messages whose images are normalized when they are delivered. */
-	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
+	/** Queued prompts skip run setup. Prepare them once, when actually delivered. */
+	private _queuedUserMessages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
@@ -1055,6 +1057,8 @@ export class AgentSession {
 				if (changedContextFiles) options.contextFiles = changedContextFiles;
 				const updateMessage = this._preparePromptAndToolLoadout(options, nextContext.messages);
 				if (updateMessage) updateMessages.push(updateMessage);
+				if (options.workflowGuidance?.reminders.length)
+					updateMessages.push(...workflowReminders(options, nextContext.messages));
 				// The relevance gate's decision started with the first response that called a tool and ran while the
 				// tools did; the files it lets through go out before the next response.
 				await this._contextFilesGate?.decision;
@@ -1142,7 +1146,15 @@ export class AgentSession {
 		const mode = this.settingsManager.getContextFilesGateMode();
 		// Nothing is asked when the gate was turned off during the response.
 		const judgement =
-			mode === "off" ? undefined : await judgeContextFiles(gate.request, firstTurn, gate.files, this._modelRuntime);
+			mode === "off"
+				? undefined
+				: await judgeContextFiles(
+						gate.request,
+						firstTurn,
+						gate.files,
+						this._modelRuntime,
+						this._classifierReceipt("context_file_relevance"),
+					);
 		// A run that was stopped while the classifier answered may have been followed by a run with its own gate.
 		if (this._contextFilesGate !== gate) return;
 		const withheld = judgement && mode === "apply" ? unrelatedPaths(judgement) : [];
@@ -1374,10 +1386,17 @@ export class AgentSession {
 					this._emitQueueUpdate();
 				}
 			}
-			// Normalize queued images at delivery, before events and persistence see the message,
-			// so they get the same resize as idle prompts with the current model's limits (#11738).
-			if (this._queuedMessagesWithImages.has(event.message)) {
-				this._queuedMessagesWithImages.delete(event.message);
+			if (this._queuedUserMessages.delete(event.message)) {
+				// The loop delivers queued input after pending tool results. Reminders can now precede
+				// this user message without splitting any tool call from its result.
+				const options = this._runSystemPromptOptions;
+				if (options?.workflowGuidance) {
+					await this._selectWorkflowGuidance(options, messageText);
+					for (const reminder of workflowReminders(options, this.agent.state.messages)) {
+						this._appendCustomMessage(reminder);
+					}
+				}
+				// Use the current model's limits before events or persistence see the images (#11738).
 				await this._normalizeQueuedMessageImages(event.message);
 			}
 		}
@@ -2360,19 +2379,48 @@ export class AgentSession {
 				timestamp: Date.now(),
 			});
 		}
-		await this._deferContextFilesDecision(trigger, result.systemPromptOptions.contextFiles);
-		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
-		this._runSystemPromptOptions = result.systemPromptOptions;
+		const options = result.systemPromptOptions;
+		await Promise.all([
+			this._deferContextFilesDecision(trigger, options.contextFiles),
+			this._selectWorkflowGuidance(options, trigger.messageType === "user" ? trigger.prompt : undefined),
+		]);
+		const updateMessage = this._preparePromptAndToolLoadout(options);
+		this._runSystemPromptOptions = options;
 		// The context files the relevance gate does not hold back come before the starting message, so the user's own
 		// words are the last thing said.
 		const contextFilesMessage = buildContextFilesMessage(
-			this._sendableContextFiles(result.systemPromptOptions.contextFiles),
+			this._sendableContextFiles(options.contextFiles),
 			this.agent.state.messages,
 			getAgentDir(),
 		);
 		if (contextFilesMessage) messages.unshift(contextFilesMessage);
+		if (options.workflowGuidance?.reminders.length)
+			messages.unshift(...workflowReminders(options, this.agent.state.messages));
 		if (updateMessage) messages.unshift(updateMessage);
 		return messages;
+	}
+
+	private async _selectWorkflowGuidance(options: NormalizedBuildSystemPromptOptions, request?: string): Promise<void> {
+		if (this.settingsManager.getWorkflowGuidanceMode() !== "jev" || this._isWorker() || this._agentRunAbortRequested)
+			return;
+		options.workflowGuidance = await selectWorkflowGuidance(
+			request,
+			options,
+			this.agent.state.messages,
+			this._modelRuntime,
+			this._classifierReceipt("workflow_guidance"),
+			this.agent.signal,
+		);
+	}
+
+	// One billable receipt per provider call. Custom decision records stay diagnostic only.
+	private _classifierReceipt(kind: string): (result: ClassifierResult) => void {
+		const sessionId = this.sessionId;
+		return ({ provider, model, usage }) => {
+			if (!usage || this.sessionId !== sessionId) return;
+			const entry = this.sessionManager.appendUsage(kind, provider, model, usage);
+			this._emit({ type: "entry_appended", entry });
+		};
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
@@ -2724,7 +2772,7 @@ export class AgentSession {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedMessagesWithImages.add(message);
+		this._queuedUserMessages.add(message);
 		this.agent.steer(message);
 	}
 
@@ -2739,13 +2787,13 @@ export class AgentSession {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedMessagesWithImages.add(message);
+		this._queuedUserMessages.add(message);
 		this.agent.followUp(message);
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
 	private async _normalizeQueuedMessageImages(message: UserMessage): Promise<void> {
-		if (typeof message.content === "string") return;
+		if (typeof message.content === "string" || message.content.length === 1) return;
 		const [first, ...rest] = message.content;
 		if (first?.type !== "text") return;
 		const images = rest.filter((block): block is ImageContent => block.type === "image");
@@ -4309,6 +4357,16 @@ export class AgentSession {
 	/** Whether registering the tool activates it, which declares it to the model. */
 	private _isActivatedOnRegistration(name: string): boolean {
 		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
+	}
+
+	/** Worker flags are set after tools are built, and can change on reload. */
+	private _isWorker(): boolean {
+		const flags = this._extensionRunner.getFlagValues();
+		return (
+			flags.get("subagent-worker") === true ||
+			flags.get("planning-worker") === true ||
+			flags.get("context-upkeep-worker") === true
+		);
 	}
 
 	private _buildRuntime(options: {

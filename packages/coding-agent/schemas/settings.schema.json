@@ -699,6 +699,20 @@
         }
       }
     },
+    "workflowGuidance": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "full"
+        },
+        {
+          "type": "string",
+          "const": "jev"
+        }
+      ],
+      "description": "Include full planning and delegation instructions. Set to \"jev\" to let Jev defer details based on the current request.",
+      "default": "full"
+    },
     "contextFiles": {
       "type": "object",
       "properties": {

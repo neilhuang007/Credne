@@ -44,5 +44,12 @@ plans/
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
 .pi/settings.json
+.credne/settings.json
 collect.sh
 packages/agent/docs/extensions/pi-server-artifact/index.md
+
+# Harbor runs and local Python environments
+/jobs/
+/benchmarks/terminal-bench/jobs/
+/benchmarks/terminal-bench/.venv/
+__pycache__/

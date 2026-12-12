@@ -111,8 +111,8 @@ function tokenCount(value: unknown): number {
 }
 
 /**
- * Usage from a `{ input_tokens, output_tokens }` object, priced from the model catalog like chat
- * usage. A missing or malformed usage object leaves the result without usage instead of failing it.
+ * Token counts and catalog estimates from a classifier receipt. Native System One can also
+ * report the billed total in USD. Missing usage does not invalidate the answers.
  */
 export function parseClassifierUsage(value: unknown, model: ClassifierModel<ClassifierApi>): Usage | undefined {
 	if (!isRecord(value) || (value.input_tokens === undefined && value.output_tokens === undefined)) return undefined;
@@ -127,5 +127,10 @@ export function parseClassifierUsage(value: unknown, model: ClassifierModel<Clas
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	calculateCost(model, usage);
+	const billed = value.cost;
+	if (model.api === "typesafe-system-one" && typeof billed === "number" && Number.isFinite(billed) && billed >= 0) {
+		usage.cost.total = billed;
+		usage.cost.totalFromProvider = true;
+	}
 	return usage;
 }

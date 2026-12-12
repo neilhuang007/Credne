@@ -981,6 +981,11 @@ export class SettingsManager {
 		return mode !== undefined && CACHE_WARMING_MODES.includes(mode) ? mode : SETTINGS_DEFAULTS.cacheWarming;
 	}
 
+	/** Only an explicit opt in sends the request to Jev for workflow selection. */
+	getWorkflowGuidanceMode(): NonNullable<Settings["workflowGuidance"]> {
+		return this.settings.workflowGuidance === "jev" ? "jev" : SETTINGS_DEFAULTS.workflowGuidance;
+	}
+
 	/** How the context files relevance gate runs. */
 	getContextFilesGateMode(): ContextFilesGateMode {
 		// Settings files are not validated and hold no defaults, so an unset or unknown value means the default mode.
