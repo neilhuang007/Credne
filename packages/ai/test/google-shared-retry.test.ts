@@ -16,7 +16,8 @@ describe("google request retries", () => {
 		const request = vi.fn<() => Promise<string>>().mockRejectedValueOnce(googleApiError(429)).mockResolvedValue("ok");
 
 		const result = retryGoogleRequest(request, { maxRetries: 1 });
-		await vi.advanceTimersByTimeAsync(500);
+		// A rate-limited request waits at least 15 seconds before its retry.
+		await vi.advanceTimersByTimeAsync(15_000);
 
 		await expect(result).resolves.toBe("ok");
 		expect(request).toHaveBeenCalledTimes(2);
