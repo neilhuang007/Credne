@@ -1,6 +1,6 @@
 // The web_fetch route: reads one URL on this machine with oh-my-pi's native Reader. No account, model or session.
 import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { BlockList, type IPVersion, isIP } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { withProxyInit } from "@oh-my-pi/pi-ai/utils/proxy";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -154,7 +154,7 @@ function withoutTrailingDot(url: URL): URL {
 async function connect(url: URL, init: BunFetchRequestInit, net: FetchNetwork): Promise<Response> {
 	const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
 	const addresses = isIP(host) ? [host] : await net.lookup(host);
-	if (addresses.some(local)) throw new HttpError(403, LOCAL_ADDRESS_REFUSAL);
+	if (addresses.some(refused)) throw new HttpError(403, LOCAL_ADDRESS_REFUSAL);
 	if (isIP(host)) return net.fetch(url.href, init);
 	// Pinning through a proxy would make it connect to this machine's DNS answer, which can be wrong where only the
 	// proxy resolves names correctly.
@@ -167,26 +167,59 @@ async function connect(url: URL, init: BunFetchRequestInit, net: FetchNetwork): 
 	return net.fetch(pinned.href, { ...init, headers, ...(url.protocol === "https:" && { tls: { serverName: host } }) });
 }
 
-// Loopback, private, shared, link-local, unique-local and unspecified ranges. BlockList also matches IPv4-mapped IPv6
-// addresses against the IPv4 ranges. 0.0.0.0/8 is wider than the unspecified address: no public host lives there.
-const LOCAL_RANGES = new BlockList();
-for (const [base, prefix, type] of [
-	["0.0.0.0", 8, "ipv4"],
-	["10.0.0.0", 8, "ipv4"],
-	["100.64.0.0", 10, "ipv4"],
-	["127.0.0.0", 8, "ipv4"],
-	["169.254.0.0", 16, "ipv4"],
-	["172.16.0.0", 12, "ipv4"],
-	["192.168.0.0", 16, "ipv4"],
-	["::", 128, "ipv6"],
-	["::1", 128, "ipv6"],
-	["fc00::", 7, "ipv6"],
-	["fe80::", 10, "ipv6"],
-] as const)
-	LOCAL_RANGES.addSubnet(base, prefix, type);
+// Unspecified and "this network", private, shared, loopback, link-local, IETF protocol assignments, benchmarking,
+// multicast, and reserved with the broadcast address. 0.0.0.0/8 is wider than the unspecified address: no public host
+// lives there.
+const LOCAL_IPV4_RANGES: [string, number][] = [
+	["0.0.0.0", 8],
+	["10.0.0.0", 8],
+	["100.64.0.0", 10],
+	["127.0.0.0", 8],
+	["169.254.0.0", 16],
+	["172.16.0.0", 12],
+	["192.0.0.0", 24],
+	["192.168.0.0", 16],
+	["198.18.0.0", 15],
+	["224.0.0.0", 4],
+	["240.0.0.0", 4],
+];
+const LOCAL_IPV4 = blockList("ipv4", LOCAL_IPV4_RANGES);
+// IPv4-mapped and NAT64 addresses end in an IPv4 address: the local ones are the same ranges after the 96-bit prefix.
+const EMBEDS_IPV4 = blockList("ipv6", [
+	["::ffff:0:0", 96],
+	["64:ff9b::", 96],
+]);
+const EMBEDS_LOCAL_IPV4 = blockList(
+	"ipv6",
+	LOCAL_IPV4_RANGES.flatMap(([base, prefix]) => [
+		[`::ffff:${base}`, 96 + prefix],
+		[`64:ff9b::${base}`, 96 + prefix],
+	]),
+);
+const GLOBAL_UNICAST = blockList("ipv6", [["2000::", 3]]);
+// Teredo and 6to4.
+const TUNNELS = blockList("ipv6", [
+	["2001::", 32],
+	["2002::", 16],
+]);
 
-function local(address: string): boolean {
-	return LOCAL_RANGES.check(address, isIP(address) === 6 ? "ipv6" : "ipv4");
+/**
+ * Whether a download may not go to `address`: an IPv4 address in the local ranges, an IPv4-mapped or NAT64 address of
+ * one, or any other IPv6 address outside global unicast or inside the Teredo and 6to4 tunnels to IPv4. NAT64 is judged
+ * by its IPv4 address rather than blocked because on an IPv6-only network with DNS64 every IPv4-only site resolves to a
+ * NAT64 address. An address BlockList cannot parse, such as one with a zone ID, is not global unicast and is refused.
+ */
+function refused(address: string): boolean {
+	if (isIP(address) === 4) return LOCAL_IPV4.check(address, "ipv4");
+	if (EMBEDS_IPV4.check(address, "ipv6")) return EMBEDS_LOCAL_IPV4.check(address, "ipv6");
+	return !GLOBAL_UNICAST.check(address, "ipv6") || TUNNELS.check(address, "ipv6");
+}
+
+// One list per address family: a BlockList matches IPv4 addresses against IPv6 subnets that cover ::ffff:0:0/96.
+function blockList(type: IPVersion, subnets: [string, number][]): BlockList {
+	const list = new BlockList();
+	for (const [base, prefix] of subnets) list.addSubnet(base, prefix, type);
+	return list;
 }
 
 function retryable(retry: ReaderStep["retry"], status: number): boolean {

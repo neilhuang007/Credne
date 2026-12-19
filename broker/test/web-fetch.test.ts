@@ -244,6 +244,54 @@ describe("local and private addresses", () => {
 		expect(connections).toEqual([]);
 	});
 
+	test("IPv4 multicast, reserved, benchmarking and protocol-assignment addresses are refused", async () => {
+		const { network, connections } = site();
+		for (const host of ["224.0.0.1", "240.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.0.1"])
+			await expect(read(`http://${host}/`, network)).rejects.toMatchObject(refused);
+		expect(connections).toEqual([]);
+	});
+
+	test("NAT64 addresses of local IPv4 addresses and IPv6 tunnel, multicast and site-local addresses are refused", async () => {
+		const { network, connections } = site({ "nat64-intranet.test": ["64:ff9b::10.0.0.7"] });
+		for (const host of [
+			"[64:ff9b::127.0.0.1]",
+			"[64:ff9b::192.168.1.20]",
+			"[64:ff9b:1::203.0.113.10]",
+			"[::127.0.0.1]",
+			"[2002:7f00:1::]",
+			"[2001:0:4136:e378:8000:63bf:3fff:fdd2]",
+			"[ff02::1]",
+			"[fec0::1]",
+			"nat64-intranet.test",
+		])
+			await expect(read(`http://${host}/`, network)).rejects.toMatchObject(refused);
+		expect(connections).toEqual([]);
+	});
+
+	test("NAT64 and IPv4-mapped addresses of public IPv4 addresses and a global IPv6 address are allowed", async () => {
+		const { port, network } = site({ "nat64.test": ["64:ff9b::203.0.113.10"] });
+		// The addresses stand in for public hosts: the connection is recorded, then sent to the local server.
+		const connections: string[] = [];
+		const routed: FetchNetwork = {
+			...network,
+			fetch: (url, init) => {
+				connections.push(url);
+				const target = new URL(url);
+				target.hostname = "127.0.0.1";
+				return fetch(target.href, init);
+			},
+		};
+		for (const host of ["nat64.test", "[::ffff:203.0.113.10]", "[2001:db8::10]"])
+			expect(await (await read(`http://${host}:${port}/page`, routed)).json()).toMatchObject({ kind: "page" });
+		expect(connections).toEqual(
+			expect.arrayContaining([
+				`http://[64:ff9b::cb00:710a]:${port}/page`,
+				`http://[::ffff:cb00:710a]:${port}/page`,
+				`http://[2001:db8::10]:${port}/page`,
+			]),
+		);
+	});
+
 	test("a host name that resolves to a private address is refused, also when only one of its addresses is", async () => {
 		const { network, connections } = site({
 			"intranet.test": ["192.168.1.20"],
