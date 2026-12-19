@@ -5,20 +5,21 @@ import { type Account, HttpError } from "./accounts.ts";
 import { searchAnthropic } from "./omp-search/anthropic.ts";
 import type { SearchParams } from "./omp-search/base.ts";
 import { searchCodex } from "./omp-search/codex.ts";
-import webSearchSystemPrompt from "./omp-search/prompts/web-search.md" with { type: "text" };
 import { applyQueryConstraints, parseSearchQuery, type StructuredQuery, scopeConstraints } from "./omp-search/query.ts";
 import { accountRegistry } from "./omp-search/registry.ts";
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, SearchProviderError, type SearchResponse } from "./omp-search/types.ts";
 import { object, text } from "./wire.ts";
 
 /**
- * One search as the harness asks for it. `query` uses OMP's query syntax (`site:` and `-site:` select domains), and
- * `sessionId` is the chat session's id, which OMP binds Claude's request metadata to.
+ * One search as the harness asks for it. `query` uses OMP's query syntax (`site:` and `-site:` select domains),
+ * `sessionId` is the chat session's id, which OMP binds Claude's request metadata to, and `context` is the text the
+ * calling agent wrote beside the search call, when it wrote any.
  */
 export interface SearchRequest {
 	modelId: string;
 	sessionId: string;
 	query: string;
+	context?: string;
 }
 
 /** OMP's search response after its query post-filter, with the notes OMP adds about what the filter changed. */
@@ -36,7 +37,26 @@ export async function readSearchRequest(request: Request): Promise<SearchRequest
 	const sessionId = text(body.sessionId);
 	const query = text(body.query)?.trim();
 	if (!modelId || !sessionId || !query) throw new HttpError(400, "modelId, sessionId and query are required");
-	return { modelId, sessionId, query };
+	if (body.context !== undefined && text(body.context) === undefined)
+		throw new HttpError(400, "context must be a string");
+	const context = text(body.context)?.trim();
+	return { modelId, sessionId, query, ...(context && { context }) };
+}
+
+/**
+ * The search agent's instructions for one search: gather evidence for the query and list each source with a quote
+ * and an annotation. The context line appears only when the caller sent context.
+ */
+export function searchPrompt(query: string, context?: string): string {
+	return [
+		`You are a search agent that gathers sources on the internet based on the intended key words "${query}".`,
+		...(context ? [`Here is a little context from the last turn of the agent: "${context}"`] : []),
+		"You are to return a list of evidence with a concise and straightforward annotation on what each piece of evidence is and how it contributes to the search prompt. Include a small exact quote from the source if necessary.",
+		"Respond in the format of:",
+		"link",
+		"exact quote",
+		"annotation of what this source is",
+	].join("\n");
 }
 
 /**
@@ -53,9 +73,9 @@ export function searchModels(account: Account, sessionModel: Model<Api>): Model<
 }
 
 /**
- * Runs the search on `model` exactly as OMP's web_search would with the account signed in: same provider function,
- * system prompt, timeout and credential handling. A model that answered without sources did not search, which OMP
- * also rejects.
+ * Runs the search on `model` as OMP's web_search would with the account signed in: same provider function, timeout and
+ * credential handling, with the evidence-list prompt built for this search as its system prompt. A model that answered
+ * without sources did not search, which OMP also rejects.
  */
 export async function searchOnModel(
 	account: Account,
@@ -66,7 +86,9 @@ export async function searchOnModel(
 ): Promise<ScopedResponse> {
 	const params: SearchParams = {
 		query: search.query,
-		systemPrompt: webSearchSystemPrompt,
+		// Credne patch: OMP sends its web-search.md prompt, which asks for a written answer. The search prompt is the
+		// owner's evidence-list prompt instead, so the agent gets sources to read rather than a summary.
+		systemPrompt: searchPrompt(search.query, search.context),
 		signal,
 		fetch,
 		timeoutMs: DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000,

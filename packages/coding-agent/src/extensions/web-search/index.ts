@@ -1,17 +1,12 @@
 // The `web_search` tool: hosted search on a Claude or ChatGPT subscription, sent by the broker through oh-my-pi.
-import { type Api, type Model, RATE_LIMIT_RETRY_MIN_MS } from "@earendil-works/pi-ai";
+import { type Api, type AssistantMessage, type Model, RATE_LIMIT_RETRY_MIN_MS } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import type { ReadonlySessionManager } from "../../core/session-manager.ts";
 import { WEB_SEARCH_USAGE_ENTRY } from "../../core/session-usage.ts";
 import { sleep } from "../../utils/sleep.ts";
-import {
-	ACCOUNT_PROVIDER_PREFIX,
-	ALL_POOL,
-	accountProviderId,
-	familyOf,
-	POOL_PROVIDER_PREFIX,
-} from "../accounts/catalog.ts";
-import { type BrokerAccount, type BrokerClient, fetchBroker } from "../accounts/client.ts";
+import { ALL_POOL, accountProviderId, familyOf, POOL_PROVIDER_PREFIX } from "../accounts/catalog.ts";
+import { type BrokerAccount, type BrokerClient, type BrokerModel, fetchBroker } from "../accounts/client.ts";
 import { createAccountBrokerClient } from "../accounts/index.ts";
 import { matchesServingAccount, observeServingAccount, type ServingAccount } from "../serving-account.ts";
 
@@ -40,7 +35,8 @@ export interface SearchResult {
 
 /**
  * Registers `web_search`. The broker runs the search with oh-my-pi's own web search providers on a Claude or ChatGPT
- * subscription, so the request is the one oh-my-pi sends; API keys are never used for it.
+ * subscription, so the request is the one oh-my-pi sends apart from its prompt, which asks for a list of evidence; API
+ * keys are never used for it.
  */
 export default function webSearchExtension(pi: ExtensionAPI): void {
 	const client = createAccountBrokerClient();
@@ -52,7 +48,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			query: Type.String({ description: "The search query to use" }),
 		}),
-		async execute(_toolCallId, { query }, signal, _onUpdate, ctx) {
+		async execute(toolCallId, { query }, signal, _onUpdate, ctx) {
 			const trimmed = query.trim();
 			if (trimmed.length < 2 || trimmed.length > 4096) {
 				throw new Error("Enter a search query between 2 and 4096 characters.");
@@ -60,6 +56,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 			const timeout = AbortSignal.timeout(120_000);
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const sessionId = ctx.sessionManager.getSessionId();
+			const context = searchContext(ctx.sessionManager, toolCallId);
 			let limited: Error | undefined;
 			for await (const { account, modelId } of eligibleSubscriptions(
 				client,
@@ -69,7 +66,12 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 			)) {
 				// Only wait when another subscription can actually retry the search.
 				if (limited) await sleep(RATE_LIMIT_RETRY_MIN_MS, deadline);
-				const answer = await searchAccount(client, account.key, { modelId, sessionId, query: trimmed }, deadline);
+				const answer = await searchAccount(
+					client,
+					account.key,
+					{ modelId, sessionId, query: trimmed, ...(context && { context }) },
+					deadline,
+				);
 				if (answer.type === "limited") {
 					limited = new Error(answer.message);
 					continue;
@@ -102,33 +104,93 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 	});
 }
 
-// Claude Code's concise WebSearch description, keeping only its lines that hold for this tool.
+/**
+ * The search's context: the text the agent wrote in the assistant message that issued this call or, when that message
+ * has none, in the nearest earlier assistant message of the same turn. The walk stops at the user's message, which is
+ * never read, nor are thinking, tool arguments or tool results.
+ */
+function searchContext(sessionManager: ReadonlySessionManager, toolCallId: string): string | undefined {
+	// The calling message is stored before its tools run; the leaf may be a later result of the same batch.
+	let issued = false;
+	for (
+		let entry = sessionManager.getLeafEntry();
+		entry;
+		entry = entry.parentId ? sessionManager.getEntry(entry.parentId) : undefined
+	) {
+		if (entry.type !== "message") continue;
+		const { message } = entry;
+		if (message.role === "user") return undefined;
+		if (message.role !== "assistant") continue;
+		issued ||= issuedCall(message, toolCallId);
+		const text = issued ? messageText(message) : "";
+		if (text) return text;
+	}
+	return undefined;
+}
+
+/** Whether the message made this call, directly or through a tool whose calls get the id `<parent id>/<n>`. */
+function issuedCall(message: AssistantMessage, toolCallId: string): boolean {
+	return message.content.some(
+		(block) => block.type === "toolCall" && (block.id === toolCallId || toolCallId.startsWith(`${block.id}/`)),
+	);
+}
+
+function messageText(message: AssistantMessage): string {
+	return message.content
+		.flatMap((block) => (block.type === "text" && block.text.trim() ? [block.text.trim()] : []))
+		.join("\n\n");
+}
+
+// The owner's first line, then the current-month line of Claude Code's concise WebSearch description.
 function describeWebSearch(now: Date): string {
 	const month = now.toLocaleString("en-US", { month: "long", year: "numeric" });
-	return `Search the web.
+	return `Searches the web using a specialized query.
 
 - The current month is ${month} — use this when searching for recent information.`;
 }
 
-/** The tool result text: the search model's answer, then every source as a numbered markdown link. */
+const closingLine = "This is a lightweight search, fetch the pages to fully read and understand the results yourself.";
+
+/**
+ * The tool result text: the search agent's evidence list whole, then the sources it did not cite, then any notes and
+ * the reminder to read the pages. Without an evidence list every source is listed instead.
+ */
 function formatResults(query: string, result: SearchResult): string {
-	const sources = result.sources.map(
-		(source, index) =>
-			`${index + 1}. [${source.title}](${source.url})${source.publishedDate ? ` (${source.publishedDate})` : ""}`,
-	);
-	return [
-		`Web search results for query: "${query}"`,
-		result.answer?.trim() || "The search returned sources without a summary.",
-		`Sources:\n${sources.join("\n")}`,
-		...(result.notes.length > 0 ? [`Notes:\n${result.notes.map((note) => `- ${note}`).join("\n")}`] : []),
-	].join("\n\n");
+	const answer = result.answer?.trim();
+	const sections = [`Web search results for query: "${query}"`];
+	if (answer) {
+		const others = uncitedSources(result.sources, answer).map((source) => `- ${sourceLink(source)}`);
+		sections.push(answer, ...(others.length > 0 ? [`Other results:\n${others.join("\n")}`] : []));
+	} else {
+		const sources = result.sources.map((source, index) => `${index + 1}. ${sourceLink(source)}`);
+		sections.push("The search returned sources without a summary.", `Sources:\n${sources.join("\n")}`);
+	}
+	if (result.notes.length > 0) sections.push(`Notes:\n${result.notes.map((note) => `- ${note}`).join("\n")}`);
+	if (result.sources.length > 0) sections.push(closingLine);
+	return sections.join("\n\n");
+}
+
+/** The sources whose URL the answer text does not contain, one per URL. */
+function uncitedSources(sources: SearchSource[], answer: string): SearchSource[] {
+	const seen = new Set<string>();
+	return sources.filter((source) => {
+		if (seen.has(source.url) || answer.includes(source.url)) return false;
+		seen.add(source.url);
+		return true;
+	});
+}
+
+function sourceLink(source: SearchSource): string {
+	return `[${source.title}](${source.url})${source.publishedDate ? ` (${source.publishedDate})` : ""}`;
 }
 
 /**
- * The subscriptions to search on, best first, with the session model each one serves. A session pinned to an
- * account searches only there; a pool searches its subscriptions that offer the session's model; a session outside
- * the broker uses any subscription's first model. The broker then picks oh-my-pi's search model for it (Claude Haiku
- * on Claude, GPT-6 Luna on ChatGPT).
+ * The subscriptions to search on, best first, with the session model each one serves. A session served by a
+ * subscription keeps to it: pinned to one, it searches only there; on a pool, it searches the pool's subscriptions that
+ * offer the session's model. Any other session (pinned to another account, on a pool without such a subscription, or
+ * outside the broker) searches every available subscription, ChatGPT before Claude, with the session's model when the
+ * subscription offers it and its first model otherwise. The broker then picks oh-my-pi's search model for it (Claude
+ * Haiku on Claude, GPT-6 Luna on ChatGPT).
  */
 async function* eligibleSubscriptions(
 	client: BrokerClient,
@@ -137,28 +199,53 @@ async function* eligibleSubscriptions(
 	signal: AbortSignal,
 ): AsyncGenerator<{ account: BrokerAccount; modelId: string }> {
 	const provider = active?.provider ?? "";
-	const pinned = provider.startsWith(ACCOUNT_PROVIDER_PREFIX);
 	const pool = provider.startsWith(POOL_PROVIDER_PREFIX) ? provider.slice(POOL_PROVIDER_PREFIX.length) : undefined;
-	const accounts = (await client.listAccounts(signal)).filter(
+	const subscriptions = (await client.listAccounts(signal)).filter(
+		(account) => account.kind === "oauth" && (account.provider === "claude" || account.provider === "codex"),
+	);
+	const pinned = subscriptions.find((account) => accountProviderId(account.id) === provider);
+	const available = subscriptions.filter(
 		(account) =>
-			account.kind === "oauth" &&
-			(account.provider === "claude" || account.provider === "codex") &&
 			!account.disabled &&
 			!account.unavailable &&
 			!account.quotaExceeded &&
-			!(account.retryAfter && Date.parse(account.retryAfter) > Date.now()) &&
-			(!pinned || accountProviderId(account.id) === provider) &&
-			(!pool || pool === ALL_POOL || pool === familyOf(account.provider)),
+			!(account.retryAfter && Date.parse(account.retryAfter) > Date.now()),
 	);
-	if (serving) {
-		accounts.sort(
-			(left, right) => Number(matchesServingAccount(right, serving)) - Number(matchesServingAccount(left, serving)),
+	const sessionModel = (models: BrokerModel[]) => models.find((model) => model.id === active?.id);
+	if (pinned || pool) {
+		const accounts = available.filter(
+			(account) =>
+				(!pinned || account === pinned) && (!pool || pool === ALL_POOL || pool === familyOf(account.provider)),
 		);
+		if (serving) {
+			accounts.sort(
+				(left, right) =>
+					Number(matchesServingAccount(right, serving)) - Number(matchesServingAccount(left, serving)),
+			);
+		}
+		let served = false;
+		for await (const offer of offeredModels(client, accounts, sessionModel, signal)) {
+			served = true;
+			yield offer;
+		}
+		if (pinned || served) return;
 	}
+	const chatgptFirst = available.toSorted(
+		(left, right) => Number(right.provider === "codex") - Number(left.provider === "codex"),
+	);
+	yield* offeredModels(client, chatgptFirst, (models) => sessionModel(models) ?? models[0], signal);
+}
+
+/** Each account in order with the model `choose` picks from the ones it offers; accounts without one are skipped. */
+async function* offeredModels(
+	client: BrokerClient,
+	accounts: BrokerAccount[],
+	choose: (models: BrokerModel[]) => BrokerModel | undefined,
+	signal: AbortSignal,
+): AsyncGenerator<{ account: BrokerAccount; modelId: string }> {
 	for (const account of accounts) {
 		signal.throwIfAborted();
-		const models = await client.accountModels(account.key, signal);
-		const offered = models.find((model) => model.id === active?.id) ?? (pinned || pool ? undefined : models[0]);
+		const offered = choose(await client.accountModels(account.key, signal));
 		if (offered) yield { account, modelId: offered.id };
 	}
 }
@@ -167,7 +254,7 @@ async function* eligibleSubscriptions(
 async function searchAccount(
 	client: BrokerClient,
 	key: string,
-	request: { modelId: string; sessionId: string; query: string },
+	request: { modelId: string; sessionId: string; query: string; context?: string },
 	signal: AbortSignal,
 ): Promise<{ type: "found"; result: SearchResult } | { type: "limited"; message: string }> {
 	const connection = await client.connect(signal);
@@ -227,7 +314,7 @@ function parseResult(payload: unknown): SearchResult {
 	return {
 		provider: optionalText(field(payload, "provider")) ?? "unknown",
 		model: optionalText(field(payload, "model")),
-		answer: optionalText(field(payload, "answer"))?.slice(0, 16_000),
+		answer: optionalText(field(payload, "answer")),
 		sources,
 		...(inputTokens !== undefined ||
 		outputTokens !== undefined ||

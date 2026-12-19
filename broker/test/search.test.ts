@@ -1,8 +1,10 @@
 // Hosted web search: the broker sends each subscription search the way oh-my-pi's own web_search does.
 import { expect, test } from "bun:test";
+import { searchPrompt } from "../src/search.ts";
 import { accountKey, apiKey, fakeUpstream, harness, subscription } from "./fixtures.ts";
 
-const searchBody = (modelId: string, query: string) => JSON.stringify({ modelId, sessionId: "session-7", query });
+const searchBody = (modelId: string, query: string, extra: Record<string, unknown> = {}) =>
+	JSON.stringify({ modelId, sessionId: "session-7", query, ...extra });
 
 const search = (h: Awaited<ReturnType<typeof harness>>, account: string, body: string) =>
 	h.gateway.execute(
@@ -10,6 +12,30 @@ const search = (h: Awaited<ReturnType<typeof harness>>, account: string, body: s
 		`a.${accountKey(account)}`,
 		"/search",
 	);
+
+test("the search prompt asks for a list of evidence, with the caller's context line only when it sent context", () => {
+	expect(searchPrompt("node lts site:nodejs.org", "Checking which Node release is LTS.")).toBe(
+		[
+			'You are a search agent that gathers sources on the internet based on the intended key words "node lts site:nodejs.org".',
+			'Here is a little context from the last turn of the agent: "Checking which Node release is LTS."',
+			"You are to return a list of evidence with a concise and straightforward annotation on what each piece of evidence is and how it contributes to the search prompt. Include a small exact quote from the source if necessary.",
+			"Respond in the format of:",
+			"link",
+			"exact quote",
+			"annotation of what this source is",
+		].join("\n"),
+	);
+	expect(searchPrompt("node lts")).toBe(
+		[
+			'You are a search agent that gathers sources on the internet based on the intended key words "node lts".',
+			"You are to return a list of evidence with a concise and straightforward annotation on what each piece of evidence is and how it contributes to the search prompt. Include a small exact quote from the source if necessary.",
+			"Respond in the format of:",
+			"link",
+			"exact quote",
+			"annotation of what this source is",
+		].join("\n"),
+	);
+});
 
 test("a Claude subscription searches on its Haiku swap with OMP's search request", async () => {
 	const upstream = fakeUpstream(() =>
@@ -36,7 +62,13 @@ test("a Claude subscription searches on its Haiku swap with OMP's search request
 	const h = await harness(upstream.origin);
 	try {
 		await h.add("claude-plan", "claude", subscription("sk-ant-oat01-plan"), []);
-		const response = await search(h, "claude-plan", searchBody("claude-opus-5-5", "node lts site:nodejs.org"));
+		const response = await search(
+			h,
+			"claude-plan",
+			searchBody("claude-opus-5-5", "node lts site:nodejs.org", {
+				context: "  Checking which Node release is LTS.\n",
+			}),
+		);
 		expect(response.status).toBe(200);
 		expect(response.headers.get("x-credne-account")).toBe(accountKey("claude-plan"));
 		const result = (await response.json()) as { provider: string; answer: string; sources: { url: string }[] };
@@ -58,6 +90,10 @@ test("a Claude subscription searches on its Haiku swap with OMP's search request
 		// OMP's OAuth fingerprint: the billing header block with its cch attestation patched in, then the instructions.
 		expect(body.system[0].text).toMatch(/^x-anthropic-billing-header: .*cch=(?!00000)[0-9a-f]{5};/);
 		expect(JSON.stringify(body.system)).toContain("Always call web_search at least once");
+		// The caller's context reaches the search prompt trimmed.
+		expect(body.system.map((block: { text: string }) => block.text)).toContain(
+			searchPrompt("node lts site:nodejs.org", "Checking which Node release is LTS."),
+		);
 		expect(JSON.parse(body.metadata.user_id)).toMatchObject({ session_id: "session-7" });
 	} finally {
 		await h.close();
@@ -135,7 +171,7 @@ test("a ChatGPT subscription searches on GPT-6 Luna through the Codex backend wi
 			tool_choice: { type: "web_search" },
 			input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "node lts" }] }],
 		});
-		expect(body.instructions).toContain("Web research assistant");
+		expect(body.instructions).toBe(searchPrompt("node lts"));
 	} finally {
 		await h.close();
 		await upstream.server.stop(true);
@@ -150,6 +186,9 @@ test("search refuses API keys and pool routes, and a usage limit benches the acc
 	try {
 		await h.add("key", "claude-api", apiKey("sk-ant-key"), ["claude-opus-5-5"]);
 		expect((await search(h, "key", searchBody("claude-opus-5-5", "q"))).status).toBe(400);
+		await expect(search(h, "key", searchBody("claude-opus-5-5", "q", { context: ["not text"] }))).rejects.toThrow(
+			"context must be a string",
+		);
 		await expect(
 			h.gateway.execute(new Request("http://gateway-test", { method: "POST", body: "{}" }), "p.all", "/search"),
 		).rejects.toThrow("pinned account route");
