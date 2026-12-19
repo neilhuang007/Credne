@@ -16,7 +16,10 @@ export function modelName(resources: ResourceSnapshot | undefined, model: ModelR
 	);
 }
 
-export function thinkingLevels(resources: ResourceSnapshot | undefined, model: ModelRef | undefined): string[] {
+export function thinkingLevels(
+	resources: ResourceSnapshot | undefined,
+	model: ModelRef | undefined,
+): ModelThinkingLevel[] {
 	return (
 		resources?.models.find((entry) => entry.provider === model?.provider && entry.modelId === model?.modelId)
 			?.thinkingLevels ?? ["off"]
@@ -28,7 +31,7 @@ export function ThinkingControl({
 	value,
 	onChange,
 }: {
-	levels: string[];
+	levels: ModelThinkingLevel[];
 	value: ModelThinkingLevel;
 	onChange: (level: ModelThinkingLevel) => void;
 }) {
@@ -41,7 +44,7 @@ export function ThinkingControl({
 					aria-pressed={value === level}
 					key={level}
 					className={value === level ? "active" : undefined}
-					onClick={() => onChange(level as ModelThinkingLevel)}
+					onClick={() => onChange(level)}
 				>
 					{level}
 				</button>

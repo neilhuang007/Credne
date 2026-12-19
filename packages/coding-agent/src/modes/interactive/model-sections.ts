@@ -1,7 +1,8 @@
 // Groups /model choices into sections: one row per model alias under its vendor, and one section per local provider.
 import { type Api, type Model, modelsAreEqual } from "@earendil-works/pi-ai";
 import { getPinnedAccountModels } from "../../core/model-selection.ts";
-import { isBrokerProvider } from "../../extensions/accounts/catalog.ts";
+import { ACCOUNT_PROVIDER_PREFIX, accountProviderId, isBrokerProvider } from "../../extensions/accounts/catalog.ts";
+import type { AccountProviderSpec } from "../../extensions/accounts/provider.ts";
 import { findAliasRowOfModel, latestModelsByFamily, modelAliasRows } from "../../extensions/subagent/model-aliases.ts";
 
 export interface ModelSectionRow {
@@ -71,6 +72,31 @@ export function buildModelSections(
 		providerSection(model.provider).rows.push({ model, isCurrent: false });
 	}
 	return [...sections.values()];
+}
+
+export function buildAccountModelSections(
+	available: readonly Model<Api>[],
+	source: ModelSection | Model<Api>,
+	currentModel: Model<Api> | undefined,
+	getProvider: (id: string) => Pick<AccountProviderSpec, "name" | "poolAccounts"> | undefined,
+): ModelSection[] {
+	const targets = "rows" in source ? source.rows.map((row) => row.model) : [source];
+	const selected = "rows" in source ? undefined : source;
+	const pinned = selected?.provider.startsWith(ACCOUNT_PROVIDER_PREFIX) ? selected.provider : undefined;
+	const members = selected && !pinned ? getProvider(selected.provider)?.poolAccounts : undefined;
+	const memberIds = members && new Set(members.map((member) => accountProviderId(member.id)));
+	const families = new Set(targets.map((model) => findAliasRowOfModel(model.id) ?? model.id));
+	const accounts = new Map<string, ModelSection>();
+	for (const model of available) {
+		const { provider } = model;
+		if (!provider.startsWith(ACCOUNT_PROVIDER_PREFIX) || (pinned && provider !== pinned)) continue;
+		if (memberIds && !memberIds.has(provider)) continue;
+		const section = getSection(accounts, provider, getProvider(provider)?.name ?? provider);
+		section.rows.push({ model, isCurrent: modelsAreEqual(currentModel, model) });
+	}
+	return [...accounts.values()].filter(
+		(section) => pinned || section.rows.some(({ model }) => families.has(findAliasRowOfModel(model.id) ?? model.id)),
+	);
 }
 
 function getSection(sections: Map<string, ModelSection>, key: string, title: string): ModelSection {

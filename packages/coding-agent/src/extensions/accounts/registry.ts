@@ -34,6 +34,13 @@ const catalogClassifiers = [
 /** How long a model refresh waits for the broker's account and model lists, which may include live discovery. */
 const BROKER_REFRESH_TIMEOUT_MS = 15_000;
 
+/** Only enabled Claude and Codex subscriptions support saved usage resets. */
+export function supportsUsageReset(account: Pick<BrokerAccount, "kind" | "disabled" | "provider">): boolean {
+	if (account.kind !== "oauth" || account.disabled) return false;
+	const family = familyOf(account.provider);
+	return family === "claude" || family === "codex";
+}
+
 /** Registers broker accounts and pools from the cached catalog before contacting the daemon. */
 export class AccountRegistry {
 	private readonly pi: ExtensionAPI;
@@ -45,7 +52,7 @@ export class AccountRegistry {
 	/** The broker read in progress, shared by syncs and model refreshes that overlap. */
 	private reading: Promise<{ accounts: BrokerAccount[]; catalog: AccountCatalog }> | undefined;
 	/** The model refresh in progress, shared by every account provider it refreshes. */
-	private refreshing: Promise<void> | undefined;
+	private refreshing: Promise<BrokerAccount[] | undefined> | undefined;
 	/** oh-my-pi's identity of a model of any registered account or pool, read when a request is encoded. */
 	private readonly identify: OmpIdentityLookup = (providerId, modelId) =>
 		upstreamIdentity(this.provider(providerId)?.upstream, modelId);
@@ -94,6 +101,11 @@ export class AccountRegistry {
 		);
 	}
 
+	/** Match command completions against the same subscription rules as the live picker. */
+	isResetAccount(key: string): boolean {
+		return this.catalog.accounts.some((account) => account.key === key && supportsUsageReset(account));
+	}
+
 	/** The pinned-account provider whose broker key is `key`. */
 	accountByKey(key: string): AccountProviderSpec | undefined {
 		return this.specs.find((spec) => spec.target.type === "account" && spec.target.key === key);
@@ -121,11 +133,11 @@ export class AccountRegistry {
 	 * from a running broker, so subscription models the broker discovered since the last sync appear. Listing
 	 * models never starts the broker, and a failed read keeps the cached providers.
 	 */
-	async refreshFromBroker(signal: AbortSignal): Promise<void> {
+	refreshFromBroker(signal?: AbortSignal): Promise<BrokerAccount[] | undefined> {
 		this.refreshing ??= (async () => {
 			try {
 				const deadline = AbortSignal.timeout(BROKER_REFRESH_TIMEOUT_MS);
-				if (await this.client.connectExisting(deadline)) await this.reload(deadline);
+				if (await this.client.connectExisting(deadline)) return await this.reload(deadline);
 			} catch {
 				// The model selector reports refresh failures per provider; a stale account list is not one.
 			} finally {
@@ -133,7 +145,7 @@ export class AccountRegistry {
 			}
 		})();
 		// Every account provider of one refresh waits for the same read; each may stop waiting on its own signal.
-		await raceWithAbortSignal(this.refreshing, signal);
+		return raceWithAbortSignal(this.refreshing, signal);
 	}
 
 	/** Reads accounts and models from the broker, then registers the new catalog when it differs from the cached one. */
@@ -187,8 +199,15 @@ export class AccountRegistry {
 		}
 		for (const spec of specs)
 			this.pi.registerProvider(
-				createAccountProvider(spec, this.client, this.onServedBy, this.identify, (signal) =>
-					this.refreshFromBroker(signal),
+				createAccountProvider(
+					spec,
+					this.client,
+					this.onServedBy,
+					this.identify,
+					async (signal) => {
+						await this.refreshFromBroker(signal);
+					},
+					() => this.provider(spec.id),
 				),
 			);
 		this.specs = specs;

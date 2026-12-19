@@ -241,11 +241,23 @@
     },
     "app.accounts.mark": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Select or deselect the highlighted account"
+      "description": "Mark or unmark the viewed account for bulk actions"
+    },
+    "app.accounts.next": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "View the next account tab"
+    },
+    "app.accounts.previous": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "View the previous account tab"
+    },
+    "app.accounts.toggle": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Enable or disable the viewed account"
     },
     "app.accounts.toolbar": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Move focus between account actions and the list"
+      "description": "Move focus between account tabs and actions"
     },
     "app.accounts.manage": {
       "$ref": "#/$defs/KeybindingValue",

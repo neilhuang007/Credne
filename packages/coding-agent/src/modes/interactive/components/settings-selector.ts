@@ -35,18 +35,9 @@ import {
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 import { SelectSubmenu, SteppedSubmenu, type SteppedSubmenuStep } from "./settings-submenu.ts";
+import { getThinkingLevelDescription } from "./thinking-selector.ts";
 
 const MODEL_PICKER_LAYOUT = { minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 46 };
-
-const THINKING_DESCRIPTIONS: Record<ThinkingLevel, string> = {
-	off: "No reasoning",
-	minimal: "Very brief reasoning (~1k tokens)",
-	low: "Light reasoning (~2k tokens)",
-	medium: "Moderate reasoning (~8k tokens)",
-	high: "Deep reasoning (~16k tokens)",
-	xhigh: "Extra-high reasoning (~32k tokens)",
-	max: "Maximum reasoning",
-};
 
 const DEFAULT_PROJECT_TRUST_LABELS: Record<DefaultProjectTrust, string> = {
 	ask: "Ask",
@@ -667,14 +658,12 @@ export class SettingsSelectorComponent extends Container {
 							options: (ctx) => {
 								const model = defaultModelByValue.get(ctx.model);
 								if (!model) return [];
-								const levels = (
-									model.reasoning ? getSupportedThinkingLevels(model) : ["off"]
-								) as ThinkingLevel[];
+								const levels = getSupportedThinkingLevels(model);
 								const activeLevel = currentModelThinkingLevels[ctx.model];
 								const items: SelectItem[] = levels.map((level) => ({
 									value: level,
 									label: `${level === activeLevel ? "✓ " : "  "}${level}`,
-									description: THINKING_DESCRIPTIONS[level],
+									description: getThinkingLevelDescription(level),
 								}));
 								if (currentModelThinkingLevels[ctx.model] !== undefined) {
 									items.push({
@@ -700,12 +689,9 @@ export class SettingsSelectorComponent extends Container {
 								callbacks.onModelThinkingLevelRemove(model.provider, model.id);
 								delete currentModelThinkingLevels[selections.model];
 							} else {
-								callbacks.onModelThinkingLevelChange(
-									model.provider,
-									model.id,
-									selections.level as ThinkingLevel,
-								);
-								currentModelThinkingLevels[selections.model] = selections.level as ThinkingLevel;
+								const level = selections.level as ThinkingLevel;
+								callbacks.onModelThinkingLevelChange(model.provider, model.id, level);
+								currentModelThinkingLevels[selections.model] = level;
 							}
 						},
 						() => {
@@ -820,7 +806,7 @@ export class SettingsSelectorComponent extends Container {
 		items.splice(skillCommandsIndex + 1, 0, {
 			id: "show-hardware-cursor",
 			label: "Show hardware cursor",
-			description: "Use the terminal cursor instead of Pi's drawn cursor",
+			description: "Use the terminal cursor instead of the cursor drawn by the editor",
 			currentValue: config.showHardwareCursor ? "true" : "false",
 			values: ["true", "false"],
 		});

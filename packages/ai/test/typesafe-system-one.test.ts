@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { parseClassifierUsage } from "../src/api/classifier-shared.ts";
 import { classify } from "../src/api/typesafe-system-one.ts";
 import type { ClassifierContext, ClassifierModel } from "../src/types.ts";
 
@@ -47,6 +48,27 @@ const wireAnswers = {
 };
 
 describe("TypeSafe System One", () => {
+	it("preserves null descriptions for choices already labeled in the document", async () => {
+		const criteria = { L000: null, L001: null };
+		const result = await classify(
+			model,
+			{
+				state: { document: "L000| ready\nL001| complete" },
+				questions: { where: { type: "choice", instructions: "Which line shows completion?", criteria } },
+			},
+			{
+				apiKey: "secret",
+				fetch: async (_input, init) => {
+					expect(JSON.parse(String(init?.body)).questions.where.criteria).toEqual(criteria);
+					return Response.json({
+						answers: { where: { type: "choice", choice: "L001", probabilities: { L001: 1 }, confidence: 1 } },
+					});
+				},
+			},
+		);
+		expect(result.answers.where).toMatchObject({ type: "choice", choice: "L001" });
+	});
+
 	it("maps public bool questions and answers to TypeSafe noul values", async () => {
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			const payload = JSON.parse(String(init?.body)) as {
@@ -80,6 +102,41 @@ describe("TypeSafe System One", () => {
 		expect(result.usage).toBeUndefined();
 		expect(pricedResult.usage).toMatchObject({ input: 308, output: 23, totalTokens: 331 });
 		expect(pricedResult.usage?.cost.total).toBeCloseTo(0.000012936, 12);
+		expect(pricedResult.usage?.cost.totalFromProvider).toBe(false);
+	});
+
+	it.each([0, 0.003])("uses a reported charge of %s without replacing catalog components", async (cost) => {
+		const result = await classify({ ...model, cost: { ...model.cost, input: 2, output: 4 } }, context, {
+			apiKey: "secret",
+			fetch: async () =>
+				Response.json({ answers: wireAnswers, usage: { input_tokens: 100, output_tokens: 20, cost } }),
+		});
+
+		expect(result.usage?.cost).toMatchObject({ total: cost, totalFromProvider: true });
+		expect(result.usage?.cost.input).toBeCloseTo(0.0002, 12);
+		expect(result.usage?.cost.output).toBeCloseTo(0.00008, 12);
+	});
+
+	it.each(["-1", "null", '"0.1"', "1e400"])("keeps the estimate for invalid wire cost %s", async (cost) => {
+		const result = await classify({ ...model, cost: { ...model.cost, input: 2 } }, context, {
+			apiKey: "secret",
+			// Use raw JSON so a number beyond the finite range survives serialization.
+			fetch: async () =>
+				new Response(`{"answers":${JSON.stringify(wireAnswers)},"usage":{"input_tokens":100,"cost":${cost}}}`),
+		});
+
+		expect(result.stopReason).toBe("stop");
+		expect(result.usage?.cost.total).toBeCloseTo(0.0002, 12);
+		expect(result.usage?.cost.totalFromProvider).toBe(false);
+	});
+
+	it.each(["openai-decisions", "cloudflare-workers-ai-system-one"])("keeps catalog pricing for %s", (api) => {
+		const usage = parseClassifierUsage(
+			{ input_tokens: 100, cost: 0.3 },
+			{ ...model, api, cost: { ...model.cost, input: 2 } },
+		);
+		expect(usage?.cost.totalFromProvider).toBe(false);
+		expect(usage?.cost.total).toBeCloseTo(0.0002, 12);
 	});
 
 	it("reports the per-level probabilities of a score answer, lowest level first", async () => {
@@ -136,7 +193,7 @@ describe("TypeSafe System One", () => {
 		expect(String(fetch.mock.calls[0]?.[0])).toBe("https://openrouter.ai/api/v1/systemone");
 		expect(result.stopReason).toBe("stop");
 		expect(result.answers.approved).toEqual({ type: "bool", probability: 0.95 });
-		// Priced from the catalog like chat usage; matches OpenRouter's reported cost.
+		expect(result.usage?.cost.totalFromProvider).toBe(true);
 		expect(result.usage?.cost.total).toBeCloseTo(0.000012936, 12);
 	});
 

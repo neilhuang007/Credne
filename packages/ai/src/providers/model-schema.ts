@@ -11,16 +11,17 @@ import {
 	str,
 	union,
 } from "@earendil-works/pi-schema";
+import { MODEL_THINKING_LEVEL_PATTERN, THINKING_LEVELS } from "../utils/model-operations.ts";
 import { openObject as object } from "./schema-builders.ts";
 
-export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-export const MODEL_THINKING_LEVELS = ["off", ...THINKING_LEVELS] as const;
+export { MODEL_THINKING_LEVEL_PATTERN, MODEL_THINKING_LEVELS, THINKING_LEVELS } from "../utils/model-operations.ts";
+
 export const MODEL_INPUT_MODALITIES = ["text", "image"] as const;
 export const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 export const MODEL_PROMPT_CACHE_RETENTIONS = ["short", "long"] as const;
 
 export const ThinkingLevelSchema = oneOf(THINKING_LEVELS);
-export const ModelThinkingLevelSchema = oneOf(MODEL_THINKING_LEVELS);
+export const ModelThinkingLevelSchema = str({ pattern: MODEL_THINKING_LEVEL_PATTERN.source });
 export const ModelInputModalitySchema = oneOf(MODEL_INPUT_MODALITIES);
 export const CacheRetentionSchema = oneOf(CACHE_RETENTIONS);
 
@@ -101,9 +102,11 @@ export const ModelInputLimitsSchema = object({
 	images: opt(ModelImageInputLimitsSchema),
 });
 
-export type ThinkingLevel = Static<typeof ThinkingLevelSchema>;
-export type ModelThinkingLevel = Static<typeof ModelThinkingLevelSchema>;
-export type ThinkingLevelMap = Static<typeof ThinkingLevelMapSchema>;
+type ProviderThinkingLevel = string & { readonly providerThinkingLevel: unique symbol };
+export type ThinkingLevel = Static<typeof ThinkingLevelSchema> | ProviderThinkingLevel;
+export type ModelThinkingLevel = "off" | ThinkingLevel;
+export type ThinkingLevelMap = Static<typeof ThinkingLevelMapSchema> &
+	Partial<Record<ProviderThinkingLevel, string | null>>;
 export type ModelInputModality = Static<typeof ModelInputModalitySchema>;
 export type CacheRetention = Static<typeof CacheRetentionSchema>;
 export type ModelPromptCache = Static<typeof ModelPromptCacheSchema>;

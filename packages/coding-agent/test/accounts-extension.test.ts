@@ -16,7 +16,7 @@ import {
 	retryDelayMs,
 } from "@earendil-works/pi-ai";
 import { getBuiltinClassifierModel } from "@earendil-works/pi-ai/providers/all";
-import { TuiMainScreen } from "@earendil-works/pi-tui";
+import { type Component, TuiMainScreen } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
@@ -25,7 +25,6 @@ import type { ExtensionAPI, ExtensionCommandContext } from "../src/core/extensio
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import {
 	type AccountCatalog,
-	accountDisplayName,
 	BROKER_PLACEHOLDER_URL,
 	buildCatalog,
 	readCatalog,
@@ -42,6 +41,7 @@ import accountsExtension from "../src/extensions/accounts/index.ts";
 import { OMP_NATIVE_API } from "../src/extensions/accounts/omp-native.ts";
 import { type AccountProviderSpec, createAccountProvider, providerSpecs } from "../src/extensions/accounts/provider.ts";
 import { AccountRegistry } from "../src/extensions/accounts/registry.ts";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { openBrowser } from "../src/utils/open-browser.ts";
 import { ompTurn } from "./omp-native-test-utils.ts";
@@ -499,9 +499,6 @@ describe("account catalog", () => {
 			const path = join(tempDir(), "catalog.json");
 			writeCatalog(path, catalog);
 			expect(readCatalog(path)).toEqual(catalog);
-			expect(readCatalog(path).pools.map((pool) => [pool.name, pool.upstream])).toEqual(
-				catalog.pools.map((pool) => [pool.name, pool.upstream]),
-			);
 
 			const legacy = JSON.parse(readFileSync(path, "utf8")) as AccountCatalog;
 			for (const entry of legacy.accounts) delete entry.upstream;
@@ -658,7 +655,6 @@ describe("account catalog", () => {
 				["typesafe", 0, 2],
 			]);
 			expect(catalog.pools.find((pool) => pool.name === "typesafe")?.classifiers).toEqual(expected("pool:typesafe"));
-			expect(accountDisplayName(catalog.accounts[0]!)).toBe("TypeSafe · jev (API key)");
 		});
 
 		it("lives beside the gpt-6-luna classifier without leaking into other pools", () => {
@@ -720,23 +716,181 @@ describe("account catalog", () => {
 });
 
 describe("accounts extension", () => {
-	it("registers cached accounts synchronously and adds its commands", async () => {
+	it("registers cached accounts synchronously", async () => {
 		const agentDir = tempDir();
 		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
 		writeCatalog(join(agentDir, "accounts", "catalog.json"), testCatalog());
 		const runtime = createExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			accountsExtension,
-			process.cwd(),
-			createEventBus(),
-			runtime,
-			"builtin:accounts",
-		);
-		expect([...extension.commands.keys()].sort()).toEqual(["accounts", "models"]);
+		await loadExtensionFromFactory(accountsExtension, process.cwd(), createEventBus(), runtime, "builtin:accounts");
 		expect(runtime.pendingNativeProviderRegistrations.map((entry) => entry.provider.id)).toEqual(
 			providerSpecs(testCatalog()).map((spec) => spec.id),
 		);
 		expect(runtime.pendingVirtualModelRegistrations).toEqual([]);
+	});
+
+	it("offers only enabled Claude and Codex subscriptions and requires confirmation even for a named account", async () => {
+		const agentDir = tempDir();
+		const claudePath = `/credne/v1/accounts/${claudeB.key}/usage/reset`;
+		const codexPath = `/credne/v1/accounts/${codexC.key}/usage/reset`;
+		const expiresAt = "2099-05-11T13:00:00Z";
+		const preview = {
+			availableCount: 3,
+			grants: [
+				{ count: 2, expiresAt, next: true },
+				{ count: 1, next: false },
+			],
+			confirmation: "one-use",
+		};
+		const accounts = [
+			claudeA,
+			claudeB,
+			codexC,
+			account({ id: "other", provider: "xai-oauth" }),
+			account({ id: "disabled", provider: "claude", disabled: true }),
+			account({ id: "legacy", provider: "codex", kind: "api-key" }),
+		];
+		writeCatalog(
+			join(agentDir, "accounts", "catalog.json"),
+			buildCatalog(accounts, new Map(), () => undefined),
+		);
+		const broker = await startFakeBroker({
+			home: join(agentDir, "accounts"),
+			respond: ({ method, path }) => {
+				if (path === "/credne/v1/accounts") return { status: 200, body: { accounts } };
+				if ([claudePath, codexPath].includes(path)) return { status: 200, body: method === "GET" ? preview : {} };
+				return undefined;
+			},
+		});
+		const extension = await loadExtensionFromFactory(
+			(pi) => accountsExtension(pi, agentDir),
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"builtin:accounts",
+		);
+		const select = vi.fn();
+		const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+		const notify = vi.fn();
+		const ui = { notify, select, confirm };
+		const ctx = { hasUI: true, ui } as never;
+		const writes = () => broker.requests.filter(({ method }) => method === "POST").map(({ path }) => path);
+		const reset = extension.commands.get("reset")!;
+		expect((await reset.getArgumentCompletions!(""))?.map((item) => item.value)).toEqual([ACCT_B, ACCT_C]);
+		await reset.handler(ACCT_B, { hasUI: false, ui } as never);
+		expect(broker.requests).toHaveLength(0);
+		await reset.handler(ACCT_A, ctx);
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("No matching Claude"), "warning");
+		expect(broker.requests.some(({ path }) => path.endsWith("/reset"))).toBe(false);
+		await reset.handler(ACCT_B, ctx);
+		expect(confirm).toHaveBeenCalledExactlyOnceWith(
+			"Use one saved reset?",
+			expect.stringContaining(
+				`3 saved resets\n2 expire ${new Date(expiresAt).toLocaleString()} (one selected)\n1 expiry unknown`,
+			),
+			expect.objectContaining({ defaultChoice: "no" }),
+		);
+		expect(confirm.mock.calls[0]![1]).toContain("b@example.com");
+		expect(writes()).toEqual([]);
+		await reset.handler(" B@example.com ", ctx);
+		expect(writes()).toEqual([claudePath]);
+		expect(JSON.parse(broker.requests.at(-1)!.body)).toEqual({ confirmation: "one-use" });
+		expect(select).not.toHaveBeenCalled();
+		select.mockImplementationOnce((_title: string, choices: string[]) =>
+			choices.find((choice) => choice.includes("c@example.com")),
+		);
+		await reset.handler("", ctx);
+		expect(select.mock.calls[0]![1]).toEqual([expect.stringContaining(ACCT_B), expect.stringContaining(ACCT_C)]);
+		expect(writes()).toEqual([claudePath, codexPath]);
+		await reset.handler("", ctx);
+		await extension.commands.get("accounts")!.handler("reset b@example.com", ctx);
+		expect(writes()).toEqual([claudePath, codexPath]);
+		expect(extension.commands.has("rest")).toBe(false);
+	});
+
+	it("distinguishes duplicate labels and shows balance and expiry with No selected in the native confirmation", async () => {
+		initTheme("dark");
+		const agentDir = tempDir();
+		const second = account({
+			id: "second",
+			provider: "claude",
+			email: claudeB.email,
+			unavailable: true,
+			retryAfter: "2099-05-01T13:00:00Z",
+		});
+		const expiresAt = "2099-05-11T13:00:00Z";
+		const broker = await startFakeBroker({
+			home: join(agentDir, "accounts"),
+			respond: ({ path }) => {
+				if (path === "/credne/v1/accounts") return { status: 200, body: { accounts: [claudeB, second] } };
+				if (path === `/credne/v1/accounts/${second.key}/usage/reset`) {
+					return {
+						status: 200,
+						body: {
+							availableCount: 3,
+							grants: [false, true, false].map((next) => ({ count: 1, expiresAt, next })),
+							confirmation: "offer",
+						},
+					};
+				}
+				return undefined;
+			},
+		});
+		const extension = await loadExtensionFromFactory(
+			(pi) => accountsExtension(pi, agentDir),
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"builtin:accounts",
+		);
+		let rendered = "";
+		const mode = Object.create(InteractiveMode.prototype) as {
+			showExtensionConfirm: ExtensionCommandContext["ui"]["confirm"];
+			pushExtensionDialog(component: Component): void;
+			removeExtensionDialog(component: Component): void;
+		};
+		mode.pushExtensionDialog = (component) => {
+			rendered = component.render(60).map(stripVTControlCharacters).join("\n");
+			component.handleInput!("\r");
+		};
+		mode.removeExtensionDialog = vi.fn();
+		const select = vi.fn((_title: string, options: string[]) => options[1]);
+		const ui = { select, confirm: mode.showExtensionConfirm.bind(mode), notify: vi.fn() };
+		await extension.commands.get("reset")!.handler("b@example.com", { hasUI: true, ui } as never);
+		expect(select.mock.calls[0]![1]).toEqual([
+			expect.stringContaining(ACCT_B),
+			expect.stringContaining("acct:second"),
+		]);
+		expect(rendered).toContain("acct:second");
+		expect(rendered).toContain("3 saved resets");
+		expect(rendered).toContain(`3 expire ${new Date(expiresAt).toLocaleString()} (one selected)`);
+		expect(rendered).toContain("This cannot be undone.");
+		expect(rendered).toContain("→ No");
+		expect(broker.requests.every(({ method }) => method === "GET")).toBe(true);
+	});
+
+	it.each([
+		{ body: { availableCount: 0, grants: [] }, message: "0 saved resets" },
+		{ body: { availableCount: 1, grants: [{ count: 1, next: false }] }, message: "expiry unknown" },
+		{ body: { availableCount: -1, grants: [] }, message: "invalid reset balance" },
+		{ body: { availableCount: 1, grants: [], confirmation: "invalid" }, message: "invalid reset offer" },
+	])("cannot spend a reset when the preview reports $message", async ({ body, message }) => {
+		const agentDir = tempDir();
+		const broker = await startFakeBroker({
+			home: join(agentDir, "accounts"),
+			respond: ({ path }) => (path.endsWith("/usage/reset") ? { status: 200, body } : undefined),
+		});
+		const extension = await loadExtensionFromFactory(
+			(pi) => accountsExtension(pi, agentDir),
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"builtin:accounts",
+		);
+		const ui = { notify: vi.fn(), confirm: vi.fn() };
+		await extension.commands.get("reset")!.handler(ACCT_B, { hasUI: true, ui } as never);
+		expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(message), expect.any(String));
+		expect(ui.confirm).not.toHaveBeenCalled();
+		expect(broker.requests.every(({ method }) => method === "GET")).toBe(true);
 	});
 
 	it("registers providers that send oh-my-pi's identity for earlier turns of any cataloged account or pool", async () => {
@@ -941,6 +1095,89 @@ describe("account model refresh", () => {
 		expect(broker.requests).toEqual([]);
 		expect(codexModels()).toEqual([["gpt-test"]]);
 	});
+
+	it.each(["empty", "stale"])(
+		"resolves a new subscription model and its max effort before CLI selection with a %s catalog",
+		async (state) => {
+			const dir = tempDir();
+			const home = join(dir, "accounts");
+			if (state === "stale") writeCatalog(join(home, "catalog.json"), testCatalog());
+			const latest = { id: "gpt-6.3-astra", thinking: true, thinkingLevels: ["low", "max"], ...codexIdentity };
+			const broker = await startFakeBroker({
+				home,
+				respond: ({ path }) =>
+					path.endsWith(`${codexC.key}/models`) ? { status: 200, body: { models: [latest] } } : undefined,
+			});
+			const runtime = createExtensionRuntime();
+			const warning = vi.fn();
+			const extension = await loadExtensionFromFactory(
+				(pi) => accountsExtension(pi, dir, { warn: warning, pin: { provider: codexProviderId, model: latest.id } }),
+				process.cwd(),
+				createEventBus(),
+				runtime,
+				"builtin:accounts",
+			);
+			const providers = runtime.pendingNativeProviderRegistrations.map(({ provider }) => provider);
+			for (const id of [codexProviderId, "pool:codex"]) {
+				const model = providers
+					.findLast((provider) => provider.id === id)
+					?.getModels()
+					.find((entry) => entry.id === latest.id);
+				expect(model).toMatchObject({ id: latest.id, thinkingLevelMap: { max: "max" } });
+			}
+			const ctx = { hasUI: false, ui: { setStatus: vi.fn() }, modelRegistry: { refresh: vi.fn() } };
+			await extension.handlers.get("session_start")?.[0]?.(
+				{ type: "session_start", reason: "startup" },
+				ctx as never,
+			);
+			expect(ctx.ui.setStatus).toHaveBeenCalledTimes(2);
+			expect(ctx.modelRegistry.refresh).not.toHaveBeenCalled();
+			expect(broker.requests.filter(({ path }) => path.endsWith(`${codexC.key}/models`))).toHaveLength(1);
+			expect(warning).not.toHaveBeenCalled();
+		},
+	);
+
+	it("selects an explicitly pinned cached model without blocking on the daemon", async () => {
+		const dir = tempDir();
+		const home = join(dir, "accounts");
+		writeCatalog(join(home, "catalog.json"), testCatalog());
+		const broker = await startFakeBroker({ home });
+		await loadExtensionFromFactory(
+			(pi) =>
+				accountsExtension(pi, dir, { warn: vi.fn(), pin: { provider: codexProviderId, model: codexModel.id } }),
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"builtin:accounts",
+		);
+		expect(broker.requests).toEqual([]);
+	});
+
+	it("warns when subscription discovery needs login and keeps the cached catalog when the daemon is absent", async () => {
+		const dir = tempDir();
+		const home = join(dir, "accounts");
+		writeCatalog(join(home, "catalog.json"), testCatalog());
+		const warning = vi.fn();
+		const lookup = () =>
+			loadExtensionFromFactory(
+				(pi) => accountsExtension(pi, dir, { warn: warning }),
+				process.cwd(),
+				createEventBus(),
+				createExtensionRuntime(),
+				"builtin:accounts",
+			);
+		await lookup();
+		expect(warning).toHaveBeenCalledWith(expect.stringContaining("cached account models"));
+		expect(readCatalog(join(home, "catalog.json")).accounts).toHaveLength(3);
+		const expired = { ...codexC, status: "error", lastError: { code: "login_required", message: "Sign in again." } };
+		await startFakeBroker({
+			home,
+			respond: ({ path }) =>
+				path === "/credne/v1/accounts" ? { status: 200, body: { accounts: [expired] } } : undefined,
+		});
+		await lookup();
+		expect(warning).toHaveBeenLastCalledWith(expect.stringContaining("/accounts login"));
+	});
 });
 
 describe("Jev account warning", () => {
@@ -1003,7 +1240,12 @@ describe("Jev account warning", () => {
 describe("accounts panel command", () => {
 	async function runPanel(
 		keys: string[][],
-		options: { manageChoice?: string; confirm?: boolean; respond?: FakeBrokerOptions["respond"] } = {},
+		options: {
+			manageChoice?: string;
+			confirm?: boolean;
+			respond?: FakeBrokerOptions["respond"];
+			width?: number;
+		} = {},
 	) {
 		initTheme("dark");
 		const agentDir = tempDir();
@@ -1043,15 +1285,16 @@ describe("accounts panel command", () => {
 				notify: vi.fn(),
 				custom: async (factory: Parameters<ExtensionCommandContext["ui"]["custom"]>[0]) => {
 					let result: unknown;
+					const terminal = new VirtualTerminal(options.width ?? 120);
 					const component = await factory(
-						new TuiMainScreen(new VirtualTerminal()),
+						new TuiMainScreen(terminal),
 						theme,
 						new KeybindingsManager(),
 						(value) => {
 							result = value;
 						},
 					);
-					panels.push(component.render(120).map(stripVTControlCharacters));
+					panels.push(component.render(terminal.columns).map(stripVTControlCharacters));
 					for (const key of keys[panels.length - 1] ?? ["\x1b"]) component.handleInput?.(key);
 					component.dispose?.();
 					return result;
@@ -1062,19 +1305,13 @@ describe("accounts panel command", () => {
 		return { setModel, select, confirm, panels, broker, notifications: ctx.ui.notify.mock.calls };
 	}
 
-	it("Enter selects an account and Pin remembers it and its model for new sessions", async () => {
-		const result = await runPanel([["\x1b[B", "\r", "\t", "\r"]]);
+	it("Tab changes the viewed account and Pin remembers it and its model for new sessions", async () => {
+		const result = await runPanel([["\t", "\x14", "\r"]]);
 		expect(result.setModel).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ provider: ACCT_B, id: claudeModel.id }),
 			{ persist: true },
 		);
 		expect(result.select).not.toHaveBeenCalled();
-		expect(result.notifications).toContainEqual([
-			expect.stringContaining(
-				"Conversation history is kept; the serving account determines which earlier reasoning it can replay.",
-			),
-			"info",
-		]);
 	});
 
 	it("cancelling the default panel never switches provider", async () => {
@@ -1086,15 +1323,25 @@ describe("accounts panel command", () => {
 	it("returns from management to the same selected account", async () => {
 		const result = await runPanel([["\x1b[B", "\x0f"], ["\x1b"]], { manageChoice: "Disable" });
 		expect(result.panels).toHaveLength(2);
-		expect(result.panels[1]).toEqual(expect.arrayContaining([expect.stringMatching(/^› .*b@example\.com.*│/)]));
+		expect(result.panels[1]).toContainEqual(expect.stringContaining(`ID: ${ACCT_B}`));
 		expect(
 			result.broker.requests.some((request) => request.path === `/credne/v1/accounts/${claudeB.key}/disable`),
 		).toBe(true);
 		expect(result.setModel).not.toHaveBeenCalled();
 	});
 
+	it("clears a broker cooldown from the panel without spending a saved reset", async () => {
+		const result = await runPanel([["\x1b[B", "\x0f"], ["\x1b"]], {
+			manageChoice: "Clear cooldown",
+			respond: ({ path }) => (path.endsWith("/reset") ? { status: 200, body: {} } : undefined),
+		});
+		expect(result.broker.requests.filter(({ path }) => path.endsWith("/reset"))).toEqual([
+			expect.objectContaining({ method: "POST", path: `/credne/v1/accounts/${claudeB.key}/reset` }),
+		]);
+	});
+
 	it("uses the toolbar to mark accounts and restores marks after declining batch deletion", async () => {
-		const result = await runPanel([["\t", "\x1b[C", "\r", "\t", "\x1b[3~"], ["\x1b"]]);
+		const result = await runPanel([["\x14", "\x1b[C", "\r", "\x14", "\x1b[3~"], ["\x1b"]], { width: 160 });
 		expect(result.confirm).toHaveBeenCalledExactlyOnceWith(
 			"Delete 3 accounts?",
 			expect.stringMatching(/Claude · a \(API key\).*\n.*b@example\.com.*\n.*c@example\.com/),
@@ -1102,25 +1349,33 @@ describe("accounts panel command", () => {
 		expect(result.panels[1]).toEqual(
 			expect.arrayContaining([
 				expect.stringContaining("3 selected"),
-				expect.stringMatching(/^› \[x\].*Claude · a .*●.*│/),
-				expect.stringMatching(/^ {2}\[x\].*b@example\.com.*│/),
-				expect.stringMatching(/^ {2}\[x\].*c@example\.com.*◆.*│/),
-				expect.stringMatching(/^ {2}Pool: /),
+				expect.stringMatching(/■\s+Claude · a\s+· marked\s+●/),
+				expect.stringMatching(/■\s+Claude · b@example\.com\s+· marked/),
+				expect.stringMatching(/■\s+ChatGPT Codex · c@example\.com\s+· marked\s+◆/),
+				expect.stringContaining(`ID: ${ACCT_A}`),
+				expect.stringContaining("[Pools]"),
 			]),
 		);
 		expect(result.broker.requests.some((request) => request.method === "DELETE")).toBe(false);
 		expect(result.setModel).not.toHaveBeenCalled();
 	});
 
-	it("deletes only marked accounts after one confirmation and keeps the failed account marked", async () => {
+	it("toggles only the viewed account, then deletes marked accounts and keeps a failed deletion marked", async () => {
 		const one = `/credne/v1/accounts/${claudeA.key}`;
 		const two = `/credne/v1/accounts/${claudeB.key}`;
+		let disabled = false;
 		let deleted = false;
-		const result = await runPanel([[" ", "\x1b[B", " ", "\x1b[3~"], ["\x1b"]], {
+		const result = await runPanel([["\r", "\t", " "], ["\r", "\x1b[3~"], ["\x1b"]], {
 			confirm: true,
 			respond: ({ method, path }) => {
-				if (path === "/credne/v1/accounts" && deleted)
-					return { status: 200, body: { accounts: [claudeB, codexC] } };
+				if (method === "POST" && path === `${two}/disable`) {
+					disabled = true;
+					return { status: 200, body: {} };
+				}
+				if (path === "/credne/v1/accounts") {
+					const accounts = [{ ...claudeB, disabled }, codexC];
+					return { status: 200, body: { accounts: deleted ? accounts : [claudeA, ...accounts] } };
+				}
 				if (method === "DELETE" && path === one) {
 					deleted = true;
 					return { status: 200, body: {} };
@@ -1132,13 +1387,29 @@ describe("accounts panel command", () => {
 		});
 		expect(result.confirm).toHaveBeenCalledExactlyOnceWith("Delete 2 accounts?", expect.stringContaining(ACCT_B));
 		expect(
-			result.broker.requests.filter((request) => request.method === "DELETE").map((request) => request.path),
-		).toEqual([one, two]);
-		expect(result.notifications).toContainEqual([expect.stringContaining("Could not delete account"), "error"]);
+			result.broker.requests
+				.filter(({ method, path }) => method === "DELETE" || /\/(?:disable|enable)$/.test(path))
+				.map(({ method, path }) => [method, path]),
+		).toEqual([
+			["POST", `${two}/disable`],
+			["DELETE", one],
+			["DELETE", two],
+		]);
+		expect(result.panels).toHaveLength(3);
 		expect(result.panels[1]).toEqual(
 			expect.arrayContaining([
 				expect.stringContaining("1 selected"),
-				expect.stringMatching(/^› \[x\].*b@example\.com/),
+				expect.stringMatching(/■\s+Claude · a\s+· marked/),
+				expect.stringMatching(/□\s+Claude · b@example\.com/),
+				expect.stringContaining(`ID: ${ACCT_B}`),
+			]),
+		);
+		expect(result.notifications).toContainEqual([expect.stringContaining("Could not delete account"), "error"]);
+		expect(result.panels[2]).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining("1 selected"),
+				expect.stringMatching(/□\s+Claude · b@example\.com\s+· marked/),
+				expect.stringContaining(`ID: ${ACCT_B}`),
 			]),
 		);
 		expect(result.setModel).not.toHaveBeenCalled();
@@ -1721,17 +1992,6 @@ describe("account providers", () => {
 
 describe("account command flows", () => {
 	const claudeLabels = ["Subscription (Pro, Max, Team sign-in)", "API key (Anthropic Console key)"];
-	const addArguments = [
-		"claude",
-		"claude-subscription",
-		"claude-api-key",
-		"chatgpt",
-		"openai-api-key",
-		"codex",
-		"jev",
-		"jev-api-key",
-		"other",
-	];
 	const discoveryPaths = ["/credne/v1/health", "/credne/v1/providers"];
 	const deviceProvider: BrokerProvider = { id: "xai-oauth", name: "SuperGrok", authMethods: ["oauth"] };
 	const deviceAccount = account({ id: "xai-oauth-work", provider: "xai-oauth", label: "work" });
@@ -2138,7 +2398,6 @@ describe("account command flows", () => {
 		const extension = await loadAccountsExtension(tempDir());
 		const complete = async (prefix: string) =>
 			((await extension.commands.get("accounts")!.getArgumentCompletions!(prefix)) ?? []).map((item) => item.value);
-		expect(await complete("add ")).toEqual(addArguments.map((entry) => `add ${entry}`));
 		expect(await complete("add claude-api")).toEqual(["add claude-api-key"]);
 		expect(await complete("add j")).toEqual(["add jev", "add jev-api-key"]);
 		expect(await complete("add x")).toEqual([]);

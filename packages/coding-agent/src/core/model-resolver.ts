@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import chalk from "chalk";
 import { minimatch } from "minimatch";
-import { isValidThinkingLevel } from "../cli/args.ts";
+import { isValidThinkingLevel, resolveThinkingLevel } from "../cli/args.ts";
 import { USES_BROKER_AUTH } from "../config.ts";
 import { isBrokerProvider } from "../extensions/accounts/catalog.ts";
 import { findAliasRowOfModel, resolveAliasRow, resolveModelAlias } from "../extensions/subagent/model-aliases.ts";
@@ -140,7 +140,7 @@ export interface ModelReferenceRequest {
 	 * A trailing `:<suffix>` is only considered when the full text matches no model, since ids such as
 	 * OpenRouter's `qwen/qwen3-coder:exacto` contain colons.
 	 * - `none`: the suffix stays part of the id
-	 * - `strict`: a valid thinking level is parsed; any other suffix stays part of the id
+	 * - `strict`: a standard or model-supported thinking level is parsed; any other suffix stays part of the id
 	 * - `lenient`: like `strict`, but an invalid suffix is dropped with a warning
 	 */
 	thinkingSuffix: "none" | "strict" | "lenient";
@@ -278,21 +278,22 @@ function resolveText(
 	}
 
 	if (request.thinkingSuffix === "none") return { status: "not-found" };
-	const thinking = splitThinkingSuffix(text);
-	if (thinking) {
-		const inner = resolveText(thinking.base, request, pool, usable);
-		if (inner.status === "not-found") return inner;
-		// Only use this thinking level if no warning from inner recursion
-		return { ...inner, thinkingLevel: inner.warning ? undefined : thinking.thinkingLevel };
-	}
-	// Keep an invalid suffix as part of the id and fail, rather than resolve a different model
-	if (request.thinkingSuffix === "strict") return { status: "not-found" };
 	const colonIndex = text.lastIndexOf(":");
 	if (colonIndex === -1) return { status: "not-found" };
 
 	const suffix = text.substring(colonIndex + 1);
 	const inner = resolveText(text.substring(0, colonIndex), request, pool, usable);
 	if (inner.status === "not-found") return inner;
+	const thinkingLevel = resolveThinkingLevel(suffix, inner.status === "resolved" ? inner.model : undefined);
+	if (thinkingLevel !== undefined) {
+		// Only use this thinking level if no warning from inner recursion
+		return { ...inner, thinkingLevel: inner.warning ? undefined : thinkingLevel };
+	}
+	if (inner.status === "ambiguous" && inner.candidates.some((model) => resolveThinkingLevel(suffix, model))) {
+		return { ...inner, thinkingLevel: undefined };
+	}
+	// Keep an invalid suffix as part of the id and fail, rather than resolve a different model.
+	if (request.thinkingSuffix === "strict") return { status: "not-found" };
 	return {
 		...inner,
 		thinkingLevel: undefined,
@@ -383,6 +384,7 @@ function buildFallbackModel(providerModels: [Model<Api>, ...Model<Api>[]], model
 		...baseModel,
 		id: modelId,
 		name: modelId,
+		reasoningEfforts: undefined,
 	};
 }
 

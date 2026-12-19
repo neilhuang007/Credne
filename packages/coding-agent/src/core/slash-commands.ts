@@ -18,7 +18,11 @@ export interface BuiltinSlashCommand {
 
 export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "settings", description: "Open settings menu" },
-	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
+	{
+		name: "model",
+		description: USES_BROKER_AUTH ? "Select a model by family or account" : "Select model (opens selector UI)",
+		argumentHint: "<provider/model>",
+	},
 	{ name: "tree", description: "Navigate session tree (switch branches)" },
 	{ name: "thinking", description: "Set thinking level", argumentHint: "<level>" },
 	{ name: "effort", description: "Set reasoning effort level", argumentHint: "<level>" },

@@ -9,7 +9,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | Command | Description |
 |---|---|
 | `/settings` | Open settings |
-| `/model [provider/model]` | Select a model |
+| `/model [provider/model]` | Select a model. In Credne, press Right on a model or vendor to [browse exact versions by account](models.md#select-a-model). |
 | `/thinking [level]` | Set the thinking level |
 | `/effort [level]` | Set the reasoning effort level |
 | `/fast` | Toggle priority processing for OpenAI and ChatGPT Codex turns in this session. Fast mode starts off and may cost more. The footer shows `(fast)` beside the model while priority processing is active. |
@@ -17,8 +17,9 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/login [provider]` | Add provider authentication |
 | `/logout` | Remove provider authentication |
 | `/llama` | Manage models on the configured llama.cpp router |
-| `/accounts [subcommand]` | Browse accounts and pools, view live quotas and session estimates, or run status/list/switch/default/add/remove/enable/disable/reset ([Multiple Accounts](accounts.md)) |
-| `/models [account]` | Choose a model on a broker account or pool |
+| `/accounts [subcommand]` | Browse accounts and pools, view live quotas and session estimates, or run status/list/switch/default/add/login/remove/enable/disable ([Multiple Accounts](accounts.md)) |
+| `/reset [account]` | Review saved reset counts and expiry dates on a Claude or ChatGPT subscription and confirm using one ([Multiple Accounts](accounts.md#commands)) |
+
 
 ## Dictation
 

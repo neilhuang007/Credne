@@ -1,15 +1,16 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type {
-	Api,
-	ClassifierApi,
-	ClassifierModel,
-	Model,
-	ModelThinkingLevel,
-	ThinkingLevelMap,
+import {
+	type Api,
+	type ClassifierApi,
+	type ClassifierModel,
+	getSupportedThinkingLevels,
+	type Model,
+	type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
+import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { TYPESAFE_CLASSIFIER_MODELS } from "@earendil-works/pi-ai/providers/typesafe.models";
-import type { BrokerAccount, BrokerAccountKind, BrokerModel } from "./client.ts";
+import { type BrokerAccount, type BrokerAccountKind, type BrokerModel, parseReasoningEfforts } from "./client.ts";
 import { OMP_NATIVE_API, type OmpIdentity } from "./omp-native.ts";
 
 /** Prefix of providers that pin one broker account. */
@@ -146,6 +147,11 @@ export function readCatalog(path: string): AccountCatalog {
 		)
 		.map((entry) => ({
 			...entry,
+			models: entry.models.map((model) =>
+				model.reasoningEfforts === undefined
+					? model
+					: { ...model, reasoningEfforts: parseReasoningEfforts(model.reasoningEfforts) },
+			),
 			upstream: readUpstream(entry.upstream),
 			classifiers: readClassifiers(entry.classifiers, entry.provider),
 		}));
@@ -370,22 +376,38 @@ function poolModels(provider: string, members: readonly CachedAccount[]): Model<
 function mergePoolModel(provider: string, first: Model<Api>, models: readonly Model<Api>[]): Model<Api> {
 	if (models.length === 1) return { ...first, provider };
 	// Failover can use any member. Advertise only the limits and capabilities shared by the route.
+	const reasoningEfforts = sharedReasoningEfforts(models);
 	return {
 		...first,
 		provider,
 		contextWindow: Math.min(...models.map((model) => model.contextWindow)),
 		maxTokens: Math.min(...models.map((model) => model.maxTokens)),
 		input: first.input.filter((input) => models.every((model) => model.input.includes(input))),
-		reasoning: models.every((model) => model.reasoning),
+		reasoning: reasoningEfforts?.some((effort) => effort !== "none") ?? models.every((model) => model.reasoning),
+		...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
 		thinkingLevelMap: sharedThinkingLevelMap(first, models),
 	};
 }
 
-const THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+/** Intersect wire IDs, keeping the first live member's order instead of inheriting the first account's ladder. */
+function sharedReasoningEfforts(models: readonly Model<Api>[]): readonly string[] | undefined {
+	const live = models.find((model) => model.reasoningEfforts !== undefined)?.reasoningEfforts;
+	if (!live?.length) return live;
+	const memberEfforts = models.map((model) => model.reasoningEfforts ?? staticReasoningEfforts(model));
+	return live.filter((effort) => memberEfforts.every((efforts) => efforts.includes(effort)));
+}
+
+function staticReasoningEfforts(model: Model<Api>): string[] {
+	const supported = getSupportedThinkingLevels(model);
+	return MODEL_THINKING_LEVELS.flatMap((level) => {
+		if (!supported.includes(level)) return [];
+		return model.thinkingLevelMap?.[level] ?? (level === "off" ? [] : level);
+	});
+}
 
 function sharedThinkingLevelMap(first: Model<Api>, models: readonly Model<Api>[]): ThinkingLevelMap | undefined {
 	let result: ThinkingLevelMap | undefined;
-	for (const level of THINKING_LEVELS) {
+	for (const level of MODEL_THINKING_LEVELS) {
 		const firstValue = first.thinkingLevelMap?.[level];
 		const value = models.every((model) => model.thinkingLevelMap?.[level] === firstValue) ? firstValue : null;
 		if (value === undefined) continue;
@@ -445,7 +467,8 @@ function toPiModel(providerId: string, family: string, model: BrokerModel, looku
 		api: OMP_NATIVE_API,
 		provider: providerId,
 		baseUrl: BROKER_PLACEHOLDER_URL,
-		reasoning: known?.reasoning ?? model.thinking,
+		reasoning: model.reasoningEfforts?.some((effort) => effort !== "none") ?? known?.reasoning ?? model.thinking,
+		...(model.reasoningEfforts === undefined ? {} : { reasoningEfforts: model.reasoningEfforts }),
 		input,
 		cost: known?.cost ?? model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: known?.contextWindow ?? model.contextLength ?? 128_000,
@@ -463,11 +486,11 @@ function toPiModel(providerId: string, family: string, model: BrokerModel, looku
 
 function brokerThinkingLevelMap(model: BrokerModel): ThinkingLevelMap | undefined {
 	const levels = model.thinkingLevels;
-	if (!model.thinking || !levels?.some((level) => THINKING_LEVELS.some((supported) => supported === level))) {
+	if (!model.thinking || !levels?.some((level) => MODEL_THINKING_LEVELS.some((supported) => supported === level))) {
 		return undefined;
 	}
 	const map: ThinkingLevelMap = {};
-	for (const level of THINKING_LEVELS) {
+	for (const level of MODEL_THINKING_LEVELS) {
 		if (level !== "off") map[level] = levels.includes(level) ? level : null;
 	}
 	return map;

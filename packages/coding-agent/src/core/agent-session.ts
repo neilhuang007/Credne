@@ -4110,6 +4110,9 @@ export class AgentSession {
 		}
 
 		this.agent.state.model = refreshedModel;
+		if (currentModel.reasoningEfforts || refreshedModel.reasoningEfforts) {
+			this._applyThinkingLevel(this._preferredThinkingLevel, this._modelThinkingLevel);
+		}
 	}
 
 	private _bindExtensionCore(runner: ExtensionRunner): void {

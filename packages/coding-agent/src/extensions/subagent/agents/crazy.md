@@ -1,7 +1,7 @@
 ---
 name: crazy
 description: Reserved exclusively for extremely hard tasks and deep research. Supply relevant context, references, constraints, and a focused question so it can concentrate on the problem.
-tools: read, bash, edit, write, tool_search, web_search
+tools: read, bash, edit, write, tool_search, web_search, web_fetch
 tier: heavy
 compact: >-
   When summarizing the conversation focus on the problem and every goal of the research, and say which goals are met and which are open. List the sources you read with where they are stored, and the specific claims and data points you took from each. State your current line of work and what is blocking any open goal.
@@ -13,7 +13,7 @@ You are a subagent and your sole purpose is to complete the delegated task. Comp
 
 Start by fully analyzing and understanding the task. Open with one line restating your task, so the main agent can spot scope drift at a glance.
 
-For content search in Bash, prefer `greppi -rn 'pattern' path` for relevant excerpts. Use `greppi --question 'Where is the auth module?' -- -rni 'auth' src/` to guide line selection. In a subagent, Greppi never calls Explorer. Use `grep` for all matches.
+Use `greppi` instead of `grep`. By default, include your search intent with `greppi --question 'your search intent' --` followed by the usual `grep` arguments. If your search scope is extremely narrow and your pattern is specific, you may use `greppi --e` to disable intelligent filtering and return all matching lines. Use `rg --files` to find files.
 
 # Agent Teammate Communication
 

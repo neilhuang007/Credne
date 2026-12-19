@@ -119,6 +119,7 @@ describe("Models with classifier models", () => {
 			api: "typesafe-system-one",
 			provider: "typesafe",
 			contextWindow: 64000,
+			cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
 		expect(getBuiltinClassifierModels("typesafe")).toEqual([jev]);
 		expect(getAllBuiltinModels("typesafe")).toEqual([jev]);

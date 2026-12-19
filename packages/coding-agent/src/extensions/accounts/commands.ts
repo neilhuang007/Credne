@@ -4,17 +4,18 @@ import {
 	accountDisplayName,
 	accountProviderId,
 	familyOf,
+	familyTitle,
 	isBrokerProvider,
 	isLocalClaudeProvider,
 	sharedRouteFamily,
 } from "./catalog.ts";
-import type { BrokerAccount, BrokerClient, BrokerUsage } from "./client.ts";
+import type { BrokerAccount, BrokerClient, BrokerResetPreview, BrokerUsage } from "./client.ts";
 import { sessionAccountCosts } from "./costs.ts";
 import { enrollAccount, renewAccount } from "./enrollment.ts";
 import { choosePoolModelAccount } from "./model-choice.ts";
-import { type AccountPanelLayout, type AccountPanelResult, AccountsPanel } from "./panel.ts";
+import { type AccountPanelResult, AccountsPanel } from "./panel.ts";
 import type { AccountProviderSpec } from "./provider.ts";
-import type { AccountRegistry } from "./registry.ts";
+import { type AccountRegistry, supportsUsageReset } from "./registry.ts";
 
 export interface AccountCommandDeps {
 	pi: ExtensionAPI;
@@ -33,11 +34,7 @@ export const ACCOUNT_SUBCOMMANDS = [
 	"remove",
 	"enable",
 	"disable",
-	"reset",
 ] as const;
-
-/** The panel reopens after every action and on each `/accounts`, so a dragged divider is kept here. */
-const panelLayout: AccountPanelLayout = {};
 
 const LEGACY_CLAUDE_MESSAGE =
 	"Local Claude subscriptions are no longer supported. Sign in again with /accounts add claude-subscription, then select the broker account with /accounts switch. Existing credentials were left untouched.";
@@ -60,12 +57,12 @@ export async function showAccounts(deps: AccountCommandDeps, ctx: ExtensionComma
 					defaultId: deps.pi.getSettings().defaultProvider,
 					selectedId,
 					markedIds,
-					layout: panelLayout,
 					entries: deps.registry.providers().map((spec) => {
 						const account = accounts.find((entry) => entry.providerId === spec.id);
 						return {
 							id: spec.id,
 							name: spec.name,
+							tabLabel: account?.tabLabel ?? spec.name,
 							state: account
 								? `${account.state} · ${account.modelCount} models`
 								: spec.target.type === "pool"
@@ -80,13 +77,19 @@ export async function showAccounts(deps: AccountCommandDeps, ctx: ExtensionComma
 					}),
 					usage: (providerId, signal) => accountUsage(deps, accounts, providerId, signal),
 				}),
+			{
+				closeSidePanel: true,
+				overlay: true,
+				overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%" },
+			},
 		);
 		selectedId = result.selectedId;
 		if (result.action === "cancel") return;
 		if (result.action === "bulk") {
 			const ids = new Set(result.selectedIds);
 			const selected = accounts.filter((account) => ids.has(account.providerId) && !account.readOnly);
-			markedIds = await applyAccountActions(deps, ctx, selected, result.operation);
+			const failed = await applyAccountActions(deps, ctx, selected, result.operation);
+			markedIds = result.restoreMarks ?? failed;
 			continue;
 		}
 		markedIds = [];
@@ -160,48 +163,83 @@ export async function runAccountCommand(
 		case "remove":
 		case "enable":
 		case "disable":
-		case "reset": {
-			const accounts = managedAccounts(await deps.registry.sync(ctx));
-			const account = await chooseAccount(ctx, accounts, `${subcommand} account`, query);
-			if (account) {
-				await applyAccountActions(deps, ctx, [account], subcommand);
-				await deps.registry.sync(ctx);
-			}
+			await runAccountAction(deps, ctx, query, subcommand);
 			return;
-		}
 	}
 	ctx.ui.notify(`Usage: /accounts [${ACCOUNT_SUBCOMMANDS.join("|")}] [account]`, "warning");
 }
 
-/** `/models [account]`: list the models of the session's account, or of another one, and switch. */
-export async function showModels(deps: AccountCommandDeps, query: string, ctx: ExtensionCommandContext): Promise<void> {
-	if (isLocalClaudeProvider(query || ctx.model?.provider || "")) {
+/** Review one subscription's saved resets and return its key only after confirmed redemption. */
+export async function resetAccountUsage(
+	deps: AccountCommandDeps,
+	args: string,
+	ctx: ExtensionCommandContext,
+): Promise<string | undefined> {
+	const query = args.trim().replace(/\s+/g, " ");
+	if (isLocalClaudeProvider(query)) {
 		ctx.ui.notify(LEGACY_CLAUDE_MESSAGE, "warning");
 		return;
 	}
-	await deps.registry.sync(ctx);
-	const providers = deps.registry.providers().filter((spec) => !spec.disabled);
-	const candidates = query ? matchProviders(providers, query) : providers;
-	const current = query ? undefined : deps.registry.provider(ctx.model?.provider ?? "");
-	const spec =
-		current ??
-		(candidates.length === 1 ? candidates[0] : await chooseProvider(ctx, candidates, "Models of which account?"));
-	if (!spec) return;
-	const models = providerModels(ctx, spec);
 	if (!ctx.hasUI) {
-		ctx.ui.notify([`${spec.name}:`, ...models.map((model) => `  ${model.id}`)].join("\n"), "info");
+		ctx.ui.notify("Run /reset in interactive mode to review and confirm a saved reset.", "warning");
 		return;
 	}
-	await chooseAccountModel(deps, ctx, spec, models);
+	const subscriptions = (await deps.client.listAccounts(ctx.signal)).filter(supportsUsageReset);
+	const matches = managedAccounts(subscriptions).filter((account) => !query || accountMatches(account, query));
+	if (!matches.length) {
+		ctx.ui.notify("No matching Claude or ChatGPT subscription. Use /accounts to manage cooldowns.", "warning");
+		return;
+	}
+	const options = matches.map((account) => `${account.name} [${account.providerId}]`);
+	const choice = query && matches.length === 1 ? options[0] : await ctx.ui.select("Review saved resets", options);
+	if (!choice) return;
+	const account = matches[options.indexOf(choice)];
+	if (!account) return;
+	const preview = await deps.client.previewSubscriptionReset(account.key, ctx.signal);
+	const details = [choice, ...resetSummary(preview)].join("\n");
+	if (!preview.confirmation) {
+		ctx.ui.notify(`${details}\nNo saved reset can be used right now.`, "info");
+		return;
+	}
+	// A repeated Enter from the account picker must not spend a reset.
+	const dialog = { signal: ctx.signal, defaultChoice: "no" } as const;
+	if (!(await ctx.ui.confirm("Use one saved reset?", `${details}\nThis cannot be undone.`, dialog))) return;
+	await deps.client.resetSubscriptionUsage(account.key, preview.confirmation);
+	ctx.ui.notify(`Used one saved reset for ${account.name}.`, "info");
+	return account.key;
+}
+
+function resetSummary(preview: BrokerResetPreview): string[] {
+	const { availableCount, grants, cooldownUntil } = preview;
+	const lines = [`${availableCount} saved reset${availableCount === 1 ? "" : "s"}`];
+	const byExpiry = new Map<string | undefined, { count: number; selected: boolean }>();
+	let remaining = availableCount;
+	for (const { count, expiresAt, next } of grants) {
+		const group = byExpiry.get(expiresAt) ?? { count: 0, selected: false };
+		group.count += count;
+		group.selected ||= next;
+		byExpiry.set(expiresAt, group);
+		remaining -= count;
+	}
+	for (const [expiresAt, { count, selected }] of byExpiry) {
+		const expiry = expiresAt
+			? `${count === 1 ? "expires" : "expire"} ${new Date(expiresAt).toLocaleString()}`
+			: "expiry unknown";
+		const selection = count === 1 ? " (selected)" : " (one selected)";
+		lines.push(`${count} ${expiry}${selected ? selection : ""}`);
+	}
+	if (remaining > 0) lines.push(`${remaining} with unknown expiry`);
+	if (cooldownUntil && Date.parse(cooldownUntil) > Date.now())
+		lines.push(`Available again after ${new Date(cooldownUntil).toLocaleString()}.`);
+	return lines;
 }
 
 async function chooseAccountModel(
 	deps: AccountCommandDeps,
 	ctx: ExtensionCommandContext,
 	spec: AccountProviderSpec,
-	models = providerModels(ctx, spec),
 ): Promise<void> {
-	const model = await chooseModel(ctx, spec, models);
+	const model = await chooseModel(ctx, spec, providerModels(ctx, spec));
 	if (!model) return;
 	const selected =
 		spec.target.type === "pool"
@@ -272,6 +310,19 @@ export async function signInAgain(
 
 type AccountAction = "remove" | "enable" | "disable" | "reset";
 
+async function runAccountAction(
+	deps: AccountCommandDeps,
+	ctx: ExtensionCommandContext,
+	query: string,
+	action: Exclude<AccountAction, "reset">,
+): Promise<void> {
+	const accounts = await deps.registry.sync(ctx);
+	const account = await chooseAccount(ctx, managedAccounts(accounts), `${action} account`, query);
+	if (!account) return;
+	await applyAccountActions(deps, ctx, [account], action);
+	await deps.registry.sync(ctx);
+}
+
 async function applyAccountActions(
 	deps: AccountCommandDeps,
 	ctx: ExtensionCommandContext,
@@ -298,7 +349,12 @@ async function applyAccountActions(
 			return targets.map((account) => account.providerId);
 		}
 	}
-	const done = { remove: "Deleted", enable: "Enabled", disable: "Disabled", reset: "Cleared cooldown for" }[action];
+	const done = {
+		remove: "Deleted",
+		enable: "Enabled",
+		disable: "Disabled",
+		reset: "Cleared cooldown for",
+	}[action];
 	const completed: ManagedAccount[] = [];
 	const failed: string[] = [];
 	for (const account of targets) {
@@ -503,6 +559,7 @@ interface ManagedAccount {
 	key: string;
 	providerId: string;
 	name: string;
+	tabLabel: string;
 	state: string;
 	disabled: boolean;
 	readOnly: boolean;
@@ -518,6 +575,7 @@ function managedAccounts(accounts: readonly BrokerAccount[]): ManagedAccount[] {
 			key: account.key,
 			providerId,
 			name: accountDisplayName(account),
+			tabLabel: `${familyTitle(familyOf(account.provider))} · ${account.email ?? account.label ?? account.id}`,
 			state: accountState(account),
 			disabled: account.disabled,
 			readOnly: account.source === "config",

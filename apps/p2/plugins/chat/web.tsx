@@ -9,6 +9,7 @@ import {
 	grantMode,
 	type Held,
 	isChordError,
+	isThinkingLevel,
 	keptIn,
 	liveIn,
 	serveKeyed,
@@ -266,11 +267,15 @@ function useModelResources(fail: (error: unknown) => void) {
 	const { models } = usePageObjects();
 	const [resources, guess] = useOptimisticCall(
 		useReadable(models?.resources),
+		// settings.json holds p2's thinking levels only, as sessions do: the server refuses a level only a provider reports,
+		// so the guess leaves the settings as they are and the refusal shows.
 		(snapshot, choice: ModelChoice) =>
-			snapshot && {
-				...snapshot,
-				settings: { ...snapshot.settings, defaultModel: choice.model, thinkingLevel: choice.thinkingLevel },
-			},
+			snapshot && isThinkingLevel(choice.thinkingLevel)
+				? {
+						...snapshot,
+						settings: { ...snapshot.settings, defaultModel: choice.model, thinkingLevel: choice.thinkingLevel },
+					}
+				: snapshot,
 		fail,
 	);
 	const setDefault = (choice: ModelChoice) => {

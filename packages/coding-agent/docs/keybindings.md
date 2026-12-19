@@ -186,15 +186,18 @@ For an air-gapped machine, copy the model directories and prepare a wheelhouse w
 
 ### Accounts panel
 
-These actions apply inside `/accounts`. Up/Down highlight an account or pool without switching to it. Enter selects or deselects the highlighted account. Escape closes, and PageUp/PageDown scroll the details. These keys use the configurable `tui.select.*` actions.
+Inside `/accounts`, click a tab name or use Tab, Shift+Tab or the arrows to inspect an account without switching to it. Click the checkbox or press Space to change just that account. `■` means enabled and `□` means disabled. Enter marks or unmarks the viewed account for bulk actions. Escape closes the screen and PageUp/PageDown scroll the details.
 
-Selecting accounts does not change the highlighted provider. Tab moves focus between the list and toolbar. While the toolbar has focus, use Left/Right or Up/Down to choose an action and Enter to run it. You can also click the toolbar actions or the checkboxes next to accounts. Pin uses the one selected account, or the highlighted provider if none is selected, in this session and sets it as the default for new sessions. Enable, Disable, and Delete apply to selected accounts, or to the highlighted account if none are selected. Pools, cached accounts, and accounts from `config.yaml` cannot be selected or modified through the toolbar.
+Click a toolbar action or press Ctrl+T, choose an action with the arrows and press Enter. Ctrl+T returns focus to the tabs. Choose Pools to browse pools and Accounts to return. Pin uses the one selected account, or the highlighted provider if none is selected, in this session and sets it as the default for new sessions. Enable, Disable, and Delete apply to selected accounts, or to the highlighted account if none are selected. Pools, cached accounts, and accounts from `config.yaml` cannot be selected or modified through the toolbar.
 
 | Keybinding id | Default | Description |
 |---|---|---|
 | `app.accounts.add` | `ctrl+a` | Add an account |
-| `app.accounts.mark` | `space` | Select or deselect the highlighted account, like Enter |
-| `app.accounts.toolbar` | `tab` | Move focus between account actions and the list |
+| `app.accounts.mark` | `enter` | Mark or unmark the viewed account for bulk actions |
+| `app.accounts.next` | `tab` | View the next tab |
+| `app.accounts.previous` | `shift+tab` | View the previous tab |
+| `app.accounts.toggle` | `space` | Enable or disable only the viewed account |
+| `app.accounts.toolbar` | `ctrl+t` | Move focus between the toolbar and tabs |
 | `app.accounts.remove` | `delete` | Confirm deletion of the selected accounts, or the highlighted account if none are selected |
 | `app.accounts.manage` | `ctrl+o` | Manage the highlighted account |
 | `app.accounts.model` | `ctrl+l` | Choose a model on the highlighted account or pool and set it as the default |

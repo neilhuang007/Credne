@@ -9,7 +9,15 @@ import { createInterface } from "node:readline";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
-import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
+import {
+	type Args,
+	isValidThinkingLevel,
+	type Mode,
+	normalizeSessionName,
+	parseArgs,
+	printHelp,
+	resolveThinkingLevel,
+} from "./cli/args.ts";
 import {
 	type AuthCheckResult,
 	checkProviderAuth,
@@ -78,7 +86,7 @@ import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/setti
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
-import { builtInExtensions } from "./extensions/index.ts";
+import { builtInToolExtensions, getBuiltInModelExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
@@ -549,7 +557,7 @@ function buildSessionOptions(
 		const resolved = resolveCliModel({
 			cliProvider: parsed.provider,
 			cliModel: parsed.model,
-			cliThinking: parsed.thinking,
+			cliThinking: parsed.thinking === undefined ? undefined : resolveThinkingLevel(parsed.thinking),
 			inlineApiKey: Boolean(parsed.apiKey),
 			scopedModels,
 			defaultProvider: settingsManager.getDefaultProvider(),
@@ -565,9 +573,7 @@ function buildSessionOptions(
 			options.model = resolved.model;
 			// Allow "--model <pattern>:<thinking>" as a shorthand.
 			// Explicit --thinking still takes precedence (applied later).
-			if (!parsed.thinking && resolved.thinkingLevel) {
-				options.thinkingLevel = resolved.thinkingLevel;
-			}
+			options.thinkingLevel = resolved.thinkingLevel;
 		}
 	}
 
@@ -577,11 +583,6 @@ function buildSessionOptions(
 			settingsManager.getDefaultProvider(),
 			settingsManager.getDefaultModel(),
 		)?.model;
-	}
-
-	// An explicit CLI thinking level takes precedence over model-specific defaults.
-	if (parsed.thinking) {
-		options.thinkingLevel = parsed.thinking;
 	}
 
 	// Scoped models for Ctrl+P cycling
@@ -642,7 +643,6 @@ async function runMain(args: string[], options: MainOptions | undefined, protect
 	resetTimings();
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	setThemeJsonValidator(validateThemeJson);
-	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
@@ -671,6 +671,24 @@ async function runMain(args: string[], options: MainOptions | undefined, protect
 		process.exit(1);
 	}
 	const agentDir = getAgentDir();
+	const parsed = parseArgs(args);
+	const lookupWarnings: AgentSessionRuntimeDiagnostic[] = [];
+	const catalog = parsed.listModels !== undefined || parsed.models !== undefined;
+	const modelSpecificThinking = parsed.thinking !== undefined && !isValidThinkingLevel(parsed.thinking);
+	const lookup =
+		USES_BROKER_AUTH && !offlineMode && !parsed.help && (catalog || parsed.model || modelSpecificThinking);
+	const pin =
+		!catalog && !modelSpecificThinking && parsed.provider && parsed.model
+			? { provider: parsed.provider, model: parsed.model }
+			: undefined;
+	const extensionFactories = [
+		...getBuiltInModelExtensions(
+			agentDir,
+			lookup ? { pin, warn: (message) => lookupWarnings.push({ type: "warning", message }) } : undefined,
+		),
+		...builtInToolExtensions,
+		...(options?.extensionFactories ?? []),
+	];
 	const bootstrapSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
 	configureHttpDispatcher();
@@ -698,7 +716,6 @@ async function runMain(args: string[], options: MainOptions | undefined, protect
 		return;
 	}
 
-	const parsed = parseArgs(args);
 	if (USES_BROKER_AUTH && parsed.apiKey !== undefined) {
 		console.error(chalk.red(`--api-key is not supported. ${BROKER_AUTH_GUIDANCE}`));
 		process.exitCode = 1;
@@ -945,18 +962,31 @@ async function runMain(args: string[], options: MainOptions | undefined, protect
 			}
 		}
 
+		const requestedThinking =
+			parsed.thinking === undefined ? undefined : resolveThinkingLevel(parsed.thinking, sessionOptions.model);
 		const created = await createAgentSessionFromServices({
 			services,
 			sessionManager,
 			sessionStartEvent,
 			model: sessionOptions.model,
-			thinkingLevel: sessionOptions.thinkingLevel,
+			thinkingLevel: requestedThinking ?? sessionOptions.thinkingLevel,
 			scopedModels: sessionOptions.scopedModels,
 			tools: sessionOptions.tools,
 			excludeTools: sessionOptions.excludeTools,
 			noTools: sessionOptions.noTools,
 			customTools: sessionOptions.customTools,
 		});
+		if (parsed.thinking !== undefined && requestedThinking === undefined) {
+			const level = resolveThinkingLevel(parsed.thinking, created.session.model);
+			if (level !== undefined) {
+				created.session.setThinkingLevel(level);
+			} else {
+				diagnostics.push({
+					type: "warning",
+					message: `Invalid thinking level "${parsed.thinking}". Use a standard level or one supported by the selected model.`,
+				});
+			}
+		}
 		return {
 			...created,
 			services,
@@ -979,7 +1009,11 @@ async function runMain(args: string[], options: MainOptions | undefined, protect
 			applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
 			configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 
-			const startupDiagnostics = deduplicateDiagnostics([...startupSettingsDiagnostics, ...runtime.diagnostics]);
+			const startupDiagnostics = deduplicateDiagnostics([
+				...startupSettingsDiagnostics,
+				...lookupWarnings,
+				...runtime.diagnostics,
+			]);
 			if (parsed.help) {
 				reportDiagnostics(startupDiagnostics);
 				const extensionFlags = resourceLoader

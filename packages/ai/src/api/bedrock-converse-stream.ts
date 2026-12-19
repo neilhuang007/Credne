@@ -75,6 +75,7 @@ import {
 	buildBaseOptions,
 	clampMaxTokensToContext,
 	clampReasoning,
+	thinkingBudgetForLevel,
 } from "./simple-options.ts";
 import {
 	hasExceededStrictToolLimits,
@@ -1322,18 +1323,7 @@ function buildAdditionalModelRequestFields(
 					...(useBlockBinding ? { anthropic_beta: [THINKING_BINDING_CONTROLS_BETA] } : {}),
 				}
 			: (() => {
-					const defaultBudgets: Record<ThinkingLevel, number> = {
-						minimal: 1024,
-						low: 2048,
-						medium: 8192,
-						high: 16384,
-						xhigh: 16384, // Budget-based Claude clamps extended levels to high
-						max: 16384,
-					};
-
-					// Custom budgets only cover token-based levels through high.
-					const level = options.reasoning === "xhigh" || options.reasoning === "max" ? "high" : options.reasoning;
-					const budget = options.thinkingBudgets?.[level] ?? defaultBudgets[options.reasoning];
+					const budget = thinkingBudgetForLevel(options.reasoning, options.thinkingBudgets);
 
 					return {
 						thinking: {

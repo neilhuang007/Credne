@@ -14,6 +14,10 @@ import type {
 } from "../types.ts";
 import { ModelsError } from "./models-error.ts";
 
+export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const MODEL_THINKING_LEVELS = ["off", ...THINKING_LEVELS] as const;
+export const MODEL_THINKING_LEVEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 /** The type of a model. Models without `type` are chat models. */
 export function getModelType(model: AnyModel): ModelType {
 	return model.type ?? "chat";

@@ -10,6 +10,8 @@
 - Added `AssistantMessage.providerState`: opaque state the API that produced a response records on it and reads back from later requests over the same transcript. Other APIs ignore it.
 - Added the optional `prewarm(model, options)` method of `ProviderStreams` and `Provider` (`ConnectionPrewarmOptions`), which opens or keeps alive the connection of a model ahead of its next request without sending an inference request.
 - Added `serviceTier` to simple stream options so callers can request priority processing with OpenAI Responses and Codex Responses.
+* Classifier choice descriptions can be `null` when the input already labels each option.
+- Added optional `Model.reasoningEfforts` for provider-discovered reasoning levels. `getSupportedThinkingLevels` uses their order and exposes `none` as `off`.
 
 ### Changed
 

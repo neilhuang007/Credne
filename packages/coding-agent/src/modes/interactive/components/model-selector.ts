@@ -13,10 +13,11 @@ import { USES_BROKER_AUTH } from "../../../config.ts";
 import { getExactModelSelectionMatches } from "../../../core/model-resolver.ts";
 import type { ModelRuntime } from "../../../core/model-runtime.ts";
 import { getModelSelectionChoices } from "../../../core/model-selection.ts";
-import { ACCOUNT_PROVIDER_PREFIX } from "../../../extensions/accounts/catalog.ts";
+import { ACCOUNT_PROVIDER_PREFIX, isBrokerProvider } from "../../../extensions/accounts/catalog.ts";
+import { findAliasRowOfModel } from "../../../extensions/subagent/model-aliases.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
 import { filterModelSelection, getDistinctModelName, getModelSelectorSearchText } from "../model-search.ts";
-import { buildModelSections, type ModelSection } from "../model-sections.ts";
+import { buildAccountModelSections, buildModelSections, type ModelSection } from "../model-sections.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText, keyHint } from "./keybinding-hints.ts";
@@ -46,6 +47,12 @@ interface SectionEntry {
 
 type ListEntry = ModelEntry | SectionEntry;
 
+interface ModelPage {
+	models: ModelItem[];
+	sections: ModelSection[];
+	expandedSections?: Set<string>;
+}
+
 interface ScopedModelItem {
 	model: Model<any>;
 	thinkingLevel?: string;
@@ -73,7 +80,9 @@ function toModelItem(model: Model<any>): ModelItem {
 
 function isSameEntry(entry: ListEntry, other: ListEntry): boolean {
 	if (entry.type === "section") return other.type === "section" && other.section.key === entry.section.key;
-	return other.type === "model" && modelsAreEqual(entry.item.model, other.item.model);
+	if (other.type !== "model") return false;
+	if (entry.alias && other.alias) return findAliasRowOfModel(entry.item.id) === findAliasRowOfModel(other.item.id);
+	return modelsAreEqual(entry.item.model, other.item.model);
 }
 
 /**
@@ -96,13 +105,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.searchInput.focused = value;
 	}
 	private listContainer: Container;
-	private allModels: ModelItem[] = [];
+	private readonly familyPage: ModelPage = { models: [], sections: [] };
+	private accountPage?: ModelPage & { origin: ListEntry };
 	private scopedModelItems: ModelItem[] = [];
-	private activeModels: ModelItem[] = [];
-	private sections: ModelSection[] = [];
 	private aliasWidth = 0;
-	// Kept across catalog refreshes and searches. Set on first use: the section of the current model, else the first.
-	private expandedSections?: Set<string>;
 	private entries: ListEntry[] = [];
 	private selectedIndex: number = 0;
 	private currentModel?: Model<any>;
@@ -205,32 +211,58 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		void this.refreshModels();
 	}
 
+	private get activeModels(): ModelItem[] {
+		return this.scope === "scoped" ? this.scopedModelItems : (this.accountPage ?? this.familyPage).models;
+	}
+
 	private loadModelsFromSnapshot(): void {
 		const models = getModelSelectionChoices(
 			this.modelRuntime.getAvailableSnapshot(),
 			this.currentModel?.provider,
 		).map(toModelItem);
-		this.allModels = this.sortModels(models);
+		this.familyPage.models = this.sortModels(models);
 		this.scopedModels = this.scopedModels.map((scoped) => {
 			const refreshed = this.modelRuntime.getModel(scoped.model.provider, scoped.model.id);
 			return refreshed ? { ...scoped, model: refreshed } : scoped;
 		});
 		this.scopedModelItems = this.scopedModels.map((scoped) => toModelItem(scoped.model));
-		this.activeModels = this.scope === "scoped" ? this.scopedModelItems : this.allModels;
-		this.sections = USES_BROKER_AUTH
+		this.familyPage.sections = USES_BROKER_AUTH
 			? buildModelSections(
-					this.allModels.map((item) => item.model),
+					this.familyPage.models.map((item) => item.model),
 					this.currentModel,
 					(provider) => this.modelRuntime.getProvider(provider)?.name,
 				)
 			: [];
 		this.aliasWidth = Math.max(
 			0,
-			...this.sections.flatMap((section) => section.rows.map((row) => row.alias?.length ?? 0)),
+			...this.familyPage.sections.flatMap((section) => section.rows.map((row) => row.alias?.length ?? 0)),
 		);
+		if (this.accountPage) this.loadAccountPage(this.accountPage.origin);
 		const currentIndex = this.activeModels.findIndex((item) => modelsAreEqual(this.currentModel, item.model));
 		this.selectedIndex =
 			currentIndex >= 0 ? currentIndex : Math.min(this.selectedIndex, Math.max(0, this.activeModels.length - 1));
+	}
+
+	private canBrowseAccounts(entry: ListEntry): boolean {
+		if (this.accountPage || !this.isGroupedView(this.searchInput.getValue())) return false;
+		return entry.type === "model"
+			? isBrokerProvider(entry.item.provider)
+			: entry.section.rows.some((row) => isBrokerProvider(row.model.provider));
+	}
+
+	private loadAccountPage(origin: ListEntry): void {
+		const sections = buildAccountModelSections(
+			this.modelRuntime.getAvailableSnapshot(),
+			origin.type === "section" ? origin.section : origin.item.model,
+			this.currentModel,
+			(provider) => this.modelRuntime.getProvider(provider),
+		);
+		this.accountPage = {
+			origin,
+			sections,
+			models: sections.flatMap((section) => section.rows.map((row) => toModelItem(row.model))),
+			expandedSections: this.accountPage?.expandedSections,
+		};
 	}
 
 	private async refreshModels(): Promise<void> {
@@ -321,7 +353,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private setScope(scope: ModelScope): void {
 		if (this.scope === scope) return;
 		this.scope = scope;
-		this.activeModels = this.scope === "scoped" ? this.scopedModelItems : this.allModels;
+		this.accountPage = undefined;
 		const currentIndex = this.activeModels.findIndex((item) => modelsAreEqual(this.currentModel, item.model));
 		this.selectedIndex = currentIndex >= 0 ? currentIndex : 0;
 		this.filterModels(this.searchInput.getValue());
@@ -371,9 +403,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private buildSectionEntries(): ListEntry[] {
-		if (this.sections.length === 0) return [];
+		const { sections } = this.accountPage ?? this.familyPage;
+		if (sections.length === 0) return [];
 		const expandedSections = this.getExpandedSections();
-		return this.sections.flatMap((section): ListEntry[] => {
+		return sections.flatMap((section): ListEntry[] => {
 			const isExpanded = expandedSections.has(section.key);
 			const header: SectionEntry = { type: "section", section, isExpanded };
 			if (!isExpanded) return [header];
@@ -392,10 +425,16 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	/** Callers only ask while sections are listed, so the first section exists when none holds the current model. */
 	private getExpandedSections(): Set<string> {
-		if (this.expandedSections) return this.expandedSections;
-		const currentSection = this.sections.find((section) => section.rows.some((row) => row.isCurrent));
-		this.expandedSections = new Set([(currentSection ?? this.sections[0]).key]);
-		return this.expandedSections;
+		const page = this.accountPage ?? this.familyPage;
+		if (page.expandedSections) return page.expandedSections;
+		const origin = this.accountPage?.origin;
+		const matchingAccount =
+			origin?.type === "model"
+				? page.sections.find((section) => section.rows.some((row) => row.model.id === origin.item.id))
+				: undefined;
+		const initial = matchingAccount ?? page.sections.find((section) => section.rows.some((row) => row.isCurrent));
+		page.expandedSections = new Set([(initial ?? page.sections[0]).key]);
+		return page.expandedSections;
 	}
 
 	private toggleSection(section: ModelSection): void {
@@ -416,6 +455,11 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		if (preferredIndex >= 0) return preferredIndex;
 		if (query) return 0;
 		if (this.isGroupedView(query)) {
+			const origin = this.accountPage?.origin;
+			if (origin?.type === "model") {
+				const match = this.entries.findIndex((entry) => entry.type === "model" && entry.item.id === origin.item.id);
+				if (match >= 0) return match;
+			}
 			const currentIndex = this.entries.findIndex((entry) => entry.type === "model" && entry.isCurrent);
 			return Math.max(0, currentIndex);
 		}
@@ -424,6 +468,14 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	private updateList(): void {
 		this.listContainer.clear();
+		if (this.accountPage) {
+			const back = this.searchInput.getValue()
+				? keyDisplayText("tui.select.cancel")
+				: `${keyDisplayText("tui.editor.cursorLeft")} or ${keyDisplayText("tui.select.cancel")}`;
+			this.listContainer.addChild(
+				new Text(theme.fg("muted", `  Account models · ${back} to return to families`), 0, 0),
+			);
+		}
 
 		const startIndex = Math.max(
 			0,
@@ -473,8 +525,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private getDetailText(entry: ListEntry): string {
-		if (entry.type === "model") return `  Model Name: ${entry.item.model.name}`;
-		return `  ${keyDisplayText("tui.select.confirm")} to ${entry.isExpanded ? "collapse" : "expand"}`;
+		const detail =
+			entry.type === "model"
+				? `  Model Name: ${entry.item.model.name}`
+				: `  ${keyDisplayText("tui.select.confirm")} to ${entry.isExpanded ? "collapse" : "expand"}`;
+		return this.canBrowseAccounts(entry)
+			? `${detail} · ${keyDisplayText("tui.editor.cursorRight")} for account models`
+			: detail;
 	}
 
 	private renderSectionRow(entry: SectionEntry, isSelected: boolean): string {
@@ -513,6 +570,23 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.entries.length, MAX_VISIBLE);
+		const selected = this.entries[this.selectedIndex];
+		if (
+			this.accountPage &&
+			(kb.matches(keyData, "tui.select.cancel") ||
+				(!this.searchInput.getValue() && kb.matches(keyData, "tui.editor.cursorLeft")))
+		) {
+			const { origin } = this.accountPage;
+			this.accountPage = undefined;
+			this.searchInput.setValue("");
+			this.filterModels("", origin);
+			return;
+		}
+		if (selected && kb.matches(keyData, "tui.editor.cursorRight") && this.canBrowseAccounts(selected)) {
+			this.loadAccountPage(selected);
+			this.filterModels("");
+			return;
+		}
 		if (kb.matches(keyData, "tui.input.tab")) {
 			if (this.scopedModelItems.length > 0) {
 				const nextScope: ModelScope = this.scope === "all" ? "scoped" : "all";
@@ -590,6 +664,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		if (
 			USES_BROKER_AUTH &&
 			this.scope === "all" &&
+			!this.accountPage &&
 			query &&
 			!query.includes("/") &&
 			query.toLowerCase() !== model.id.toLowerCase()

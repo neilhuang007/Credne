@@ -67,6 +67,8 @@ import {
 	getModelType,
 	imageErrorResult,
 	isModelType,
+	MODEL_THINKING_LEVEL_PATTERN,
+	MODEL_THINKING_LEVELS,
 } from "./utils/model-operations.ts";
 import { normalizeContext } from "./utils/transcript.ts";
 
@@ -1307,9 +1309,17 @@ export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
 	return usage.cost;
 }
 
-const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EXTENDED_THINKING_LEVELS: readonly ModelThinkingLevel[] = MODEL_THINKING_LEVELS;
 
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
+	if (model.reasoningEfforts !== undefined) {
+		const levels = new Set<ModelThinkingLevel>();
+		for (const effort of model.reasoningEfforts) {
+			if (MODEL_THINKING_LEVEL_PATTERN.test(effort))
+				levels.add(effort === "none" ? "off" : (effort as ModelThinkingLevel));
+		}
+		return levels.size ? [...levels] : ["off"];
+	}
 	if (!model.reasoning) return ["off"];
 
 	return EXTENDED_THINKING_LEVELS.filter((level) => {

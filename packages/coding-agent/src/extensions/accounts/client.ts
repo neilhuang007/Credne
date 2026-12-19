@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import type { ModelCostRates } from "@earendil-works/pi-ai";
+import { MODEL_THINKING_LEVEL_PATTERN } from "@earendil-works/pi-ai/providers/model-schema";
 import { Agent, fetch as directFetch, type RequestInit, type Response } from "undici";
 
 /** Discovery record the broker writes to `<home>/broker.json` once it serves requests. */
@@ -50,6 +51,14 @@ export interface BrokerQuotaWindow {
 	label: string;
 	usedPercent: number;
 	resetAt?: string;
+	durationMs?: number;
+	fetchedAt?: number;
+	recentPercentPerHour?: number;
+}
+
+interface QuotaSample {
+	at: number;
+	percent: number;
 }
 
 export interface BrokerCredit {
@@ -62,6 +71,14 @@ export interface BrokerCredit {
 export type BrokerUsage =
 	| { status: "available"; windows: BrokerQuotaWindow[]; credits: BrokerCredit[] }
 	| { status: "unavailable" | "unsupported"; reason: string; windows: []; credits: [] };
+
+/** A live balance with a confirmation only when the broker can spend a specific reset. */
+export interface BrokerResetPreview {
+	availableCount: number;
+	grants: { count: number; expiresAt?: string; next: boolean }[];
+	cooldownUntil?: string;
+	confirmation?: string;
+}
 
 /** A model an account or pool can serve, as reported by the broker. */
 export interface BrokerModel {
@@ -77,6 +94,8 @@ export interface BrokerModel {
 	maxCompletionTokens?: number;
 	thinking: boolean;
 	thinkingLevels?: string[];
+	/** Raw Codex effort IDs in provider order, present only for live discovery. */
+	reasoningEfforts?: string[];
 	inputModalities?: string[];
 	cost?: ModelCostRates;
 }
@@ -143,6 +162,7 @@ export class BrokerClient {
 	private connection: BrokerConnection | undefined;
 	private checkedAt = 0;
 	private connecting: Promise<BrokerConnection> | undefined;
+	private readonly quotaHistory = new Map<string, Map<string, QuotaSample[]>>();
 
 	constructor(options: BrokerClientOptions) {
 		this.home = options.home;
@@ -214,11 +234,44 @@ export class BrokerClient {
 
 	private async readUsage(key: string, connection: BrokerConnection, signal?: AbortSignal): Promise<BrokerUsage> {
 		const path = `/accounts/${encodeURIComponent(key)}/usage`;
-		return parseUsage(await this.requestConnected(connection, "GET", path, undefined, signal));
+		const usage = parseUsage(await this.requestConnected(connection, "GET", path, undefined, signal));
+		if (usage.status !== "available" || signal?.aborted) return usage;
+		const history = this.quotaHistory.get(key);
+		const current = new Map<string, QuotaSample[]>();
+		const now = Date.now();
+		for (const window of usage.windows) {
+			const { resetAt, usedPercent: percent } = window;
+			if (!resetAt || Date.parse(resetAt) <= now) continue;
+			const at = window.fetchedAt ?? now;
+			const id = `${window.label}\0${resetAt}`;
+			const samples = history?.get(id) ?? [];
+			current.set(id, samples);
+			const latest = samples.at(-1);
+			if (at > now || (latest && at < latest.at)) continue;
+			if (latest && percent < latest.percent) samples.length = 0;
+			while (samples.length && at - samples[0].at > 3_600_000) samples.shift();
+			const first = samples[0];
+			if (first && at - first.at >= 5 * 60_000 && percent > first.percent) {
+				window.recentPercentPerHour = ((percent - first.percent) * 3_600_000) / (at - first.at);
+			}
+			if (!samples.length || (latest && at - latest.at >= 60_000)) samples.push({ at, percent });
+		}
+		this.quotaHistory.set(key, current);
+		return usage;
 	}
 
 	async setDisabled(key: string, disabled: boolean): Promise<void> {
 		await this.request("POST", `/accounts/${key}/${disabled ? "disable" : "enable"}`);
+	}
+
+	async previewSubscriptionReset(key: string, signal?: AbortSignal): Promise<BrokerResetPreview> {
+		return parseResetPreview(
+			await this.request("GET", `/accounts/${encodeURIComponent(key)}/usage/reset`, undefined, signal),
+		);
+	}
+
+	async resetSubscriptionUsage(key: string, confirmation: string): Promise<void> {
+		await this.request("POST", `/accounts/${encodeURIComponent(key)}/usage/reset`, { confirmation });
 	}
 
 	async resetCooldown(key: string): Promise<void> {
@@ -227,6 +280,7 @@ export class BrokerClient {
 
 	async removeAccount(key: string): Promise<void> {
 		await this.request("DELETE", `/accounts/${key}`);
+		this.quotaHistory.delete(key);
 	}
 
 	/** Add an API key on its official provider route after validating its model access. */
@@ -485,6 +539,16 @@ function optionalStrings(data: unknown, name: string): string[] | undefined {
 	return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : undefined;
 }
 
+/** Reads raw discovery IDs from either the broker wire or the persisted catalog. */
+export function parseReasoningEfforts(value: unknown): string[] | undefined {
+	return Array.isArray(value)
+		? value.filter(
+				(effort): effort is string =>
+					typeof effort === "string" && effort !== "off" && MODEL_THINKING_LEVEL_PATTERN.test(effort),
+			)
+		: undefined;
+}
+
 function parseLoginAuthorization(data: unknown, state: string): BrokerLoginAuthorization {
 	const url = optionalString(data, "url");
 	if (!url || URL.parse(url)?.protocol !== "https:" || optionalString(data, "riskWarning")) {
@@ -521,7 +585,8 @@ function parseAccounts(data: unknown): BrokerAccount[] {
 		const id = optionalString(entry, "id");
 		const key = optionalString(entry, "key");
 		const provider = optionalString(entry, "provider");
-		if (!id || !key || !provider) return [];
+		const kind = field(entry, "kind");
+		if (!id || !key || !provider || (kind !== "oauth" && kind !== "api-key" && kind !== "api-credits")) return [];
 		const lastError = field(entry, "lastError");
 		const lastErrorMessage = optionalString(lastError, "message");
 		return [
@@ -529,7 +594,7 @@ function parseAccounts(data: unknown): BrokerAccount[] {
 				id,
 				key,
 				provider,
-				kind: parseKind(field(entry, "kind")),
+				kind,
 				source: optionalString(entry, "source") ?? "file",
 				label: optionalString(entry, "label"),
 				email: optionalString(entry, "email"),
@@ -582,7 +647,9 @@ function parseUsage(data: unknown): BrokerUsage {
 		) {
 			throw new BrokerError("Broker returned an invalid quota window");
 		}
-		return { label, usedPercent, resetAt };
+		const durationMs = optionalNumber(entry, "durationMs");
+		const fetchedAt = optionalNumber(entry, "fetchedAt");
+		return { label, usedPercent, resetAt, durationMs, fetchedAt };
 	});
 	const credits = rawCredits.map((entry): BrokerCredit => {
 		const label = optionalString(entry, "label");
@@ -605,8 +672,39 @@ function parseUsage(data: unknown): BrokerUsage {
 	return { status, windows, credits };
 }
 
-function parseKind(value: unknown): BrokerAccountKind {
-	return value === "api-key" || value === "api-credits" ? value : "oauth";
+function parseResetPreview(data: unknown): BrokerResetPreview {
+	const availableCount = optionalNumber(data, "availableCount");
+	const rows = field(data, "grants");
+	const cooldownUntil = optionalString(data, "cooldownUntil");
+	const confirmation = optionalString(data, "confirmation");
+	if (
+		availableCount === undefined ||
+		!Number.isSafeInteger(availableCount) ||
+		availableCount < 0 ||
+		!Array.isArray(rows) ||
+		(cooldownUntil && !Number.isFinite(Date.parse(cooldownUntil)))
+	) {
+		throw new BrokerError("Broker returned an invalid reset balance.");
+	}
+	const grants = rows.map((entry) => {
+		const count = optionalNumber(entry, "count");
+		const expiresAt = optionalString(entry, "expiresAt");
+		const next = field(entry, "next");
+		if (
+			count === undefined ||
+			!Number.isSafeInteger(count) ||
+			count < 1 ||
+			typeof next !== "boolean" ||
+			(expiresAt && !Number.isFinite(Date.parse(expiresAt)))
+		) {
+			throw new BrokerError("Broker returned an invalid saved reset.");
+		}
+		return { count, expiresAt, next };
+	});
+	if (confirmation && (!availableCount || grants.filter((grant) => grant.next).length !== 1)) {
+		throw new BrokerError("Broker returned an invalid reset offer.");
+	}
+	return { availableCount, grants, cooldownUntil, confirmation };
 }
 
 function parseModelKind(value: unknown): BrokerModel["kind"] {
@@ -639,6 +737,7 @@ function parseModels(data: unknown): BrokerModel[] {
 				maxCompletionTokens: optionalNumber(entry, "maxCompletionTokens"),
 				thinking: field(entry, "thinking") === true,
 				thinkingLevels: optionalStrings(entry, "thinkingLevels"),
+				reasoningEfforts: parseReasoningEfforts(field(entry, "reasoningEfforts")),
 				inputModalities: optionalStrings(entry, "inputModalities"),
 				cost: parseModelCost(field(entry, "cost")),
 			},

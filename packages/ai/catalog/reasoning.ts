@@ -1,7 +1,6 @@
-import type { ThinkingLevel, ThinkingLevelMap } from "../src/types.ts";
+import type { ThinkingLevelMap } from "../src/types.ts";
+import { THINKING_LEVELS } from "../src/utils/model-operations.ts";
 import type { ModelsDevReasoningOption } from "./sources/models-dev.ts";
-
-const THINKING_LEVELS: readonly ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**
  * Converts models.dev verified effort values into Pi's selectable thinking levels.

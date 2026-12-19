@@ -243,10 +243,11 @@ describe("tier profiles and data", () => {
 		}
 	});
 
-	it("reads an effort from agent frontmatter and ignores values that are not reasoning levels", () => {
+	it("uses a provider-defined profile effort only when the selected model advertises it", () => {
 		const root = projectWithAgents({
 			valid: agentFile("valid", "effort: xhigh"),
-			unknown: agentFile("unknown", "effort: turbo"),
+			custom: agentFile("custom", "effort: turbo"),
+			invalid: agentFile("invalid", "effort: not a level"),
 			numeric: agentFile("numeric", "effort: 3"),
 			none: agentFile("none", ""),
 		});
@@ -255,7 +256,11 @@ describe("tier profiles and data", () => {
 		const effortOf = (name: string) => agents.find((agent) => agent.name === name);
 
 		expect(effortOf("valid")?.effort).toBe("xhigh");
-		for (const name of ["unknown", "numeric", "none"]) {
+		const profile = { model: "custom-model", effort: effortOf("custom")?.effort };
+		const custom = { ...model("custom-model"), reasoningEfforts: ["none", "turbo"] };
+		expect(resolveOn([custom], {}, profile).thinkingLevel).toBe("turbo");
+		expect(() => resolveOn([model("parent")], { reasoningEffort: profile.effort })).toThrow(/does not support/);
+		for (const name of ["invalid", "numeric", "none"]) {
 			expect(effortOf(name)).toBeDefined();
 			expect(effortOf(name)?.effort).toBeUndefined();
 		}

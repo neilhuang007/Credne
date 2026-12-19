@@ -5,6 +5,7 @@ import { type Api, clampThinkingLevel, getSupportedThinkingLevels, type Model } 
 import { Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import { ModelThinkingLevelSchema } from "../../core/pi-ai-schemas.ts";
 import {
 	ACCOUNT_PROVIDER_PREFIX,
 	ALL_POOL,
@@ -26,15 +27,7 @@ export const dispatchModelSchema = Type.Optional(
 );
 
 /** Reasoning levels accepted by child dispatch tools. */
-export const reasoningEffortSchema = Type.Union([
-	Type.Literal("off"),
-	Type.Literal("minimal"),
-	Type.Literal("low"),
-	Type.Literal("medium"),
-	Type.Literal("high"),
-	Type.Literal("xhigh"),
-	Type.Literal("max"),
-]);
+export const reasoningEffortSchema = ModelThinkingLevelSchema;
 
 export interface DispatchSelection {
 	model?: string;

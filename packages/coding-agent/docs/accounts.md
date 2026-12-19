@@ -30,6 +30,12 @@ Stop a previous-version broker before starting this version. If the previous bac
 
 With no accounts configured, the extension registers no providers. Open `/accounts` to add one, or run `/accounts add`. If managed accounts already exist but the local model catalog is missing, opening `/accounts` starts the broker and rebuilds the catalog.
 
+### Proxy settings
+
+The broker uses the proxy environment of the Credne process that starts it. Set `PI_PROXY` for all providers or use `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`. Use `NO_PROXY` for host exceptions. Local communication with the broker stays direct.
+
+On Windows, if no general proxy variable is set, the broker uses the enabled manual proxy in Internet Options and its host exceptions. This applies to chat, hosted search, sign in, model discovery, usage and saved resets. If your browser relies on an extension or an automatic configuration script, set an explicit HTTP or HTTPS proxy URL.
+
 ## Adding accounts
 
 Run `/accounts add`. Choose `Claude account`, `ChatGPT account`, or `Other providers` to browse additional methods advertised by the installed broker. `/accounts add <provider-id> [api-key|oauth]` opens a provider directly. The list reflects OMP methods that Credne can actually enroll and route; it is not the full upstream OMP catalog. Choose by how you pay for the models:
@@ -63,7 +69,7 @@ Claude Console browser sign-in (`/accounts add claude-api-credits`) is no longer
 
 ## Accounts and providers
 
-In Credne, `/model` normally shows the model rather than one copy per account, as one row per model alias (`fable`, `astra`) that stands for the latest version served, grouped by vendor with the current vendor unfolded. A search lists every routed model as a flat list (see [Select a model](models.md#select-a-model)). When an interactive selection from a pool has several possible accounts, Credne asks which one to use before saving the model. Subscription accounts appear before API keys, and each option shows its exact model ID. Choosing an account pins it; choosing the pool keeps automatic failover. A session pinned to an account stays on it (see [Pinned accounts](#pinned-accounts)). When unrelated providers use the same ID and the broker cannot establish that they are the same model, choose the provider pool explicitly.
+In Credne, `/model` normally shows the model rather than one copy per account, as one row per model alias (`fable`, `astra`) that stands for the latest version served, grouped by vendor with the current vendor unfolded. A search lists every routed model as a flat list (see [Select a model](models.md#select-a-model)). When an interactive selection from a pool has several possible accounts, Credne asks which one to use before saving the model. Subscription accounts appear before API keys, and each option shows its exact model ID. Choosing an account pins it; choosing the pool keeps automatic failover. A session pinned to an account stays on it (see [Pinned accounts](#pinned-accounts)). When unrelated providers use the same ID and the broker cannot establish that they are the same model, choose the provider pool explicitly. For exact versions by account, press Right in `/model`; see [Select a model](models.md#select-a-model).
 
 To choose the payer instead of using pooled routing, use `/accounts switch` or an explicit `acct:<id>/<model>` selection. For example, `--model acct:claude-api-work/claude-sonnet-4-5` pins the session when that account and model are registered. A deliberate account restriction is never widened to the global pool by an alias.
 
@@ -102,16 +108,18 @@ The broker reads subscription models from the provider at startup. On demand it 
 
 For example, when a new Astra version appears on your account, `/model astra` selects the newest version available to you. An exact model choice stays in effect while it is available. When a saved version disappears, Credne looks for another version of that family on the same provider.
 
-Opening `/model` refreshes the account list from a running broker, so newly discovered models appear without starting a new session. Listing models never starts the broker.
+Opening `/model` refreshes the account list from a running broker. Credne also asks a running broker before resolving `--list-models`, `--models` or a new explicit `--model`. A known provider and model pair can start immediately from the cache. Listing models never starts the broker. If a refresh fails, Credne keeps the cached list. Use `/accounts login` if the account reports that it needs a fresh login.
+
+ChatGPT subscription models use the reasoning efforts advertised by the Codex API, in the order it reports them. Credne shows `none` as `off` and sends the selected effort ID unchanged. The account catalog caches these choices; before discovery, Credne uses the bundled capabilities. A pool with discovered efforts offers only those shared by every enabled account serving that model, using bundled capabilities for accounts without live effort data. Pin an account to use an effort that another account in the pool does not support.
 
 ## Subscription web search
 
-The built-in `web_search` tool runs the provider's hosted search on a Claude or ChatGPT subscription; API keys and public search engines are never used for it. The broker sends the search with oh-my-pi's own web search providers (vendored from oh-my-pi 19.0.0 in `broker/src/omp-search/`). Each request therefore uses the same endpoint, headers, body, system prompt and Claude request signing as a search in oh-my-pi itself:
+The built-in `web_search` tool runs the provider's hosted search on a Claude or ChatGPT subscription; API keys and public search engines are never used for it. The broker sends the search with oh-my-pi's own web search providers (vendored from oh-my-pi 19.0.0 in `broker/src/omp-search/`). Each request therefore uses the same endpoint, headers, body and Claude request signing as a search in oh-my-pi itself:
 
 - Claude: a separate Messages request with the `web_search_20250305` tool and the `web-search-2025-03-05` beta, on the session model's oh-my-pi search model (Claude Haiku 4.5), then on the session model if that fails.
 - ChatGPT: a Codex Responses request with the hosted `web_search` tool, on GPT-6 Luna, then on the session model.
 
-The tool sends only its query. A query with oh-my-pi `site:` or `-site:` directives is scoped by them: Claude applies them as domain filters and ChatGPT as search operators. As in oh-my-pi, the broker then removes every source and citation outside them; the tool result notes when it did, because the search model's summary may still draw on removed sources. A search with nothing inside them fails over to the next model. A session pinned to a subscription searches with that account only. A pool searches with a subscription in the pool that offers the session's model, and tries the next one after a usage limit. A search request is held on the account's credential like a chat request, so an environment API key can never answer it. Add a subscription with `/accounts add codex` or `/accounts add claude-subscription`. Searches count against the subscription's usage. The bundled explorer and deep-research (`crazy`) profiles include `web_search`; an extension that registers its own `web_search` replaces the built-in.
+Only the system prompt differs from oh-my-pi's: it asks the search model for a list of evidence rather than an answer, and the agent reads the pages itself (see [Searching the web](tool-designs.md#searching-the-web)). The tool sends its query and, as context, the text the agent wrote in the message that made the call or, when that message has none, earlier in the same turn. A query with oh-my-pi `site:` or `-site:` directives is scoped by them: Claude applies them as domain filters and ChatGPT as search operators. As in oh-my-pi, the broker then removes every source and citation outside them; the tool result notes when it did, because the search model's evidence list is not filtered and may still name removed sources. A search with nothing inside them fails over to the next model. A session pinned to a subscription searches with that account only. A pool searches with a subscription in the pool that offers the session's model, and tries the next one after a usage limit. Any other session, such as one pinned to an API key, on a pool with no available subscription that offers its model, or outside the broker, searches with every available subscription: ChatGPT subscriptions first, then Claude, trying the next after a usage limit. Each uses the session's model when the subscription offers it and the subscription's first model otherwise. A search request is held on the account's credential like a chat request, so an environment API key can never answer it. Add a subscription with `/accounts add codex` or `/accounts add claude-subscription`. Searches count against the subscription's usage. The bundled explorer and deep-research (`crazy`) profiles include `web_search`; an extension that registers its own `web_search` replaces the built-in.
 
 ## Pinned accounts
 
@@ -170,19 +178,25 @@ Jev is part of the intended setup, but Credne works without it. At session start
 | `/accounts login [account]` | Sign in again to an existing subscription. |
 | `/accounts remove [account]` | Remove a broker-managed account and delete its stored credential. Interactive mode asks for confirmation. |
 | `/accounts enable\|disable [account]` | Turn an account on or off without removing it. |
-| `/accounts reset [account]` | Clear the broker's cooldown for an account, for example after its usage window has reset. |
-| `/models [account]` | List the models of this session's provider. With an account name, list that account's models instead, and choose one to switch this session to it. |
+| `/model` | Select a model; browse exact model versions by account with Right. |
+| `/reset [account]` | Review saved resets and confirm using one on an enabled Claude or ChatGPT Codex subscription. Omit the account to choose one. |
 
-Selections in `/accounts`, `/models`, and `/model`, including model cycling, remember the model and account for the next new session across projects. Resuming an existing session restores that session's recorded selection; an explicit CLI model or project configuration can override the saved default.
+Selections in `/accounts` and `/model`, including model cycling, remember the model and account for the next new session across projects. Resuming an existing session restores that session's recorded selection; an explicit CLI model or project configuration can override the saved default.
 
-The singular `/account` command is no longer registered. All account commands and completions are under `/accounts`.
+Run `/reset` in interactive mode to see the selected subscription's saved reset count and expiry dates in local time. Missing dates appear as unknown. Claude chooses the next eligible reset. For Codex, Credne selects the available reset that expires soonest. If the provider allows a reset, choose **Yes** to spend one. **No** is selected by default. Escape cancels without spending a reset.
+
+If the provider refuses a reset, the broker keeps its cooldown. To clear just the local cooldown for any account, including an API key, open `/accounts` and choose **Clear cooldown** under account management.
+
+The singular `/account` command is no longer registered. Use `/accounts` for account management.
 
 ### Panel controls
 
-Accounts and pools are listed on the left. The right pane shows the highlighted row's identity, state, quota and session costs. Drag the divider between them to resize the list; the position is kept while Credne runs. On narrow terminals the details move below the list. The current session and saved default are marked separately when they differ. Disabled accounts are dimmed and labelled `(disabled)`.
+Opening `/accounts` closes `/diff` and fills the terminal. Each tab starts with a checkbox: `■` means enabled and `□` means disabled. The highlight includes the checkbox and the account name. The current session (●) and saved default (◆) are marked separately. Choose **Pools** to browse pool tabs, then **Accounts** to return.
 
-- Click a row or use Up/Down to inspect it without switching. Enter or Space selects or deselects the highlighted account without changing the payer.
-- The toolbar above the list keeps its pairs on one line: Pin, Select all and Clear, Enable and Disable, Add and Delete. Pin uses the one selected account, or the highlighted account or pool when none is selected, and makes it the default for new sessions, keeping the current model if possible. `Ctrl+L` chooses a specific model instead. Enable, Disable, and Delete apply to the selected accounts. Tab focuses the toolbar, arrows choose an action, and Enter runs it. Tab returns to the list. Pools, cached offline entries, and accounts managed in `config.yaml` cannot be selected for bulk changes.
+- Click a tab name, use the arrows, or press Tab or Shift+Tab to inspect usage and session costs without changing the payer. Hovering highlights a control without activating it.
+- Click the checkbox or press Space on the viewed tab to enable or disable just that account. Cached offline accounts and accounts managed in `config.yaml` are read-only.
+- Enter marks an account for bulk actions. The `marked` label is separate from its enabled checkbox. Enable, Disable, and Delete apply to marked accounts, or the viewed account when none are marked. Click an action or press `Ctrl+T`, use the arrows and press Enter. Press `Ctrl+T` again to return to the tabs.
+- Pin uses the one marked account, or the viewed account or pool when none is marked, and makes it the default for new sessions, keeping the current model if possible. `Ctrl+L` chooses a specific model instead.
 - Delete asks for confirmation and names the accounts whose stored credentials will be removed. Cancelling keeps the selection. If only some deletions succeed, the remaining failed accounts stay selected for retry. Disable an account instead to keep its credentials.
 - `Ctrl+O` opens individual account management, including clearing a cooldown. `Ctrl+R` refreshes usage. PageUp/PageDown scroll details; Escape closes without switching.
 
@@ -190,7 +204,9 @@ The shortcuts are configurable in [keybindings.json](keybindings.md). Loading us
 
 ### Usage and session costs
 
-Claude and ChatGPT Codex subscriptions show each provider-reported quota window (for example `5-hour` or `7-day`) as a bold label, a solid bar filled to the used share with its percent used, and the time until reset with the reset time in your local timezone. API keys and other accounts without reported usage show an explicit reason. Missing quota data or a failed provider request is unavailable, never 0% used. Clear cooldown only resets broker routing state; it does not reset your subscription allowance.
+Claude and ChatGPT Codex subscriptions show each provider-reported quota window (for example `5-hour` or `7-day`) as a bold label, a solid bar filled to the used share with its percent used, and the time until reset with the reset time in your local timezone. API keys and other accounts without reported usage show an explicit reason. Missing quota data or a failed provider request is unavailable, never 0% used. The panel's **Clear cooldown** action only resets broker routing state; it does not use a saved reset or change your subscription allowance.
+
+The vertical marker on a fixed-window bar shows the share of time elapsed. If the filled bar passes the marker, usage is ahead of an even pace. The forecast shows the estimated time until you hit the limit or the percentage you will have used by reset. It uses the change in this account's quota over the last hour of readings when available. With fewer than five minutes of recent readings or no measurable increase, it uses the window average once five minutes have elapsed. Resetting a window starts a new series.
 
 Provider-reported credits are separate from session cost estimates. Claude extra-usage values retain the provider's credit units; Codex credit balances retain provider credits. They are not converted into subscription charges.
 
@@ -200,7 +216,7 @@ Responses on any pool are shown separately as **unattributed pool totals**, excl
 
 An account can be named by part of its label, email or id. If exactly one account matches, the command uses it. If several match, Pi shows a list to choose from. Without interactive prompts, name the account exactly.
 
-Restart broker, found in `/accounts`, stops the shared broker. This reloads `config.yaml` (see "Configuration file" below). The broker is shared, so every Pi process is affected: a request in progress is interrupted, and the next request in any session starts a new broker. Use it only when the configuration file changed.
+Choose **Restart broker** in `/accounts` after changing `config.yaml` or proxy settings. This stops the shared broker and interrupts active requests in all sessions. The next request starts a new broker with the updated settings. If you changed environment variables, make that request from a session that inherited them.
 
 ## Footer
 

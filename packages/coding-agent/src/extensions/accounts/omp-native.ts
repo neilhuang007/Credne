@@ -11,6 +11,7 @@ import {
 	type CacheRetention,
 	type ConnectionPrewarmOptions,
 	calculateCost,
+	clampThinkingLevel,
 	contentText,
 	createAssistantMessageEventStream,
 	formatThrownValue,
@@ -32,7 +33,6 @@ import {
 	type TextContent,
 	type ThinkingBudgets,
 	type ThinkingContent,
-	type ThinkingLevel,
 	type Tool,
 	type ToolCall,
 	ToolCallArgumentsStream,
@@ -83,6 +83,7 @@ type OmpToolTimelineApiLookup = (modelId: string) => readonly OmpToolTimelineApi
 interface OmpRequestCatalog {
 	identify: OmpIdentityLookup;
 	toolTimelineApis?: OmpToolTimelineApiLookup;
+	currentModel?: (modelId: string) => Model<Api> | undefined;
 }
 
 interface OmpToolAddition {
@@ -215,7 +216,7 @@ interface OmpSampling {
 interface OmpOptions extends OmpSampling {
 	serviceTier?: "priority";
 	maxTokens?: number;
-	reasoning?: ThinkingLevel;
+	reasoning?: string;
 	thinkingBudgets?: ThinkingBudgets;
 	toolChoice?: ToolChoice;
 	sessionId?: string;
@@ -259,12 +260,14 @@ type OmpFrame = { type: "start" } | OmpBlockFrame | OmpDoneFrame | OmpErrorFrame
 /**
  * Streams of the `omp-native` API; the request model's base URL is the broker route the provider resolved.
  * `identify` resolves historical turns; `toolTimelineApis` opts each supported broker route model into tool additions.
+ * `currentModel` gives request encoding the latest route capabilities when a caller kept an older model object.
  */
 export function ompNativeStreams(
 	identify: OmpIdentityLookup,
 	toolTimelineApis?: OmpToolTimelineApiLookup,
+	currentModel?: OmpRequestCatalog["currentModel"],
 ): ProviderStreams {
-	const catalog = { identify, toolTimelineApis };
+	const catalog = { identify, toolTimelineApis, currentModel };
 	const stream = (model: Model<Api>, context: TranscriptContext, options?: OmpStreamOptions) =>
 		streamOmpNative(model, context, options, catalog);
 	return { stream, streamSimple: stream, prewarm };
@@ -417,7 +420,7 @@ function encodeRequest(
 			...(tools.length > 0 || inactive.length > 0 ? { tools: tools.map(encodeTool) } : {}),
 			...(inactive.length > 0 ? { inactiveTools: inactive.map(encodeTool) } : {}),
 		},
-		options: encodeOptions(model, context, options),
+		options: encodeOptions(model, context, options, catalog.currentModel?.(model.id) ?? model),
 		stream: true,
 		...(apis?.length && additions?.length ? { toolTimeline: { apis, additions } } : {}),
 	};
@@ -682,6 +685,7 @@ function encodeOptions(
 	model: Model<Api>,
 	context: TranscriptContext,
 	options: SimpleStreamOptions | undefined,
+	currentModel: Model<Api>,
 ): OmpOptions {
 	// The same base options Pi's own adapters use: the output cap fitted to the context window, and the model's,
 	// the thinking level's and the request's sampling parameters merged.
@@ -691,7 +695,7 @@ function encodeOptions(
 		...encodeSampling(base.samplingParams),
 		serviceTier: options?.serviceTier === "priority" ? "priority" : undefined,
 		maxTokens: base.maxTokens,
-		reasoning: options?.reasoning,
+		reasoning: encodeReasoning(currentModel, options?.reasoning),
 		thinkingBudgets: options?.thinkingBudgets,
 		toolChoice: options?.toolChoice,
 		// The broker locks the account credential to the exact session ID oh-my-pi will use, so every request needs one.
@@ -703,6 +707,14 @@ function encodeOptions(
 		headers: providerHeadersToRecord(base.headers),
 		metadata: base.metadata,
 	};
+}
+
+function encodeReasoning(model: Model<Api>, reasoning: SimpleStreamOptions["reasoning"]): string | undefined {
+	const efforts = model.reasoningEfforts;
+	if (efforts === undefined || (reasoning !== undefined && efforts.includes(reasoning))) return reasoning;
+	const level = reasoning === undefined ? "off" : clampThinkingLevel(model, reasoning);
+	const effort = level === "off" ? "none" : level;
+	return efforts.includes(effort) ? effort : undefined;
 }
 
 /** Wire names of the sampling parameters oh-my-pi has options for. Other keys of `samplingParams` are dropped. */

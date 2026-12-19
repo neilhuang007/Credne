@@ -704,7 +704,8 @@ export interface AssistantImages {
 export interface ClassifierChoiceQuestion {
 	type: "choice";
 	instructions: string;
-	criteria: Record<string, string>;
+	/** Use null when the state already labels the options, such as numbered source lines. */
+	criteria: Record<string, string | null>;
 }
 
 export interface ClassifierScoreQuestion {
@@ -885,6 +886,7 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	 */
 	type?: "chat";
 	reasoning: boolean;
+	reasoningEfforts?: readonly string[];
 	/**
 	 * Maps pi thinking levels to provider/model-specific values.
 	 * Missing keys use provider defaults. null marks a level as unsupported.

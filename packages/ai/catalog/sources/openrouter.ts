@@ -1,14 +1,17 @@
+import type { THINKING_LEVELS } from "../../src/providers/model-schema.ts";
 import { type OpenRouterModel, openRouterCost } from "../../src/providers/openrouter-api.ts";
-import type { ClassifierModel, ImageModel, Model, ThinkingLevel, ThinkingLevelMap } from "../../src/types.ts";
+import type { ClassifierModel, ImageModel, Model, ThinkingLevelMap } from "../../src/types.ts";
 import { getEffortThinkingLevelMap } from "../reasoning.ts";
 
 const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
 
+type OpenRouterEffort = (typeof THINKING_LEVELS)[number] | "none";
+
 export interface OpenRouterReasoningMetadata {
 	mandatory?: boolean;
 	default_enabled?: boolean;
-	supported_efforts?: Array<ThinkingLevel | "none">;
-	default_effort?: ThinkingLevel | "none";
+	supported_efforts?: OpenRouterEffort[];
+	default_effort?: OpenRouterEffort;
 }
 
 /** Convert OpenRouter's reasoning metadata into Pi model capabilities. */

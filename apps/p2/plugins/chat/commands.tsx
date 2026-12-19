@@ -124,7 +124,7 @@ function ThinkingPage() {
 					checked={level === choice.thinkingLevel}
 					onSelect={async () => {
 						await close();
-						await target.apply({ ...choice, thinkingLevel: thinkingLevelOf(level) }).catch(fail);
+						await target.apply({ ...choice, thinkingLevel: level }).catch(fail);
 					}}
 				/>
 			))}

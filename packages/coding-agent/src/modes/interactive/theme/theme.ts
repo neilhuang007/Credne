@@ -363,7 +363,7 @@ export class Theme {
 			case "max":
 				return (str: string) => this.fg("thinkingMax", str);
 			default:
-				return (str: string) => this.fg("thinkingOff", str);
+				return (str: string) => this.fg("accent", str);
 		}
 	}
 

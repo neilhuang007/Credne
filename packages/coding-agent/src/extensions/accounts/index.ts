@@ -11,8 +11,8 @@ import { type BrokerAccount, BrokerClient, type BrokerQuotaWindow, locateBrokerB
 import {
 	ACCOUNT_SUBCOMMANDS,
 	type AccountCommandDeps,
+	resetAccountUsage,
 	runAccountCommand,
-	showModels,
 	signInAgain,
 } from "./commands.ts";
 import { ADD_ARGUMENTS } from "./enrollment.ts";
@@ -33,14 +33,25 @@ export function createAccountBrokerClient(agentDir = getAgentDir()): BrokerClien
 	});
 }
 
+/** CLI selection happens before session_start. A known explicit pin already has a usable model. */
+export interface AccountModelLookup {
+	pin?: { provider: string; model: string };
+	warn: (message: string) => void;
+}
+
 /** Registers accounts and pools backed by the shared oh-my-pi daemon. */
-export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentDir()): void {
+export default function accountsExtension(
+	pi: ExtensionAPI,
+	agentDir = getAgentDir(),
+	lookup?: AccountModelLookup,
+): void | Promise<void> {
 	const client = createAccountBrokerClient(agentDir);
 	const home = client.home;
 
 	// The broker reports the account that served the last pool request in a response header.
 	let statusContext: ExtensionContext | undefined;
 	let sessionGeneration = 0;
+	let startupAccounts: BrokerAccount[] | undefined;
 	let servingAccountKey: string | undefined;
 	let quotaKey: string | undefined;
 	let quotaRequest: AbortController | undefined;
@@ -176,8 +187,11 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 		showCurrentAccount(ctx);
 		// Refresh only from an already running broker: opening a session must not start it.
 		void (async () => {
-			if (!(await client.connectExisting()) || generation !== sessionGeneration || !statusContext) return;
-			const accounts = await registry.sync(statusContext);
+			const fresh = startupAccounts;
+			startupAccounts = undefined;
+			if (!fresh && !(await client.connectExisting())) return;
+			if (generation !== sessionGeneration || !statusContext) return;
+			const accounts = fresh ?? (await registry.sync(statusContext));
 			// The user may have selected another model or left the session while the catalog was loading.
 			if (generation !== sessionGeneration || !statusContext) return;
 			showCurrentAccount(statusContext);
@@ -247,6 +261,7 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 				}));
 				return items.length > 0 ? items : null;
 			}
+			if (!ACCOUNT_SUBCOMMANDS.some((name) => name === subcommand)) return null;
 			const query = rest.join(" ").toLowerCase();
 			const items =
 				subcommand === "add"
@@ -273,9 +288,43 @@ export default function accountsExtension(pi: ExtensionAPI, agentDir = getAgentD
 			}),
 	});
 
-	pi.registerCommand("models", {
-		description: "List models of this session's account or pool (or another) and switch",
-		handler: (args, ctx) => withErrors(ctx, () => showModels(deps, args.trim(), ctx)),
+	pi.registerCommand("reset", {
+		description: "Review saved resets and confirm using one on a Claude or ChatGPT subscription",
+		getArgumentCompletions: (prefix) => {
+			const query = prefix.trim().toLowerCase();
+			const items = registry
+				.providers()
+				.filter(
+					(spec) =>
+						spec.target.type === "account" &&
+						registry.isResetAccount(spec.target.key) &&
+						(spec.id.toLowerCase().includes(query) || spec.name.toLowerCase().includes(query)),
+				)
+				.map((spec) => ({ value: spec.id, label: spec.id, description: spec.name }));
+			return items.length > 0 ? items : null;
+		},
+		handler: (args, ctx) =>
+			withErrors(ctx, async () => {
+				const resetKey = await resetAccountUsage(deps, args, ctx);
+				if (resetKey && resetKey === quotaKey) showQuota(ctx, undefined);
+				if (statusContext) showCurrentAccount(statusContext);
+			}),
+	});
+
+	// Explicit CLI lookups resolve before session_start. Wait here while the loader can still register new IDs.
+	if (!lookup) return;
+	const { pin, warn } = lookup;
+	if (pin && registry.provider(pin.provider)?.models.some((model) => model.id === pin.model)) return;
+	return registry.refreshFromBroker().then((accounts) => {
+		startupAccounts = accounts;
+		if (!accounts && registry.providers().length) {
+			warn("Using cached account models. Open /accounts to refresh the catalog.");
+		}
+		for (const account of accounts ?? []) {
+			if (!account.disabled && account.lastError?.code === "login_required") {
+				warn(`${accountDisplayName(account)} needs /accounts login. Its model list may be stale.`);
+			}
+		}
 	});
 }
 

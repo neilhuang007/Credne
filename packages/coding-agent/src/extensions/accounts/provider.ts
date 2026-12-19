@@ -156,6 +156,7 @@ export function providerSpecs(catalog: AccountCatalog): AccountProviderSpec[] {
  * API for the models of any account or pool, since a session's earlier turns can come from another one; without
  * it, earlier turns keep Pi's identity and oh-my-pi replays their reasoning as plain text. `refresh` runs in the
  * network phase of a model catalog refresh and re-reads the account list, which re-registers changed providers.
+ * `currentSpec` reads the latest catalog even if a request was started using an older registration.
  */
 export function createAccountProvider(
 	spec: AccountProviderSpec,
@@ -163,6 +164,7 @@ export function createAccountProvider(
 	onServedBy?: ServedByListener,
 	identify: OmpIdentityLookup = () => undefined,
 	refresh?: (signal: AbortSignal) => Promise<void>,
+	currentSpec: () => AccountProviderSpec | undefined = () => spec,
 ): AccountProvider {
 	const report = (response: ProviderResponse, model: Model<Api>, sessionId?: string) => {
 		const key = response.headers[ACCOUNT_HEADER];
@@ -191,7 +193,11 @@ export function createAccountProvider(
 		// One API for every model: a pool may mix Claude and GPT models, and oh-my-pi speaks each provider's wire.
 		api: {
 			[OMP_NATIVE_API]: observed(
-				ompNativeStreams(identify, (modelId) => toolTimelineApis(spec, modelId)),
+				ompNativeStreams(
+					identify,
+					(modelId) => toolTimelineApis(spec, modelId),
+					(modelId) => currentSpec()?.models.find((model) => model.id === modelId),
+				),
 				report,
 			),
 		},

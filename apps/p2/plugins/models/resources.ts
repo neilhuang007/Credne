@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
+import type { CredentialInfo, CredentialStore, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels, type Models, type MutableModels } from "@earendil-works/pi-ai/models";
 import type { HarnessSettings } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -30,7 +30,13 @@ export type ResourceSnapshot = {
 		authMethods: ("api_key" | "oauth")[];
 		loginMethods: { type: "api_key" | "oauth"; label: string }[];
 	}[];
-	models: { provider: string; modelId: string; name: string; thinkingLevels: string[]; contextWindow: number }[];
+	models: {
+		provider: string;
+		modelId: string;
+		name: string;
+		thinkingLevels: ModelThinkingLevel[];
+		contextWindow: number;
+	}[];
 	errors: ResourceError[];
 };
 export type ResourceOptions = ServerResourceOptions & {
