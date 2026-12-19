@@ -1,4 +1,47 @@
-# Credne 0.1.7 — Windows x64
+# Credne 0.1.8 — Windows x64
+
+- **Web search returns sources.** `web_search` now returns a list of sources, each with a link, a short exact quote and a note on how it bears on the search, and the agent opens and reads the pages itself. A session that is not on a subscription searches on your ChatGPT subscriptions first, then Claude.
+- **Web fetch.** The new `web_fetch` tool reads a web page or PDF as markdown, can return only the lines that match given key words, refuses local and private network addresses even through redirects, and deletes the pages it saved when the session ends.
+- **Ranked search in Bash.** `greppi` in the Bash tool ranks grep matches against an optional question and shows the most relevant lines, and the main agent hands questions that need several searches to Explorer, which it no longer starts any other way.
+- **Plan updates in one call.** `task_update` applies several task changes at once and returns the whole plan, and a plan too large to show in full hides task details, finished tasks first, behind a note to read them with `get_plan` and a task ID.
+- **Rebuilt `/accounts`.** The accounts panel is now a full-screen set of tabs where Space or a click on the checkbox enables or disables an account, Tab browses usage, Enter marks accounts for bulk actions, Ctrl+T reaches the toolbar, and quota bars estimate when you will reach the limit.
+- `/reset` replaces `/accounts reset`: it shows the usage resets saved on a Claude or ChatGPT subscription with their expiry dates and spends one only after you confirm, while **Clear cooldown** in `/accounts` clears a local cooldown.
+- `/fast` turns on priority processing for OpenAI and ChatGPT turns in the current session, including through accounts and pools, and may cost more.
+- `/model` now includes `/models`: press Right on a vendor or model to choose an exact version on a specific account, including older releases, and ChatGPT accounts offer the reasoning levels each model supports.
+- Credne refreshes each account's models, resolves aliases such as `astra` to the versions you can use, recovers saved models a provider retires, and offers to sign in again when a subscription login expires, which you can also do later with `/accounts login`.
+- The broker follows your proxy settings: `PI_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` with `NO_PROXY`, or on Windows the manual proxy set in Internet Options.
+- Reopening a saved session restores its subagents with their IDs and conversations, and `/diff` shows the session's recorded edits and live Git changes in one list, each file once.
+- `AGENTS.md` and `CLAUDE.md` now reach the model as a message that ranks below what you type, are read again before every request so edits apply without `/reload`, and when a classifier such as Jev is available, files it judges unrelated to the task are held back.
+- Once a day per project, a background worker checks `AGENTS.md` and `CLAUDE.md` against the code and recent sessions and corrects or removes what no longer holds, including in README and docs files it reads; `/dream` runs it now.
+- New subagent workers start without waiting when a matching worker, even one from another Credne session, has already cached the same prompt.
+- Setting `workflowGuidance` to `"jev"` sends the planning and delegation instructions only when a request needs them; the default keeps them all.
+- You can type while Credne starts, resume lists large sessions before they finish loading, and `/export` to a `.jsonl.zst` path writes a compressed copy that `/import` reopens.
+- The header shows the new three-line Credne logo, which animates when clicked in fullscreen mode, and help and welcome text now say Credne.
+- Retries and pool failover now wait at least 15 seconds after a provider rate limit.
+- Fixed holding Space for dictation waiting on a dependency check, `/accounts` opening beside the Diff sidebar, and typing slowing down while an MCP server registers a long tool list.
+
+## Upgrade from 0.1.7
+
+After installing, choose `/accounts` → **Restart broker** once. The running 0.1.7 broker has no route for `web_fetch` or for spending saved resets, so both fail until it is restarted, and the broker reads proxy settings only when it starts.
+
+`/accounts reset` is now `/reset`, and `/models` is now part of `/model`. In `/accounts`, Space now enables or disables the viewed account; use Enter to mark accounts for bulk actions.
+
+Credne now edits `AGENTS.md`, `CLAUDE.md` and the README and docs files it reads in your repository by default. Set `contextFiles.upkeep` to `"shadow"` to get only a report, or to `"off"` to stop it.
+
+## Install on Windows x64
+
+Install Node.js 22.19 or newer. Install the Credne archive from PowerShell or Command Prompt:
+
+```shell
+curl.exe -fL https://github.com/neilhuang007/Credne/releases/download/0.1.8/credne-0.1.8-windows-x64.tgz -o credne-0.1.8-windows-x64.tgz
+npm.cmd install --global --ignore-scripts .\credne-0.1.8-windows-x64.tgz
+credne.cmd --version
+credne.cmd
+```
+
+`credne.cmd --version` should print `0.1.8`. The archive includes the compiled broker, SQLite, and the provider catalog; you do not need Bun or Go to run it. Keep the packaged `bin/pi_natives.*.node` files beside `credne-broker` for locking and credential storage. For other platforms, follow the [tagged source instructions](https://github.com/neilhuang007/Credne/blob/0.1.8/README.md#build-credne-from-the-018-tag), which require Node.js 22.19 or newer and Bun 1.4.4 or newer.
+
+# Credne 0.1.7 (historical)
 
 - **Blocks compaction.** Compaction now condenses the conversation block by block by default: one model writes an account of every block, an agent removes statements a later block made untrue, and the summary ends with the plan, a card per worker and the next steps. When free context runs low, the main agent gets a `compact` tool and can compact before its next response. A running compaction shows a progress line on the input box: a bar that is solid for what is done, a medium shade for the step that is running and a light shade for what is still to come, then the percentage and the step, such as `Compacting blocks [3/12]`. Escape cancels it.
 - **Workers manage their own context.** Subagent workers compact with one summary written by their own model once 15% of their context is left, focused by their agent profile. When the main agent prompts a worker that has less than 25% of its context left, the result tells it to prefer a new worker for isolated tasks.
@@ -13,19 +56,6 @@
 ## Upgrade from 0.1.6
 
 After installing, choose `/accounts` → **Restart broker** once. The running 0.1.6 broker drops the per-turn records that keep Claude prompt caches stable.
-
-## Install on Windows x64
-
-Install Node.js 22.19 or newer. Install the Credne archive from PowerShell or Command Prompt:
-
-```shell
-curl.exe -fL https://github.com/neilhuang007/Credne/releases/download/0.1.7/credne-0.1.7-windows-x64.tgz -o credne-0.1.7-windows-x64.tgz
-npm.cmd install --global --ignore-scripts .\credne-0.1.7-windows-x64.tgz
-credne.cmd --version
-credne.cmd
-```
-
-`credne.cmd --version` should print `0.1.7`. The archive includes the compiled broker, SQLite, and the provider catalog; you do not need Bun or Go to run it. Keep the packaged `bin/pi_natives.*.node` files beside `credne-broker` for locking and credential storage. For other platforms, follow the [tagged source instructions](https://github.com/neilhuang007/Credne/blob/0.1.7/README.md#build-credne-from-the-017-tag), which require Node.js 22.19 or newer and Bun 1.4.4 or newer.
 
 # Credne 0.1.6 (historical)
 
