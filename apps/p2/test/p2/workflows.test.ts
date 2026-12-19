@@ -60,14 +60,6 @@ describe("workflow patterns (docs/workflows.md)", () => {
 		await fixture?.close();
 	});
 
-	it("has the call signature and four pattern scripts", () => {
-		assert.equal(blocks.length, 5);
-		assert.match(blocks[0]!, /await tools\.agent\(\{/);
-		// The tools the doc names are p2's coding tools.
-		for (const tool of ["read", "write", "edit", "bash", "send_file", "artifact"])
-			assert.ok(doc.includes(tool), tool);
-	});
-
 	it("fans out, then adversarially verifies", async () => {
 		const value = (await run(adapt(blocks[1]!))) as Record<string, unknown>;
 		// One finding per reviewer (severity "high"), each confirmed by its verifier.

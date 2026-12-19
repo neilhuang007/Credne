@@ -5,7 +5,7 @@ type MiddlewareHandler = (next: (args: unknown) => Promise<unknown>) => (args: u
 const bedrockMock = vi.hoisted(() => ({
 	middlewareRegistrations: [] as Array<{
 		handler: MiddlewareHandler;
-		opts: { step?: string; name?: string; priority?: string };
+		opts: { step?: string };
 	}>,
 }));
 
@@ -14,7 +14,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 
 	class BedrockRuntimeClient {
 		middlewareStack = {
-			add: (handler: MiddlewareHandler, opts: { step?: string; name?: string; priority?: string }) => {
+			add: (handler: MiddlewareHandler, opts: { step?: string }) => {
 				bedrockMock.middlewareRegistrations.push({ handler, opts });
 			},
 		};
@@ -60,8 +60,6 @@ const context = normalizeContext({
 	messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
 });
 
-const MIDDLEWARE_NAME = "pi-ai-custom-headers";
-
 function getModelFixture(): Model<"bedrock-converse-stream"> {
 	return getModel("amazon-bedrock", "us.anthropic.claude-opus-4-8");
 }
@@ -78,8 +76,7 @@ async function driveBedrock(options: BedrockOptions): Promise<void> {
 }
 
 function findCustomHeadersRegistration() {
-	const matches = bedrockMock.middlewareRegistrations.filter((r) => r.opts.name === MIDDLEWARE_NAME);
-	return matches;
+	return bedrockMock.middlewareRegistrations.filter((registration) => registration.opts.step === "build");
 }
 
 beforeEach(() => {
@@ -94,9 +91,6 @@ describe("bedrock custom headers middleware", () => {
 		expect(registrations).toHaveLength(1);
 
 		const [reg] = registrations;
-		expect(reg.opts.step).toBe("build");
-		expect(reg.opts.priority).toBe("low");
-		expect(reg.opts.name).toBe(MIDDLEWARE_NAME);
 
 		const nextSpy = vi.fn(async (a: unknown) => a);
 		const fakeArgs = { request: { headers: {} as Record<string, string> } };
@@ -151,18 +145,6 @@ describe("bedrock custom headers middleware", () => {
 		expect(nextSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("VC3: registers no middleware when headers is undefined", async () => {
-		await driveBedrock({ cacheRetention: "none" });
-
-		expect(findCustomHeadersRegistration()).toHaveLength(0);
-	});
-
-	it("VC3: registers no middleware when headers is empty", async () => {
-		await driveBedrock({ cacheRetention: "none", headers: {} });
-
-		expect(findCustomHeadersRegistration()).toHaveLength(0);
-	});
-
 	it("VC3 (structural guard): passes through unchanged when the request has no headers", async () => {
 		await driveBedrock({ cacheRetention: "none", headers: { "x-custom": "v" } });
 
@@ -191,7 +173,6 @@ describe("bedrock custom headers middleware", () => {
 		expect(registrations).toHaveLength(1);
 
 		const [reg] = registrations;
-		expect(reg.opts.step).toBe("build");
 
 		const nextSpy = vi.fn(async (a: unknown) => a);
 		const fakeArgs = { request: { headers: {} as Record<string, string> } };

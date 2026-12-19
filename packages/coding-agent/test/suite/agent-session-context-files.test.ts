@@ -15,6 +15,7 @@ import {
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONTEXT_FILES_RELEVANCE_ENTRY } from "../../src/core/context-files-relevance.ts";
+import { getUsageCostBreakdown } from "../../src/core/session-usage.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
 import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
@@ -104,6 +105,14 @@ describe("AgentSession context files", () => {
 				provider: model.provider,
 				model: model.id,
 				answers: { related: { type: "bool", probability: probability(context) } },
+				usage: {
+					input: 1000,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 1000,
+					cost: { input: 0.000042, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.000042 },
+				},
 				stopReason: "stop",
 				timestamp: 0,
 			};
@@ -188,7 +197,7 @@ describe("AgentSession context files", () => {
 				mode: "apply",
 				classifier: "typesafe/jev-latest",
 				latencyMs: expect.any(Number),
-				files: [{ path, outcome: "judged", probability: 0.9 }],
+				files: [{ path, outcome: "judged", probability: 0.9, usage: expect.objectContaining({ input: 1000 }) }],
 				withheld: [],
 			},
 		]);
@@ -198,6 +207,12 @@ describe("AgentSession context files", () => {
 		await harness.session.prompt("thanks");
 		expect(later()).toHaveLength(3);
 		expect(requests).toHaveLength(1);
+		// Per-file diagnostics and one billable entry describe the same call.
+		expect(getUsageCostBreakdown(harness.sessionManager.getEntries())).toContainEqual({
+			key: "typesafe/jev-latest",
+			tokens: 1000,
+			cost: 0.000042,
+		});
 	});
 
 	it("leaves out a file the classifier is confident is unrelated for the rest of the run, and decides again in the next run", async () => {

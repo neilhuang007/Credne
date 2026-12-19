@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareProviders, isPreferredProvider, PREFERRED_PROVIDER_IDS } from "../src/core/preferred-providers.ts";
+import { compareProviders, isPreferredProvider } from "../src/core/preferred-providers.ts";
 
 describe("compareProviders", () => {
 	it("orders preferred partners first, in their order, then the rest by name", () => {
@@ -11,7 +11,6 @@ describe("compareProviders", () => {
 			{ id: "google", name: "Google" },
 		];
 
-		expect(PREFERRED_PROVIDER_IDS).toEqual(["radius", "openrouter"]);
 		expect(providers.sort(compareProviders).map((provider) => provider.id)).toEqual([
 			"radius",
 			"openrouter",

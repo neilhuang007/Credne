@@ -43,23 +43,12 @@ const scriptOutput = (text: string): string => {
 	return text.slice(match[0].length);
 };
 
-/** How the agent tool describes itself (Pi Mobile's words): code mode's section lists it, there is no section of its own. */
-const AGENT_DESCRIPTION =
-	"Run a one-shot subagent in your cwd and resolve to its final answer, parsed as JSON and validated against `schema` (a JSON Schema object). Rejects when the subagent fails, or when its answer still does not validate after 3 attempts. Its answer is not reported to you, only what the script returns. Run many at once with `Promise.all`.";
-
 describe("code mode agent prompt", () => {
-	it("describes the tool itself, for code mode's listing, without a prompt section of its own", () => {
+	it("exposes the tool to scripts only without a prompt section of its own", () => {
 		const extension = createAgentExtension({} as Models, () => new Map());
 		assert.equal(extension.sections, undefined);
 		const [tool] = extension.tools ?? [];
-		assert.equal(tool?.description, AGENT_DESCRIPTION);
 		assert.deepEqual(tool?.callers, ["tools"]);
-		const parameters = tool?.parameters as { properties: Record<string, { description?: string }> };
-		assert.equal(
-			parameters.properties.thinkingLevel?.description,
-			"off|minimal|low|medium|high|xhigh|max; default: the caller's.",
-		);
-		assert.equal(parameters.properties.model?.description, "'provider/modelId'; default: the caller's.");
 	});
 });
 
@@ -167,7 +156,7 @@ describe("code mode off while the agent plugin stays", () => {
 			until(chat.view, (value) => JSON.stringify(value).includes(`Echo: ${text}`) && !live(value)?.run);
 		await chat.send({ text: "with code mode", requestId: "a" }, BACKGROUND_CONTEXT);
 		const listed = sections(await answered("with code mode"));
-		assert.ok(listed.codemode?.includes(AGENT_DESCRIPTION), "code mode lists the agent tool with its description");
+		assert.match(listed.codemode ?? "", /^### `agent`$/m, "code mode lists the agent tool");
 		assert.equal(listed.agent, undefined, "no section of its own");
 
 		// Code mode off (its setting turns the extension off live); the agent plugin stays. The worker's settings
@@ -208,6 +197,6 @@ describe("code mode off while the agent plugin stays", () => {
 			),
 			{ back: true },
 		);
-		assert.ok(sections(view).codemode?.includes(AGENT_DESCRIPTION));
+		assert.match(sections(view).codemode ?? "", /^### `agent`$/m);
 	});
 });

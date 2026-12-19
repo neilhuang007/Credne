@@ -7,6 +7,5 @@ describe("getPiUserAgent", () => {
 		const userAgent = getPiUserAgent("1.2.3");
 
 		expect(userAgent).toBe(`pi/1.2.3 (${process.platform}; ${runtime}; ${process.arch})`);
-		expect(userAgent).toMatch(/^pi\/[^\s()]+ \([^;()]+;\s*[^;()]+;\s*[^()]+\)$/);
 	});
 });

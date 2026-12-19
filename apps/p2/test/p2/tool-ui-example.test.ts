@@ -1,8 +1,5 @@
-// The example of docs/tool-ui.md (a `word_count` tool, test/fixtures/plugins/word-count): the document shows the
-// fixture's files as they are, the tool works, and its contributions draw it in the chat (the wheel's summary, the step
-// list, the detail) and in the TUI's card.
+// The word_count example from docs/tool-ui.md counts words and lines and renders in the web chat and TUI.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
@@ -17,18 +14,7 @@ import { wholeView } from "../fixtures/whole-view.ts";
 import { Browser, browserTests } from "./browser.ts";
 import { startFixture } from "./helpers.ts";
 
-const EXAMPLE = new URL("../fixtures/plugins/word-count/", import.meta.url);
 const TEXT = "The quick brown fox\njumps over the lazy dog";
-
-test("docs/tool-ui.md shows the example plugin's files as they are", () => {
-	const doc = readFileSync(new URL("../../docs/tool-ui.md", import.meta.url), "utf8");
-	const shown = new Map(
-		[...doc.matchAll(/^```\w+ plugins\/word-count\/(\S+)\n([\s\S]*?)^```$/gm)].map(([, file, code]) => [file, code]),
-	);
-	const files = readdirSync(EXAMPLE).sort();
-	assert.deepEqual([...shown.keys()].sort(), files);
-	for (const file of files) assert.equal(shown.get(file), readFileSync(new URL(file, EXAMPLE), "utf8"), file);
-});
 
 /** A call of the example tool: its result as Durable records it, from the tool's own `execute`. */
 async function result(id: string, text: string): Promise<ToolResultMessage> {

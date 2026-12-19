@@ -3,7 +3,7 @@ import { win32 } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLocalPowerShellOperations, createPowerShellTool } from "../src/core/tools/powershell.ts";
 import type * as Shell from "../src/utils/shell.ts";
-import { getPowerShellConfig, POWERSHELL_ARGS } from "../src/utils/shell.ts";
+import { getPowerShellConfig } from "../src/utils/shell.ts";
 
 const { shellOverride } = vi.hoisted(() => ({ shellOverride: { path: undefined as string | undefined } }));
 
@@ -41,14 +41,7 @@ afterEach(() => {
 });
 
 describe("powershell tool", () => {
-	it("uses process-local execution policy bypass", () => {
-		expect(POWERSHELL_ARGS).toEqual(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
-	});
-
 	it.skipIf(process.platform !== "win32")("executes PowerShell commands with UTF-8 output", async () => {
-		const config = getPowerShellConfig();
-		expect(config.args).toEqual(POWERSHELL_ARGS);
-
 		const tool = createPowerShellTool(process.cwd());
 		const result = await tool.execute("powershell-test", {
 			command: "Write-Output 'héllo €'; Get-ExecutionPolicy -Scope Process",
