@@ -44,8 +44,9 @@ import {
 	selectReadyTasks,
 	startQueuedTask,
 	startTasks,
+	type Task,
 	type TaskSpec,
-	updateTask,
+	updateTasks,
 	validatePersistedPlan,
 } from "./graph.ts";
 import { PLANNING_GUIDANCE } from "./guidance.ts";
@@ -78,7 +79,7 @@ const PLAN_MODE_TOOLS = [
 ];
 // enter_plan_mode's loadout change until the branch enters planning.
 const HIDE_PLAN_MODE_TOOLS = { hiddenDeclarations: PLAN_MODE_TOOLS };
-const MAX_PLAN_BYTES = 12_000;
+const MAX_PLANNING_OUTPUT_BYTES = 12_000;
 // Codex rejects uniqueItems in tool declarations. Validate distinct IDs before changing worker state.
 const taskIdsSchema = Type.Array(Type.String(), { minItems: 1, maxItems: 4, description: "Distinct task IDs." });
 
@@ -87,6 +88,13 @@ interface WorkerJob {
 	background: boolean;
 	team: WorkerTeam;
 	result: Promise<SingleResult>;
+}
+
+/** What a planning tool result holds: the plan (or one task of it), the ready task IDs and the assigned workers. */
+interface PlanSnapshot {
+	plan: Plan | undefined;
+	readyTaskIds: string[];
+	workers: { taskId: string; workerId: string }[];
 }
 
 /** Registers the default planning workflow for the main agent. */
@@ -122,22 +130,19 @@ export default function planningExtension(pi: ExtensionAPI): void {
 		if (!plan) throw new Error("Create a plan first");
 		if (revision !== undefined && revision !== plan.revision)
 			throw new Error(
-				`Stale revision ${revision}; current revision is ${plan.revision}. Get the current plan and retry.`,
+				`Stale revision ${revision}; current revision is ${plan.revision}. Retry with the current revision.`,
 			);
 		return plan;
 	}
 
 	function snapshot(taskId?: string) {
-		const selected = taskId ? requirePlan().tasks.find((task) => task.spec.id === taskId) : undefined;
-		if (taskId && !selected) throw new Error(`Unknown task ${taskId}`);
-		const details = {
-			plan: selected ? { ...plan, tasks: [selected] } : plan,
+		const details: PlanSnapshot = {
+			plan: taskId ? onlyTask(requirePlan(), taskId) : plan,
 			readyTaskIds: plan ? selectReadyTasks(plan).map((task) => task.spec.id) : [],
 			workers: [...jobs].map(([taskId, job]) => ({ taskId, workerId: job.id })),
 		};
-		// truncateHead keeps complete lines. Preserve a readable prefix when a snapshot cannot fit on one line.
-		const compact = JSON.stringify(details);
-		const text = Buffer.byteLength(compact) <= MAX_PLAN_BYTES ? compact : bounded(JSON.stringify(details, null, 2));
+		// Only a whole plan has details to hide; one task is shown in full or cut.
+		const text = renderSnapshot(details, taskId ? [] : hiddenDetailForms(details));
 		return { content: [{ type: "text" as const, text }], details };
 	}
 
@@ -364,11 +369,15 @@ export default function planningExtension(pi: ExtensionAPI): void {
 		return job;
 	}
 
-	// Claude Code EnterPlanMode, TaskCreate, TaskUpdate and TaskList adapted to the snapshots returned here.
+	// Claude Code TaskCreate, TaskUpdate and TaskList adapted to the snapshots returned here; the enter_plan_mode
+	// description is Credne's own wording. The task_update "Fields You Can Update" and "Examples" headings come from
+	// Claude Code's TaskUpdate description (2.1.173); the sentences under them and the batch shape are Credne's own
+	// wording. The first get_plan bullet follows the shape of Claude Code's Read tool rule "Do NOT re-read a file you
+	// just edited to verify".
 	pi.registerTool({
 		name: "enter_plan_mode",
 		label: "Enter planning",
-		description: "Use this tool proactively when you're about to start a non-trivial implementation task.",
+		description: "Shows the planning tools and examples of high-quality and low-quality plans.",
 		parameters: Type.Object({}),
 		executionMode: "sequential",
 		prepareLoadout: () => (planOpen ? undefined : HIDE_PLAN_MODE_TOOLS),
@@ -419,8 +428,7 @@ All tasks are created with status \`pending\`.
 
 ## Tips
 
-- Create tasks with clear, specific names that describe the outcome
-- Check get_plan first to avoid creating duplicate tasks`,
+- Create tasks with clear, specific names that describe the outcome`,
 		parameters: Type.Object({
 			objective: Type.String({ description: "Overall outcome the plan should achieve." }),
 			tasks: Type.Array(taskCreateSchema, {
@@ -464,14 +472,13 @@ All tasks are created with status \`pending\`.
 	pi.registerTool({
 		name: "task_update",
 		label: "Update task",
-		description: `Use this tool to update a task in the task list.
+		description: `Use this tool to update tasks in the task list. One call can update several tasks, applied in order, and returns the whole plan.
 
 ## When to Use This Tool
 
 **Mark tasks as resolved:**
 - When you have completed the work described in a task
 - When a task is no longer needed or has been superseded
-- After resolving, call get_plan to find your next task
 
 - ONLY mark a task as done when you have FULLY accomplished it
 - If you encounter errors, blockers, or cannot finish, keep the task as running
@@ -485,24 +492,37 @@ All tasks are created with status \`pending\`.
 **Update task details:**
 - When requirements change or become clearer
 
+## Fields You Can Update
+
+Each update needs \`taskId\` and only the fields you are changing.
+
 ## Status Workflow
 
 Status progresses: \`pending\` → \`running\` → \`done\`
 
-## Staleness
+## Examples
 
-Make sure to read a task's latest state using \`get_plan\` before updating it.`,
+Mark a task as done and start the next one:
+\`\`\`json
+{"revision": 4, "updates": [{"taskId": "1", "status": "done"}, {"taskId": "2", "status": "running"}]}
+\`\`\`
+
+Change a task's description:
+\`\`\`json
+{"revision": 5, "updates": [{"taskId": "3", "description": "Cover the empty-input case"}]}
+\`\`\``,
 		parameters: taskUpdateSchema,
 		executionMode: "sequential",
 		async execute(_id, args, _signal, _update, ctx) {
-			const { revision, taskId, ...patch } = args;
-			const current = requirePlan(revision);
-			const status = current.tasks.find((task) => task.spec.id === taskId)?.state.status;
-			if (jobs.has(taskId) && (status === "running" || status === "queued"))
-				throw new Error("Wait for the assigned worker to settle or cancel it before updating this task");
-			save(updateTask(current, taskId, patch), ctx);
-			jobs.delete(taskId);
-			return snapshot(taskId);
+			const current = requirePlan(args.revision);
+			for (const { taskId } of args.updates) {
+				const status = current.tasks.find((task) => task.spec.id === taskId)?.state.status;
+				if (jobs.has(taskId) && (status === "running" || status === "queued"))
+					throw new Error(`Wait for the assigned worker to settle or cancel it before updating task ${taskId}`);
+			}
+			save(updateTasks(current, args.updates), ctx);
+			for (const { taskId } of args.updates) jobs.delete(taskId);
+			return snapshot();
 		},
 	});
 	pi.registerTool({
@@ -527,8 +547,10 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 	pi.registerTool({
 		name: "get_plan",
 		label: "Get plan",
-		description:
-			"Use this tool to list all tasks in the task list.\n\n## When to Use This Tool\n\n- To check overall progress on the project",
+		description: `Use this tool to list all tasks in the task list.
+
+- Do NOT call get_plan after another planning tool to verify a change or to find your next task — that call would have errored if the change failed, and its result is the current plan.
+- Use it only when the plan is no longer in your context.`,
 		parameters: Type.Object({
 			taskId: Type.Optional(Type.String({ description: "Task ID to inspect; omit to return the whole plan." })),
 		}),
@@ -711,7 +733,7 @@ Make sure to read a task's latest state using \`get_plan\` before updating it.`,
 			const current = requirePlan(args.revision);
 			if (signal?.aborted) throw new Error("Task assignment aborted before starting");
 			const team = getWorkerTeam(pi, ctx);
-			const worker = team.list().find((worker) => worker.id === args.workerId);
+			const worker = team.list("delegates").find((worker) => worker.id === args.workerId);
 			if (!worker || worker.status === "cancelled") throw new Error("Choose an available worker from list_agents");
 			if (worker.unavailableReason) throw new Error(worker.unavailableReason);
 			const next = queueTasks(current, [args.taskId]);
@@ -874,8 +896,54 @@ function renderAssignment(
 	)}`;
 }
 
+/** The plan with only the given task, for a snapshot of one task. */
+function onlyTask(plan: Plan, taskId: string): Plan {
+	const selected = plan.tasks.find((task) => task.spec.id === taskId);
+	if (!selected) throw new Error(`Unknown task ${taskId}`);
+	return { ...plan, tasks: [selected] };
+}
+
+/**
+ * The model-facing text of a snapshot: the compact JSON of the first of the snapshot and its smaller forms that fits the
+ * limit, otherwise complete lines of the formatted snapshot with a truncation notice.
+ */
+function renderSnapshot(details: PlanSnapshot, smallerForms: (() => object)[]): string {
+	for (const form of [() => details, ...smallerForms]) {
+		const text = JSON.stringify(form());
+		if (Buffer.byteLength(text) <= MAX_PLANNING_OUTPUT_BYTES) return text;
+	}
+	// truncateHead keeps complete lines. Preserve a readable prefix when no form fits on one line.
+	return bounded(JSON.stringify(details, null, 2));
+}
+
+const finishedDetailsNote =
+	"Details of finished tasks are hidden to save space. Call get_plan with a taskId to read one task in full.";
+const taskDetailsNote = "Task details are hidden to save space. Call get_plan with a taskId to read one task in full.";
+
+/**
+ * Smaller forms of a whole-plan snapshot, each saying what it hides: finished tasks (done or superseded) by title only
+ * while the rest stay in full, then every task by title only.
+ */
+function hiddenDetailForms(details: PlanSnapshot): (() => object)[] {
+	const { plan } = details;
+	if (!plan) return [];
+	const finishedByTitle = () =>
+		plan.tasks.map((task) =>
+			task.state.status === "done" || task.state.status === "superseded" ? taskTitle(task) : task,
+		);
+	return [
+		() => ({ note: finishedDetailsNote, ...details, plan: { ...plan, tasks: finishedByTitle() } }),
+		() => ({ note: taskDetailsNote, ...details, plan: { ...plan, tasks: plan.tasks.map(taskTitle) } }),
+	];
+}
+
+/** A task reduced to its ID, name, order and status, in the shape of a full task. */
+function taskTitle({ spec, state }: Task) {
+	return { spec: { id: spec.id, name: spec.name, order: spec.order }, state: { status: state.status } };
+}
+
 function bounded(text: string): string {
-	const result = truncateHead(text, { maxLines: 160, maxBytes: MAX_PLAN_BYTES });
+	const result = truncateHead(text, { maxLines: 160, maxBytes: MAX_PLANNING_OUTPUT_BYTES });
 	return (
 		result.content + (result.truncated ? "\n[Output truncated; full output is persisted in planning state.]" : "")
 	);

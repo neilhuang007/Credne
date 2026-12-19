@@ -19,11 +19,12 @@ export type TaskState =
 	| { status: "pending" }
 	| { status: "queued" }
 	| { status: "running" }
-	| { status: "done"; output: string }
+	| { status: "done"; output?: string }
 	| { status: "failed"; error: string }
 	| { status: "superseded"; reason: string };
 
 export type TaskUpdate = Partial<Omit<TaskSpec, "id">> & {
+	taskId: string;
 	status?: Exclude<TaskState["status"], "queued">;
 	output?: string;
 	error?: string;
@@ -95,8 +96,27 @@ export function revisePlan(plan: Plan, specs: TaskRevision[], reason: string): P
 	return { ...plan, revision: plan.revision + 1, reason, tasks: reopenTasks(tasks, affected) };
 }
 
-/** Updates one task's details or status while preserving unrelated work. */
-export function updateTask(plan: Plan, id: string, patch: TaskUpdate): Plan {
+/** Applies task updates in order as one change: every update or none, under one new revision. */
+export function updateTasks(plan: Plan, updates: TaskUpdate[]): Plan {
+	const updated = updates.reduce(applyUpdate, plan);
+	const ids = [...new Set(updates.map((update) => update.taskId))];
+	const reason = `Updated task${ids.length === 1 ? "" : "s"} ${ids.join(", ")}`;
+	return { ...updated, revision: plan.revision + 1, reason };
+}
+
+/** Applies one update of a batch; a rejection names its task. */
+function applyUpdate(plan: Plan, update: TaskUpdate): Plan {
+	try {
+		return updateTask(plan, update);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`Rejected the update of task ${update.taskId}; no update was saved: ${message}`);
+	}
+}
+
+/** Updates one task's details or status while preserving unrelated work; updateTasks sets the revision. */
+function updateTask(plan: Plan, patch: TaskUpdate): Plan {
+	const id = patch.taskId;
 	// Wire schema validation does not express these conditional status fields.
 	if (patch.output !== undefined && patch.status !== "done") throw new Error("output requires done status");
 	if (patch.error !== undefined && patch.status !== "failed") throw new Error("error requires failed status");
@@ -117,12 +137,10 @@ export function updateTask(plan: Plan, id: string, patch: TaskUpdate): Plan {
 		case "running":
 			state = { status: patch.status };
 			break;
-		case "done": {
-			const output = patch.output ?? "";
-			requireText(output, "output for done status");
-			state = { status: "done", output };
+		case "done":
+			if (patch.output !== undefined) requireText(patch.output, "output");
+			state = { status: "done", ...(patch.output !== undefined ? { output: patch.output } : {}) };
 			break;
-		}
 		case "failed": {
 			const error = patch.error ?? "";
 			requireText(error, "error for failed status");
@@ -143,14 +161,14 @@ export function updateTask(plan: Plan, id: string, patch: TaskUpdate): Plan {
 	)
 		throw new Error(`Earlier orders must complete before task ${id}`);
 	const invalidates = changed || (previous.state.status === "done" && state.status !== "done");
-	if (!invalidates) return { ...plan, revision: plan.revision + 1, reason: `Updated task ${id}`, tasks };
+	if (!invalidates) return { ...plan, tasks };
 	const affected = affectedIds(activeTasks(plan), affectedIds(tasks.filter(isActive), new Set([id])));
 	affected.delete(id);
 	for (const task of tasks) {
 		if ((task.state.status === "running" || task.state.status === "queued") && affected.has(task.spec.id))
 			throw new Error(`Cannot invalidate assigned task ${task.spec.id}`);
 	}
-	return { ...plan, revision: plan.revision + 1, reason: `Updated task ${id}`, tasks: reopenTasks(tasks, affected) };
+	return { ...plan, tasks: reopenTasks(tasks, affected) };
 }
 
 /** Reserves ready tasks for worker notification queues without starting them. */

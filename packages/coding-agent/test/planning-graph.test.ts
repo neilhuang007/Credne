@@ -1,5 +1,4 @@
 // Verifies flat planning inputs, phase scheduling, and revision safety.
-import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { describe, expect, it } from "vitest";
 import {
@@ -11,9 +10,15 @@ import {
 	selectReadyTasks,
 	startTasks,
 	type TaskInput,
+	updateTasks,
 	validatePersistedPlan,
 } from "../src/extensions/planning/graph.ts";
-import { planSchema, taskCreateSchema, taskRevisionSchema } from "../src/extensions/planning/schema.ts";
+import {
+	planSchema,
+	taskCreateSchema,
+	taskRevisionSchema,
+	taskUpdateSchema,
+} from "../src/extensions/planning/schema.ts";
 
 const first: TaskInput = { name: "API", description: "Implement search", order: 1 };
 const second: TaskInput = { name: "UI", description: "Render search", order: 1 };
@@ -21,7 +26,6 @@ const last: TaskInput = { name: "Integration", description: "Verify the full flo
 
 describe("planning task inputs", () => {
 	it("accepts only name, description, and order and persists generated IDs", () => {
-		expect(taskCreateSchema.required).toEqual(["name", "order", "description"]);
 		expect(Value.Check(taskCreateSchema, first)).toBe(true);
 		const plan = createPlan("Search", [first, second], "Initial plan");
 		expect(plan.tasks.map((task) => task.spec)).toEqual([
@@ -33,8 +37,8 @@ describe("planning task inputs", () => {
 	});
 
 	it.each(["name", "description", "order"] as const)("requires %s", (field) => {
-		const { [field]: omitted, ...incomplete } = first;
-		expect(omitted).toBeDefined();
+		const incomplete: Partial<TaskInput> = { ...first };
+		delete incomplete[field];
 		expect(Value.Check(taskCreateSchema, incomplete)).toBe(false);
 	});
 
@@ -60,11 +64,6 @@ describe("planning task inputs", () => {
 
 	it("rejects creation IDs and allocates above historical IDs on revision", () => {
 		expect(Value.Check(taskCreateSchema, { ...first, id: "1" })).toBe(false);
-		const taskCreateTool = Type.Object(
-			{ revision: Type.Integer(), ...taskCreateSchema.properties },
-			{ additionalProperties: false },
-		);
-		expect(Value.Check(taskCreateTool, { revision: 1, ...first, id: "1" })).toBe(false);
 		expect(Value.Check(taskRevisionSchema, { ...first, id: "1" })).toBe(true);
 		const suppliedId = { ...first, id: "arbitrary" };
 		expect(createPlan("Search", [suppliedId], "Initial plan").tasks[0].spec.id).toBe("1");
@@ -141,6 +140,38 @@ describe("planning execution order", () => {
 		const running = startTasks(plan, ["1", "2", "3", "4"]);
 		expect(selectReadyTasks(running).map((task) => task.spec.id)).toEqual(["5"]);
 		expect(() => startTasks(running, ["5"])).toThrow("At most 4 workers");
+	});
+});
+
+describe("planning task updates", () => {
+	it("applies updates in order under one new revision", () => {
+		const plan = createPlan("Search", [first, last], "Initial plan");
+		const updated = updateTasks(plan, [
+			{ taskId: "1", status: "done" },
+			{ taskId: "2", status: "running" },
+		]);
+		expect(updated.revision).toBe(plan.revision + 1);
+		expect(updated.tasks.map((task) => task.state)).toEqual([{ status: "done" }, { status: "running" }]);
+		expect(() =>
+			updateTasks(plan, [
+				{ taskId: "2", status: "running" },
+				{ taskId: "1", status: "done" },
+			]),
+		).toThrow("Rejected the update of task 2; no update was saved: Earlier orders must complete before task 2");
+	});
+
+	it("marks a task done without output and keeps loading plans whose done tasks have output", () => {
+		const plan = createPlan("Search", [first], "Initial plan");
+		const updated = updateTasks(plan, [{ taskId: "1", status: "done" }]);
+		expect(updated.tasks[0].state).toEqual({ status: "done" });
+		expect(Value.Check(planSchema, updated)).toBe(true);
+		expect(Value.Check(planSchema, completeTask(startTasks(plan, ["1"]), "1", "API works"))).toBe(true);
+	});
+
+	it("requires at least one update and a field to change besides taskId", () => {
+		expect(Value.Check(taskUpdateSchema, { revision: 1, updates: [{ taskId: "1", status: "done" }] })).toBe(true);
+		expect(Value.Check(taskUpdateSchema, { revision: 1, updates: [{ taskId: "1" }] })).toBe(false);
+		expect(Value.Check(taskUpdateSchema, { revision: 1, updates: [] })).toBe(false);
 	});
 });
 

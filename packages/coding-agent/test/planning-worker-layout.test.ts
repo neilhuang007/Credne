@@ -6,6 +6,7 @@ import {
 	fauxToolCall,
 	getInitialSystemMessage,
 	getSystemMessageText,
+	type ToolResultMessage,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -197,10 +198,15 @@ describe("planned worker request layout", () => {
 		});
 	});
 
-	it("returns the next ready IDs and rejects an update based on the previous revision", async () => {
+	async function createPlanningHarness() {
 		const parent = await createHarness({ extensionFactories: [planningExtension] });
 		harnesses.push(parent);
 		await parent.session.bindExtensions({});
+		return parent;
+	}
+
+	it("returns the whole plan with the next ready IDs and rejects an update based on the previous revision", async () => {
+		const parent = await createPlanningHarness();
 		const tasks = [
 			{ name: "Build", description: "Build the API", order: 1 },
 			{ name: "Verify", description: "Verify the API", order: 2 },
@@ -208,31 +214,152 @@ describe("planned worker request layout", () => {
 		parent.setResponses([
 			fauxAssistantMessage(fauxToolCall("create_plan", { objective: "Search", tasks }), { stopReason: "toolUse" }),
 			fauxAssistantMessage(
-				fauxToolCall("task_update", { revision: 1, taskId: "1", status: "done", output: "Built" }),
+				fauxToolCall("task_update", { revision: 1, updates: [{ taskId: "1", status: "done", output: "Built" }] }),
 				{ stopReason: "toolUse" },
 			),
-			fauxAssistantMessage(fauxToolCall("task_update", { revision: 1, taskId: "2", status: "running" }), {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				fauxToolCall("task_update", { revision: 1, updates: [{ taskId: "2", status: "running" }] }),
+				{ stopReason: "toolUse" },
+			),
 			fauxAssistantMessage(fauxToolCall("get_plan", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
 		]);
 		await parent.session.prompt("Build the API and check what is ready.");
 		const [, update, stale, refreshed] = parent.session.messages.filter((message) => message.role === "toolResult");
-		expect(update.details).toMatchObject({ plan: { revision: 2 }, readyTaskIds: ["2"] });
+		expect(update.details).toMatchObject({
+			plan: {
+				revision: 2,
+				tasks: [{ state: { status: "done", output: "Built" } }, { state: { status: "pending" } }],
+			},
+			readyTaskIds: ["2"],
+		});
+		// Within the byte limit the text is the whole snapshot, with no note.
 		expect(update.content).toEqual([{ type: "text", text: JSON.stringify(update.details) }]);
-		expect(stale).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("Stale revision") }] });
+		expect(stale).toMatchObject({
+			isError: true,
+			content: [{ text: expect.stringContaining("current revision is 2. Retry with the current revision.") }],
+		});
 		expect(refreshed.details).toMatchObject({
 			plan: { revision: 2, tasks: [{ state: { status: "done" } }, { state: { status: "pending" } }] },
 			readyTaskIds: ["2"],
 		});
 	});
 
-	it("keeps a readable prefix and the complete stored plan when the byte limit is exceeded", async () => {
-		const parent = await createHarness({ extensionFactories: [planningExtension] });
-		harnesses.push(parent);
-		await parent.session.bindExtensions({});
-		const task = { name: "Review", description: "界".repeat(4100), order: 1 };
+	it("saves no update of a batch with a rejected update", async () => {
+		const parent = await createPlanningHarness();
+		const tasks = [
+			{ name: "Build", description: "Build the API", order: 1 },
+			{ name: "Verify", description: "Verify the API", order: 2 },
+		];
+		parent.setResponses([
+			fauxAssistantMessage(fauxToolCall("create_plan", { objective: "Search", tasks }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(
+				fauxToolCall("task_update", {
+					revision: 1,
+					updates: [
+						{ taskId: "1", status: "done" },
+						{ taskId: "9", status: "running" },
+					],
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				fauxToolCall("task_update", {
+					revision: 1,
+					updates: [
+						{ taskId: "1", status: "done" },
+						{ taskId: "2", status: "running" },
+					],
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(fauxToolCall("get_subagent_context", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await parent.session.prompt("Finish the build and start verifying.");
+		const [, rejected, applied, context] = parent.session.messages.filter((message) => message.role === "toolResult");
+		expect(rejected).toMatchObject({
+			isError: true,
+			content: [{ text: expect.stringContaining("Rejected the update of task 9; no update was saved") }],
+		});
+		expect(applied.details).toMatchObject({
+			plan: { revision: 2, tasks: [{ state: { status: "done" } }, { state: { status: "running" } }] },
+		});
+		const states = parent.sessionManager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === "planning-state");
+		expect(states).toMatchObject([{ data: { revision: 1 } }, { data: { revision: 2 } }]);
+		// Only the applied batch completed a task, and it gave no output.
+		expect(context.details).toMatchObject({
+			turns: [{ kind: "user" }, { kind: "task_result", preview: "Completed task 1" }],
+		});
+	});
+
+	function snapshotText(result: ToolResultMessage): string {
+		const part = result.content[0];
+		if (part?.type !== "text") throw new Error("Expected a plan snapshot");
+		return part.text;
+	}
+
+	it("hides finished task details, then all task details, when the plan exceeds the byte limit", async () => {
+		const parent = await createPlanningHarness();
+		// 12,300 bytes in UTF-8, over the 12,000-byte limit on its own.
+		const review = { name: "Review", description: "界".repeat(4100), order: 1 };
+		const verify = { name: "Verify", description: "Verify the review", order: 2, paths: ["src"] };
+		parent.setResponses([
+			fauxAssistantMessage(fauxToolCall("create_plan", { objective: "Review changes", tasks: [review, verify] }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(
+				fauxToolCall("task_update", { revision: 1, updates: [{ taskId: "1", status: "done" }] }),
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("planned"),
+		]);
+		await parent.session.prompt("Plan the review.");
+		const [created, updated] = parent.session.messages.filter((message) => message.role === "toolResult");
+		// No task is finished, so only every task by title fits.
+		expect(JSON.parse(snapshotText(created))).toEqual({
+			note: "Task details are hidden to save space. Call get_plan with a taskId to read one task in full.",
+			plan: {
+				objective: "Review changes",
+				revision: 1,
+				reason: "Initial implementation plan",
+				tasks: [
+					{ spec: { id: "1", name: "Review", order: 1 }, state: { status: "pending" } },
+					{ spec: { id: "2", name: "Verify", order: 2 }, state: { status: "pending" } },
+				],
+			},
+			readyTaskIds: ["1"],
+			workers: [],
+		});
+		// The done task shows its title only and the unfinished task stays in full.
+		expect(JSON.parse(snapshotText(updated))).toEqual({
+			note: "Details of finished tasks are hidden to save space. Call get_plan with a taskId to read one task in full.",
+			plan: {
+				objective: "Review changes",
+				revision: 2,
+				reason: "Updated task 1",
+				tasks: [
+					{ spec: { id: "1", name: "Review", order: 1 }, state: { status: "done" } },
+					{ spec: { ...verify, id: "2" }, state: { status: "pending" } },
+				],
+			},
+			readyTaskIds: ["2"],
+			workers: [],
+		});
+		for (const result of [created, updated]) {
+			expect(result.details).toMatchObject({
+				plan: { tasks: [{ spec: { ...review, id: "1" } }, { spec: { ...verify, id: "2" } }] },
+			});
+		}
+	});
+
+	it("cuts the snapshot to a readable prefix when even task titles exceed the byte limit", async () => {
+		const parent = await createPlanningHarness();
+		const task = { name: "界".repeat(4100), description: "Review the changes", order: 1 };
 		parent.setResponses([
 			fauxAssistantMessage(fauxToolCall("create_plan", { objective: "Review changes", tasks: [task] }), {
 				stopReason: "toolUse",
@@ -241,12 +368,12 @@ describe("planned worker request layout", () => {
 		]);
 		await parent.session.prompt("Plan the review.");
 		const result = parent.session.messages.find((message) => message.role === "toolResult");
-		expect(result?.details).toMatchObject({ plan: { tasks: [{ spec: task }] } });
-		const part = result?.content[0];
-		if (part?.type !== "text") throw new Error("Expected a plan snapshot");
-		expect(part.text).toContain("Review changes");
-		expect(part.text).toContain("[Output truncated");
-		expect(part.text).not.toContain(task.description);
+		if (!result) throw new Error("Expected a plan snapshot");
+		expect(result.details).toMatchObject({ plan: { tasks: [{ spec: task }] } });
+		const text = snapshotText(result);
+		expect(text).toContain("Review changes");
+		expect(text).toContain("[Output truncated");
+		expect(text).not.toContain(task.name);
 	});
 
 	it("creates and revises minimal tasks through the tools", async () => {

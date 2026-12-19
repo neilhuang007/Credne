@@ -113,11 +113,7 @@ function checkpointLabel(entry: SessionEntry, calls: Map<string, ToolCall>): Che
 	}
 	if (message.role !== "toolResult" || message.isError) return undefined;
 	const call = calls.get(message.toolCallId);
-	if (call?.name === "task_update" && Value.Check(completedTaskArgumentsSchema, call.arguments))
-		return {
-			kind: "task_result",
-			preview: `Completed task ${call.arguments.taskId}: ${call.arguments.output}`.slice(0, 200),
-		};
+	if (call?.name === "task_update") return taskCheckpoint(call.arguments);
 	if (call?.name === "checkpoint_context") return stepCheckpoint(call.arguments);
 	return undefined;
 }
@@ -139,11 +135,27 @@ function customCheckpoint(
 	}
 }
 
-const completedTaskArgumentsSchema = Type.Object({
-	taskId: Type.String(),
-	status: Type.Literal("done"),
-	output: Type.String(),
+const taskUpdateArgumentsSchema = Type.Object({
+	updates: Type.Array(
+		Type.Object({
+			taskId: Type.String(),
+			status: Type.Optional(Type.String()),
+			output: Type.Optional(Type.String()),
+		}),
+	),
 });
+
+/** A checkpoint for a task_update call that marked tasks done, previewing each with its output when it has one. */
+function taskCheckpoint(args: unknown): CheckpointLabel | undefined {
+	// A historical tool call is a disk boundary, so validate the persisted arguments.
+	if (!Value.Check(taskUpdateArgumentsSchema, args)) return undefined;
+	const completed = args.updates.filter((update) => update.status === "done");
+	if (completed.length === 0) return undefined;
+	const preview = completed
+		.map(({ taskId, output }) => `Completed task ${taskId}${output ? `: ${output}` : ""}`)
+		.join("; ");
+	return { kind: "task_result", preview: boundedPreview(preview) };
+}
 
 const stepArgumentsSchema = Type.Object({ name: Type.String(), description: Type.Optional(Type.String()) });
 

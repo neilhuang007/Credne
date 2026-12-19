@@ -1,7 +1,8 @@
 // Defines planning tool input and persisted session state schemas.
 import { Type } from "typebox";
 
-// Name and description wording comes from Claude Code TaskCreate/TaskUpdate; other descriptions are API facts.
+// Name and description wording comes from Claude Code TaskCreate/TaskUpdate; the revision (9d17e25de), updates and output
+// descriptions are Credne's own wording; other descriptions are API facts.
 export const taskCreateSchema = Type.Object(
 	{
 		name: Type.String({
@@ -35,10 +36,9 @@ export const taskRevisionSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-export const revisionSchema = Type.Integer({ minimum: 1, description: "Current plan revision returned by get_plan." });
+export const revisionSchema = Type.Integer({ minimum: 1, description: "Latest revision returned by a planning tool." });
 
 const taskUpdateFields = {
-	revision: revisionSchema,
 	taskId: Type.String({ minLength: 1, description: "ID of the task to update." }),
 	name: Type.Optional(
 		Type.String({ minLength: 1, description: 'Change the task title (imperative form, e.g., "Run tests")' }),
@@ -49,7 +49,8 @@ const taskUpdateFields = {
 	paths: taskCreateSchema.properties.paths,
 };
 
-export const taskUpdateSchema = Type.Object(
+// minProperties: taskId and at least one field to change.
+const taskUpdateEntrySchema = Type.Object(
 	{
 		...taskUpdateFields,
 		status: Type.Optional(
@@ -65,12 +66,23 @@ export const taskUpdateSchema = Type.Object(
 			),
 		),
 		output: Type.Optional(
-			Type.String({ minLength: 1, description: "Required when status is done. Summarize the completed result." }),
+			Type.String({ minLength: 1, description: "Summary of the completed result. Only with status done." }),
 		),
 		error: Type.Optional(Type.String({ minLength: 1, description: "Required when status is failed." })),
 		reason: Type.Optional(Type.String({ minLength: 1, description: "Required when status is superseded." })),
 	},
-	{ additionalProperties: false, minProperties: 3 },
+	{ additionalProperties: false, minProperties: 2 },
+);
+
+export const taskUpdateSchema = Type.Object(
+	{
+		revision: revisionSchema,
+		updates: Type.Array(taskUpdateEntrySchema, {
+			minItems: 1,
+			description: "Task changes, applied in order. All are applied or none.",
+		}),
+	},
+	{ additionalProperties: false },
 );
 
 export const planSchema = Type.Object({
@@ -89,7 +101,7 @@ export const planSchema = Type.Object({
 				Type.Object({ status: Type.Literal("running") }),
 				Type.Object({
 					status: Type.Literal("done"),
-					output: Type.String(),
+					output: Type.Optional(Type.String()),
 				}),
 				Type.Object({ status: Type.Literal("failed"), error: Type.String() }),
 				Type.Object({ status: Type.Literal("superseded"), reason: Type.String() }),

@@ -154,11 +154,15 @@ function placeBorder(kinds: readonly BorderKind[], entryId: string, walk: Walk):
 	else cut.kinds = [...new Set([...cut.kinds, ...kinds])];
 }
 
-/** Whether the message marks a plan task done. */
+/** Whether the message marks a plan task done: a `task_update` call with an update whose status is `done`. */
 function completesTask(message: AssistantMessage): boolean {
 	return message.content.some(
 		(part) =>
-			part.type === "toolCall" && part.name === "task_update" && stringArg(part.arguments, "status") === "done",
+			part.type === "toolCall" &&
+			part.name === "task_update" &&
+			arrayArg(part.arguments, "updates").some(
+				(update) => isJsonObject(update) && stringArg(update, "status") === "done",
+			),
 	);
 }
 
