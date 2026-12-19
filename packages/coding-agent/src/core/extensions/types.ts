@@ -284,6 +284,7 @@ export interface ExtensionUIContext {
 			 * hidden with `setHidden()`.
 			 */
 			blocked?: { kind: NonNullable<ProgramStatus["kind"]>; message: string };
+			closeSidePanel?: boolean;
 		},
 	): Promise<T>;
 

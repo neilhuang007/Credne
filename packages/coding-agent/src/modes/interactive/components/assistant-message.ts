@@ -242,22 +242,20 @@ export class AssistantMessageComponent extends Container {
 			this.contentContainer.addChild(
 				new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0),
 			);
-		} else if (!hasToolCalls) {
+		} else if (!hasToolCalls && (message.stopReason === "aborted" || message.stopReason === "error")) {
+			let failure: string;
 			if (message.stopReason === "aborted") {
-				const abortMessage =
+				failure =
 					message.errorMessage && message.errorMessage !== "Request was aborted"
 						? message.errorMessage
 						: "Operation aborted";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
-			} else if (message.stopReason === "error") {
-				const errorMsg = message.errorMessage || "Unknown error";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+			} else {
+				failure = `Error: ${message.errorMessage || "Unknown error"}`;
 			}
-		}
-		if (message.stopReason === "error" || message.stopReason === "aborted") {
-			this.contentContainer.addChild(new Text(theme.fg("muted", HIDDEN_CONTEXT_LABEL), this.outputPad, 0));
+			this.contentContainer.addChild(new Spacer(1));
+			this.contentContainer.addChild(
+				new Text(`${theme.fg("error", failure)} ${theme.fg("muted", HIDDEN_CONTEXT_LABEL)}`, this.outputPad, 0),
+			);
 		}
 	}
 }

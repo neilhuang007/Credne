@@ -14,18 +14,18 @@ import {
 } from "@earendil-works/pi-tui";
 import { theme } from "../theme/theme.ts";
 import { ARMIN_HEIGHT, ARMIN_WIDTH, isArminPixel } from "./armin.ts";
+import { CREDNE_LOGO } from "./credne-logo.ts";
 import { formatKeyText } from "./keybinding-hints.ts";
 
 /**
- * Fullscreen 3D easter eggs: the pi logo (header logo click) and Armin (/arminsayshi). Both are bitmaps built from
+ * Fullscreen 3D easter eggs: the Credne logo (header logo click) and Armin (/arminsayshi). Both are bitmaps built from
  * one block per pixel. The current screen dissolves into braille dust while the model spins in the center and its
  * blocks play a sliding puzzle. Leaving plays the same timeline backwards, so the screen reassembles.
  *
- * The pi logo lifts off the header, flies to the center, and grows; the dust spreads out from the header logo.
+ * The Credne logo lifts off the header, flies to the center, and grows; the dust spreads out from the header logo.
  * Armin grows out of a speck at the center; the dust spreads out from the center.
  *
- * The blocks are ray cast per braille dot. A braille cell holds 2x4 roughly square dots, so one pixel of a
- * half-block bitmap is exactly 2x2 dots, and the header logo (4x2 cells) is 8x8 dots when it lifts off.
+ * The blocks are ray cast per braille dot. A braille cell holds 2x4 roughly square dots.
  */
 
 type Rgb = readonly [number, number, number];
@@ -96,7 +96,7 @@ interface Model {
 	/** Number of blocks the puzzle moves per step, given a random number from 0 to 1. */
 	puzzleMoves: (random: number) => number;
 	/**
-	 * Top-left cell of the model's half-block rendering on screen. The model lifts off from there and replaces it.
+	 * Top-left cell of the header logo on screen. The model lifts off from there and replaces it.
 	 * Undefined to grow out of the center.
 	 */
 	origin: { column: number; row: number } | undefined;
@@ -129,15 +129,25 @@ function createModel(
 	};
 }
 
-const CORAL: Rgb = [228, 138, 122];
-const BLUE: Rgb = [79, 142, 179];
-const YELLOW: Rgb = [234, 182, 93];
-const PI_LOGO_PIXELS = ["ccc.", "b.c.", "bb.y", "b..y"];
-const PI_LOGO_COLORS: Record<string, Rgb> = { c: CORAL, b: BLUE, y: YELLOW };
+const LOGO_WIDTH = CREDNE_LOGO[0].length;
+const LOGO_HEIGHT = CREDNE_LOGO.length;
+const LOGO_GLYPHS: Record<string, string[]> = {
+	".": ["   ", "   ", "   ", "   ", " # "],
+	"-": ["   ", "   ", "###"],
+	o: ["   ", "   ", " # ", "# #", " # "],
+	"(": ["  #", " # ", " # ", " # ", "  #"],
+	x: ["   ", "   ", "# #", " # ", "# #"],
+	"'": [" # ", " # "],
+};
 
-function piLogoModel(origin: { column: number; row: number }): Model {
-	return createModel(4, 4, (column, row) => PI_LOGO_COLORS[PI_LOGO_PIXELS[row]![column]!], {
-		cameraDistance: 10,
+function credneLogoModel(origin: { column: number; row: number }): Model {
+	const color = toRgb(theme.colors.accent);
+	const pixel = (column: number, row: number) => {
+		const glyph = CREDNE_LOGO[Math.floor(row / 8)]![Math.floor(column / 4)]!;
+		return LOGO_GLYPHS[glyph]?.[(row % 8) - 1]?.[column % 4] === "#" ? color : undefined;
+	};
+	return createModel(LOGO_WIDTH * 4, LOGO_HEIGHT * 8, pixel, {
+		cameraDistance: 50,
 		widthShare: 0.35,
 		puzzleMoves: (random) => (random < 0.4 ? 2 : 1),
 		origin,
@@ -832,10 +842,7 @@ class BlockRaster {
 	}
 }
 
-/**
- * Which easter egg to play. The pi logo lifts off the header logo, whose top-left cell is at `column`, `row`.
- */
-export type EasterEgg3d = { kind: "pi-logo"; column: number; row: number } | { kind: "armin" };
+export type EasterEgg3d = { kind: "credne-logo"; column: number; row: number } | { kind: "armin" };
 
 let playing = false;
 
@@ -860,7 +867,9 @@ export async function playEasterEgg3d(tui: TUI, screen: readonly string[], egg: 
 		return;
 	}
 	const model =
-		egg.kind === "armin" ? arminModel(toRgb(theme.colors.accent)) : piLogoModel({ column: egg.column, row: egg.row });
+		egg.kind === "armin"
+			? arminModel(toRgb(theme.colors.accent))
+			: credneLogoModel({ column: egg.column, row: egg.row });
 	const animation = new EasterEgg3dAnimation(tui, screen, model, colors, () => {
 		playing = false;
 		overlay.hide();
@@ -1171,16 +1180,16 @@ export class EasterEgg3dAnimation implements Component {
 	}
 
 	private pose(width: number, height: number, progress: number, time: number): Pose {
-		const { columns, rows, cameraDistance, radius, widthShare, origin } = this.model;
+		const { columns, cameraDistance, radius, widthShare, origin } = this.model;
 		const reach = radius * (cameraDistance / (cameraDistance - radius));
-		// Lifting off, the front face must cover exactly the half-block cells (2x2 dots per pixel) despite the
-		// perspective.
-		const startScale = origin ? (2 * (cameraDistance - DEPTH / 2)) / cameraDistance : START_SCALE;
+		const startScale = origin
+			? ((2 * LOGO_WIDTH) / columns) * ((cameraDistance - DEPTH / 2) / cameraDistance)
+			: START_SCALE;
 		const endScale = Math.max(startScale, Math.min(width * 2 * widthShare, (height * 4 - 8) * 0.48) / reach);
 		const endX = width;
 		const endY = height * 2 - 2;
-		const startX = origin ? origin.column * 2 + columns : endX;
-		const startY = origin ? origin.row * 4 + rows : endY;
+		const startX = origin ? origin.column * 2 + LOGO_WIDTH : endX;
+		const startY = origin ? origin.row * 4 + LOGO_HEIGHT * 2 : endY;
 		return {
 			centerX: startX + (endX - startX) * progress,
 			centerY: startY + (endY - startY) * progress,
@@ -1233,10 +1242,10 @@ export class EasterEgg3dAnimation implements Component {
 	private prepareCells(width: number, foreground: Rgb): ScreenCell[][] {
 		const cells = parseScreen(this.screen, width, foreground, this.background);
 		const height = Math.max(1, this.tui.terminal.rows);
-		const { columns, rows, origin } = this.model;
+		const { origin } = this.model;
 		// The dust spreads out from where the model starts.
-		const centerX = origin ? origin.column + columns / 2 : width / 2;
-		const centerY = origin ? origin.row + rows / 4 : height / 2;
+		const centerX = origin ? origin.column + LOGO_WIDTH / 2 : width / 2;
+		const centerY = origin ? origin.row + LOGO_HEIGHT / 2 : height / 2;
 		const farthest = Math.hypot(Math.max(centerX, width - centerX), Math.max(centerY, height - centerY) * 2);
 		for (let row = 0; row < cells.length; row++) {
 			const line = cells[row]!;
@@ -1255,12 +1264,11 @@ export class EasterEgg3dAnimation implements Component {
 				cell.ink = glyphInk(owner.text, seed);
 			}
 		}
-		// The 3D model replaces its half-block rendering on screen.
 		if (origin) {
-			for (let row = origin.row; row < origin.row + Math.ceil(rows / 2); row++) {
+			for (let row = origin.row; row < origin.row + LOGO_HEIGHT; row++) {
 				const line = cells[row];
 				if (!line) continue;
-				for (let column = origin.column; column < origin.column + columns; column++) {
+				for (let column = origin.column; column < origin.column + LOGO_WIDTH; column++) {
 					const cell = line[column];
 					if (cell) {
 						cell.text = " ";
