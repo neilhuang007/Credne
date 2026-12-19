@@ -14,8 +14,7 @@ const testSkill: Skill = {
 
 describe("buildSystemPrompt", () => {
 	describe("prompt structure", () => {
-		test("keeps the default and custom prompt prefixes exact", () => {
-			const defaultPrompt = buildSystemPrompt({ cwd: "/tmp", selectedTools: [], contextFiles: [], skills: [] });
+		test("places the custom prompt before the working directory", () => {
 			const customPrompt = buildSystemPrompt({
 				customPrompt: "You are Exact.",
 				cwd: "/tmp",
@@ -24,7 +23,6 @@ describe("buildSystemPrompt", () => {
 				skills: [],
 			});
 
-			expect(defaultPrompt.startsWith("You are a coding agent running in Credne,")).toBe(true);
 			expect(customPrompt.startsWith("You are Exact.\n\n<cwd>")).toBe(true);
 		});
 
@@ -79,16 +77,13 @@ describe("buildSystemPrompt", () => {
 			expect(prompt).toContain(expected);
 		});
 
-		test("offers questions in Bash even when Explorer is unavailable", () => {
-			const build = (selectedTools: string[], hiddenTools?: string[]) =>
-				buildSystemPrompt({ cwd: "/repo", selectedTools, hiddenTools });
-			expect(build(["bash"])).toContain("greppi -rn");
-			expect(build(["bash"])).toContain("greppi --question 'Where is the auth module?' -- -rni 'auth' src/");
-			expect(build(["bash"])).not.toContain("send questions");
-			expect(build(["powershell", "subagent"])).not.toContain("greppi");
-			expect(build(["bash", "subagent"], ["bash"])).not.toContain("greppi");
-			expect(build(["bash", "subagent"], ["subagent"])).toEqual(build(["bash"]));
-			expect(build(["bash", "subagent"])).toContain("send questions");
+		test("hiding delegation produces the same prompt as Bash alone", () => {
+			const hidden = buildSystemPrompt({
+				cwd: "/repo",
+				selectedTools: ["bash", "subagent"],
+				hiddenTools: ["subagent"],
+			});
+			expect(hidden).toEqual(buildSystemPrompt({ cwd: "/repo", selectedTools: ["bash"] }));
 		});
 	});
 

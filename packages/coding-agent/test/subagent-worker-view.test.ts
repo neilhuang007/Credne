@@ -381,7 +381,7 @@ describe("worker main view", () => {
 			parent.setResponses([
 				fauxAssistantMessage(
 					fauxToolCall("subagent", {
-						agent: "explorer",
+						agent: "worker",
 						model: parent.getModel().id,
 						task: JSON.stringify({ log: join(parent.tempDir, "worker.jsonl"), releaseFile }),
 					}),
@@ -390,7 +390,7 @@ describe("worker main view", () => {
 				fauxAssistantMessage("main continued"),
 				fauxAssistantMessage("received report"),
 			]);
-			const mainTurn = parent.session.prompt("Start the explorer");
+			const mainTurn = parent.session.prompt("Start the worker");
 			await vi.waitFor(() => expect(findWorkerTeam(ctx)?.list()[0]?.status).toBe("running"));
 			const team = findWorkerTeam(ctx)!;
 			const workerId = team.list()[0].id;

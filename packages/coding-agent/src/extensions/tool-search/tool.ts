@@ -152,10 +152,12 @@ function normalizeName(name: string): string {
  * Whether the whole query is the tool's name: its full name or a suffix after a `__` separator, so
  * `thread_read` and `app__thread_read` both name `mcp__app__thread_read`.
  */
-function isExactNameQuery(query: string, name: string): boolean {
+function isExactNameQuery(query: string, name: string, names: NameStyle): boolean {
 	const normalized = normalizeName(name);
-	return normalized === query || normalized.endsWith(`__${query}`);
+	return normalized === query || (names === "tools" && normalized.endsWith(`__${query}`));
 }
+
+type NameStyle = "tools" | "literal";
 
 /** A document split into the fields the ranker weighs differently. */
 interface IndexedDocument {
@@ -169,10 +171,10 @@ interface IndexedDocument {
 	namespaceTerms: ReadonlySet<string>;
 }
 
-function indexDocument(document: ToolSearchDocument): IndexedDocument {
+function indexDocument(document: ToolSearchDocument, names: NameStyle): IndexedDocument {
 	const textCounts = new Map<string, number>();
 	for (const term of tokenize(document.text)) textCounts.set(term, (textCounts.get(term) ?? 0) + 1);
-	const segments = document.name.split("__");
+	const segments = names === "tools" ? document.name.split("__") : [document.name];
 	return {
 		name: document.name,
 		nameTerms: new Set(tokenize(document.name)),
@@ -213,16 +215,18 @@ const NAMESPACE_WEIGHT = 0.5;
 export class Bm25Ranker implements ToolRanker {
 	private readonly k1: number;
 	private readonly b: number;
+	private readonly names: NameStyle;
 
-	constructor(options: { k1?: number; b?: number } = {}) {
+	constructor(options: { k1?: number; b?: number; names?: NameStyle } = {}) {
 		this.k1 = options.k1 ?? 1.2;
 		this.b = options.b ?? 0.75;
+		this.names = options.names ?? "tools";
 	}
 
 	rank(query: string, documents: readonly ToolSearchDocument[], limit: number): ToolSearchMatch[] {
 		const queryTerms = new Set(tokenize(query));
 		if (queryTerms.size === 0 || documents.length === 0 || limit <= 0) return [];
-		const indexed = documents.map(indexDocument);
+		const indexed = documents.map((document) => indexDocument(document, this.names));
 		const averageLength = indexed.reduce((sum, document) => sum + document.textLength, 0) / indexed.length || 1;
 		const idf = new Map(
 			[...queryTerms].map((term) => {
@@ -252,7 +256,12 @@ export class Bm25Ranker implements ToolRanker {
 			if (score === 0) continue;
 			const local = document.localNameTerms;
 			if (local.length > 0 && local.every((term) => queryTerms.has(term))) score += fullNameBonus;
-			matches.push({ name: document.name, score, covered, exact: isExactNameQuery(exactQuery, document.name) });
+			matches.push({
+				name: document.name,
+				score,
+				covered,
+				exact: isExactNameQuery(exactQuery, document.name, this.names),
+			});
 		}
 		return matches
 			.sort((a, b) => Number(b.exact) - Number(a.exact) || b.covered - a.covered || b.score - a.score)

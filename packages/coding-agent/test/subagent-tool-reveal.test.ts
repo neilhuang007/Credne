@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, getInitialSystemMessage } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
+import planningExtension from "../src/extensions/planning/index.ts";
 import subagentExtension from "../src/extensions/subagent/index.ts";
 import { DELEGATION_TOOLS } from "../src/extensions/subagent/team.ts";
-import { createHarness, type Harness } from "./suite/harness.ts";
+import { createHarness, getMessageText, getToolResult, type Harness } from "./suite/harness.ts";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 describe("subagent follow-up tools", () => {
 	const harnesses: Harness[] = [];
@@ -52,6 +54,38 @@ describe("subagent follow-up tools", () => {
 				entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : [],
 			)[0];
 		expect(JSON.stringify(result?.content)).toContain("Here are the relevant tools for subagents:");
+	});
+
+	it.each(["custom prompt", "planning only"])("preserves verification guidance with a %s", async (mode) => {
+		const custom = mode === "custom prompt";
+		const extensionsResult = await createTestExtensionsResult([subagentExtension, planningExtension]);
+		const harness = await createHarness({
+			resourceLoader: {
+				...createTestResourceLoader({ extensionsResult }),
+				getSystemPrompt: () => (custom ? "Custom instructions" : undefined),
+			},
+			excludedToolNames: custom ? [] : ["subagent"],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		// Failed calls also reveal the coordination tools, without launching a worker.
+		const call = custom
+			? fauxToolCall("subagent", { agent: "no-such-agent", task: "Look around" })
+			: fauxToolCall("assign_tasks", { revision: 1, taskIds: ["1"] });
+		harness.setResponses([
+			...(custom ? [] : [fauxAssistantMessage(fauxToolCall("enter_plan_mode", {}), { stopReason: "toolUse" })]),
+			(context) => {
+				const initial = getInitialSystemMessage(context.messages);
+				expect(initial?.sections?.subagents).toBeUndefined();
+				expect(getCurrentTools(context.messages).map((tool) => tool.name)).toContain(call.name);
+				return fauxAssistantMessage(call, { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("Delegate a task.");
+		expect(getMessageText(getToolResult(harness, call.name))).toContain(
+			"check the actual changes before reporting the work as done",
+		);
 	});
 
 	it("are declared on a resumed branch that already delegated", async () => {

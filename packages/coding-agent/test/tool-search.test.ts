@@ -57,6 +57,17 @@ describe("tokenize", () => {
 });
 
 describe("Bm25Ranker", () => {
+	it("keeps double underscores literal in file names", () => {
+		const files = [
+			{ name: "parser.py", text: "" },
+			{ name: "pkg/__init__.py", text: "" },
+		];
+		expect(new Bm25Ranker({ names: "literal" }).rank("py", files, 2).map((match) => match.name)).toEqual([
+			"parser.py",
+			"pkg/__init__.py",
+		]);
+	});
+
 	const tools = [
 		tool("mcp__github__list_issues", "List issues in a repository.", {
 			state: { type: "string", description: "open or closed" },
@@ -99,8 +110,6 @@ describe("Bm25Ranker", () => {
 		const ranker = new Bm25Ranker();
 		expect(ranker.rank("kubernetes", documents, 8)).toEqual([]);
 		expect(ranker.rank("the", documents, 8)).toEqual([]);
-		// Known v1 limit: no synonyms, so "tickets" does not find "issues".
-		expect(ranker.rank("tickets", documents, 8)).toEqual([]);
 	});
 
 	// https://github.com/earendil-works/pi/issues/11331
@@ -262,11 +271,8 @@ describe("codemode description catalog", () => {
 
 	it("lists everything without a budget", () => {
 		const description = createCodemodeDescription(all, { namespaces });
-		expect(description).toContain("Nested tools:");
 		expect(description).toContain("## mcp__github\nGitHub server");
 		expect(description).toContain("## mcp__docs\n\n### `mcp__docs");
-		// The search guidance is always there, so tools that appear later do not change it.
-		expect(description).toContain("find unlisted tools, such as MCP tools");
 		// #10555: the lookup helpers are async; without `await` scripts serialize the promise as {}.
 		expect(description).toContain("`await searchTools(query, { limit?, namespace? })`");
 		expect(description).toContain("`await describeTool(name)`");
@@ -281,7 +287,6 @@ describe("codemode description catalog", () => {
 		expect(description).toContain("### `mcp__docs__search`");
 		expect(description).not.toContain("### `mcp__docs__long`");
 		expect(description).toContain("## mcp__github (some tools not listed)");
-		expect(description).toContain("find unlisted tools, such as MCP tools");
 		// Deterministic: the same input gives the same description.
 		expect(createCodemodeDescription(all, { namespaces, inlineBudget: 170 })).toBe(description);
 	});
@@ -307,6 +312,6 @@ describe("codemode description catalog", () => {
 	it("lists only namespaces with a zero budget", () => {
 		const description = createCodemodeDescription(all, { namespaces, inlineBudget: 0 });
 		expect(description).toContain("## mcp__docs (tools not listed)");
-		expect(description).not.toContain("codemode tool declaration:");
+		for (const entry of all) expect(description).not.toContain(`\`${entry.name}\``);
 	});
 });

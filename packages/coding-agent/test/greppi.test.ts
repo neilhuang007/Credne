@@ -367,7 +367,14 @@ describe("greppi selection", () => {
 			"find validation",
 			"show rejection",
 		].map((content) => ({ role: "user", content, timestamp: 1 }));
-		messages.push(fauxAssistantMessage([fauxThinking("private"), fauxText("Visible answer")]));
+		messages.push(
+			fauxAssistantMessage([
+				fauxThinking("private"),
+				fauxText("Visible answer"),
+				fauxToolCall("bash", { command: "ls" }),
+				fauxToolCall("bash", { command: "pwd" }),
+			]),
+		);
 		messages.push({
 			role: "toolResult",
 			toolName: "read",
@@ -376,17 +383,29 @@ describe("greppi selection", () => {
 			isError: false,
 			content: [{ type: "text", text: "prior tool output" }],
 		});
-		const fake = session((request) => relevantLines(request, "return rejectHeader"), messages);
-		const result = await fake.run("greppi -n needle 'two words.ts'");
-		expect(fake.requests).toHaveLength(1);
-		expect(fake.requests[0].state).toMatchObject({
+		const command = "greppi -n needle 'two words.ts'";
+		messages.push(fauxAssistantMessage(fauxToolCall("bash", { command }, { id: "search" })));
+		const fake = session(
+			(request) =>
+				request.questions.filter
+					? { answers: { filter: { type: "bool", probability: 0.8 } } }
+					: relevantLines(request, "return rejectHeader"),
+			messages,
+		);
+		const result = await fake.run(command);
+		expect(fake.requests).toHaveLength(2);
+		expect(fake.requests[0].state).toEqual({
+			command,
+			previousTurn: "assistant: Visible answer\nbash: ls\nbash: pwd",
+		});
+		expect(fake.requests[1].state).toMatchObject({
 			request: "read header\nchange to check\nfind validation\nshow rejection",
 			recent: "assistant: Visible answer\ntoolResult: prior tool output",
 		});
-		expect(JSON.stringify(fake.requests[0])).not.toContain("private");
+		expect(JSON.stringify(fake.requests)).not.toContain("private");
 		expect(getMessageText(result)).toContain("two words.ts-2-  return rejectHeader();");
 		expect(result.structuredContent).toMatchObject({ output: "1:export function needle() {\n" });
-		expect(result.usage).toEqual(receipt);
+		expect(result.usage?.totalTokens).toBe(14);
 	});
 
 	it("uses both ends of a long request, preserves tool roles and caps preceding context", async () => {

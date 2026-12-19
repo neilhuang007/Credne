@@ -171,28 +171,16 @@ export function renderExcerpts(
 	path?: string,
 	diagnostic = "",
 ): string {
-	const byFile = new Map<string, SourceLine[]>();
 	const reserve = Math.max(256, Buffer.byteLength(notice) + Buffer.byteLength(path ?? "") + 64);
-	let bytes = Buffer.byteLength(diagnostic);
-	for (const line of lines.slice(0, maxLines)) {
-		bytes += Buffer.byteLength(line.path) + Buffer.byteLength(line.text) + 20;
-		if (bytes > maxBytes - reserve) break;
-		const file = byFile.get(line.path) ?? [];
-		file.push(line);
-		byFile.set(line.path, file);
-	}
 	const output = diagnostic ? [diagnostic.trimEnd()] : [];
 	let count = 0;
 	const hasContext = lines.some((line) => !line.match);
-	for (const file of byFile.values()) {
+	for (const file of fitExcerpts(lines, reserve + Buffer.byteLength(diagnostic))) {
 		if (hasContext && count) output.push("--");
-		let previous: number | undefined;
-		for (const line of file.sort((a, b) => a.number - b.number)) {
-			if (line.number === previous) continue;
-			if (previous !== undefined && previous + 1 < line.number) output.push("--");
+		for (const [index, line] of file.entries()) {
+			if (index && file[index - 1].number + 1 < line.number) output.push("--");
 			const separator = line.match ? ":" : "-";
-			output.push([line.path, line.number, line.text].join(separator));
-			previous = line.number;
+			output.push(line.path ? [line.path, line.number, line.text].join(separator) : line.text);
 			count++;
 		}
 	}
@@ -200,4 +188,25 @@ export function renderExcerpts(
 	const status = [notice, (partial || count < lines.length) && "partial results", path && `full grep output: ${path}`];
 	if (status.some(Boolean)) output.push(`[Greppi: ${status.filter(Boolean).join(", ")}]`);
 	return output.join("\n");
+}
+
+/**
+ * The lines a response can show, in selection order until 50 lines or 8 KiB less `reserved` bytes, then grouped by
+ * file with each file's lines in source order and without repeats.
+ */
+export function fitExcerpts(lines: SourceLine[], reserved: number): SourceLine[][] {
+	const byFile = new Map<string, SourceLine[]>();
+	let bytes = reserved;
+	for (const line of lines.slice(0, maxLines)) {
+		bytes += Buffer.byteLength(line.path) + Buffer.byteLength(line.text) + 20;
+		if (bytes > maxBytes) break;
+		const file = byFile.get(line.path) ?? [];
+		file.push(line);
+		byFile.set(line.path, file);
+	}
+	return [...byFile.values()].map((file) =>
+		file
+			.sort((a, b) => a.number - b.number)
+			.filter((line, index, sorted) => line.number !== sorted[index - 1]?.number),
+	);
 }

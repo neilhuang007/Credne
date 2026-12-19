@@ -293,7 +293,7 @@ export function createShellToolDefinition(
 		outputSchema: bashOutputSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
-			_toolCallId,
+			toolCallId,
 			{ command, timeout }: { command: string; timeout?: number },
 			signal?: AbortSignal,
 			onUpdate?,
@@ -303,6 +303,7 @@ export function createShellToolDefinition(
 				config.name === "bash" && /\bgreppi\b/.test(command)
 					? new GreppiSearch(command, options?.isWorker?.() ?? false, ctx, signal, options?.onGreppiResult)
 					: undefined;
+			if (greppi) await greppi.prepare(command, toolCallId);
 			if (greppi?.request.question) {
 				const startedAt = performance.now();
 				const report = await greppi.explore();
@@ -371,9 +372,10 @@ export function createShellToolDefinition(
 				onUpdate({ content: [], details: undefined });
 			}
 
+			const reader = greppi?.request.script ?? greppi?.request.source;
 			const handleData = (data: Buffer) => {
 				if (!acceptingOutput) return;
-				const raw = greppi?.request.source?.read(data) ?? data;
+				const raw = reader?.read(data) ?? data;
 				if (!raw.length) return;
 				output.append(raw);
 				scheduleOutputUpdate();
@@ -381,7 +383,7 @@ export function createShellToolDefinition(
 
 			const finishOutput = async () => {
 				acceptingOutput = false;
-				const tail = greppi?.request.source?.read();
+				const tail = reader?.read();
 				if (tail?.length) output.append(tail);
 				output.finish();
 				clearUpdateTimer();
@@ -469,7 +471,7 @@ export function createShellToolDefinition(
 					};
 				}
 				let text = outputText;
-				if (greppi?.request.source) {
+				if (greppi && reader) {
 					const excerpts = await greppi.excerpts(async (read, onData, readSignal) => {
 						const context = prepare(read);
 						await ops.exec(context.command, context.cwd, {
@@ -479,7 +481,9 @@ export function createShellToolDefinition(
 							env: context.env,
 						});
 					}, snapshot.fullOutputPath);
-					if (excerpts !== undefined) text = excerpts;
+					if (excerpts !== undefined) {
+						text = excerpts;
+					}
 				}
 				return { content: [{ type: "text", text }], details, structuredContent, usage: greppi?.usage };
 			} finally {

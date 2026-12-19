@@ -60,6 +60,7 @@ if (process.argv[2] === "--check") {
 	const [line] = await once(input, "line");
 	const config = JSON.parse(line);
 	if (build !== config.build) throw new Error("Credne changed after the job started");
+	if (!["baseline", "greppi"].includes(config.variant)) throw new Error("Unexpected prompt variant");
 	const provider = config.provider;
 	const child = fork(
 		cli,
@@ -90,7 +91,8 @@ if (process.argv[2] === "--check") {
 				TB_PROVIDER: provider,
 				TB_MODEL: config.model,
 				TB_CWD: config.cwd,
-				TB_PROMPT: join(import.meta.dirname, "baseline.txt"),
+				TB_PROMPT: join(import.meta.dirname, config.variant + ".txt"),
+				TB_VARIANT: config.variant,
 			},
 		},
 	);

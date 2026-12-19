@@ -1,7 +1,7 @@
 // Credne owns the agent loop. Only the task's Bash commands cross the Harbor boundary.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 
 type Reply = { id: number; stdout: string; stderr: string; exitCode: number } | { id: number; error: string };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -11,8 +11,12 @@ export default function terminal(pi: ExtensionAPI) {
 	const send = process.send?.bind(process);
 	if (!send || !provider?.startsWith("acct:codex-") || !model || !cwd || !promptFile) process.exit(94);
 	const template = readFileSync(promptFile, "utf8");
-	if (digest(template) !== "f131d63345a83fc35c5ccfda95a064c2aeb5007139b78040d6aca793f7211129") {
-		console.error("The baseline prompt does not match the original run.");
+	const expected =
+		process.env.TB_VARIANT === "greppi"
+			? "c13cffa312cfecbcbf1bffc75977ebac96b32cadb13332533b0b9d3517790c2e"
+			: "f131d63345a83fc35c5ccfda95a064c2aeb5007139b78040d6aca793f7211129";
+	if (digest(template) !== expected) {
+		console.error("The prompt does not match the selected benchmark variant.");
 		process.exit(93);
 	}
 	const systemPrompt = template.replace("<cwd>\n/app\n</cwd>", () => `<cwd>\n${cwd}\n</cwd>`);
@@ -26,6 +30,18 @@ export default function terminal(pi: ExtensionAPI) {
 	pi.registerTool(
 		createBashToolDefinition(cwd, {
 			exposeSessionEnvironment: false,
+			onGreppiResult({ model, stopReason, usage, answers }) {
+				const filter = answers.filter;
+				send({
+					type: "classifier",
+					filterProbability: filter?.type === "bool" ? filter.probability : undefined,
+					model,
+					stop: stopReason,
+					input: usage?.input,
+					output: usage?.output,
+					cost: usage?.cost?.total,
+				});
+			},
 			operations: {
 				exec(command, _, { onData, signal, timeout }) {
 					return new Promise((resolve, reject) => {
@@ -44,6 +60,17 @@ export default function terminal(pi: ExtensionAPI) {
 							if (reply.stderr) onData(Buffer.from(reply.stderr));
 							resolve({ exitCode: reply.exitCode });
 						});
+						if (command.startsWith("greppi() {")) {
+							const body = command.slice(command.indexOf("\n") + 1);
+							const calls = [...body.matchAll(/(?:^|[;&|(\n])\s*greppi(?=\s|$)(\s+--e(?=\s|$))?/g)];
+							if (calls.length) {
+								send({
+									type: "greppi-raw",
+									calls: calls.length,
+									explicitExact: calls.filter((call) => call[1]).length,
+								});
+							}
+						}
 						send({ type: "exec", command, timeout, id });
 					});
 				},
@@ -75,7 +102,7 @@ export default function terminal(pi: ExtensionAPI) {
 			process.exit(96);
 		const system = (req.context.systemPrompt ?? []).join("\n\n");
 		if (system !== systemPrompt) {
-			console.error("The outgoing prompt differs from the baseline. Stopping before inference.");
+			console.error("The outgoing prompt differs from the selected template. Stopping before inference.");
 			process.exit(93);
 		}
 		send({
@@ -111,11 +138,27 @@ export default function terminal(pi: ExtensionAPI) {
 			reasoning,
 		});
 	});
+	// Count direct searches before execution. A miss or a pipeline can produce no Greppi footer.
+	pi.on("tool_call", (event) => {
+		if (!isToolCallEventType("bash", event)) return;
+		const command = event.input.command.trimStart();
+		const search = /^(greppi|grep|rg)(?=\s|$)/.exec(command);
+		if (search) {
+			send({
+				type: "search",
+				tool: search[1],
+				question: /^greppi\s+--question(?:\s|$)/.test(command),
+				explicitExact: /^greppi\s+--e(?:\s|$)/.test(command),
+				fileListing: /^rg\s+--files(?:\s|$)/.test(command),
+			});
+		}
+	});
 	pi.on("tool_result", (ev) => {
 		const bytes = ev.content.reduce(
 			(sum, part) => sum + (part.type === "text" ? Buffer.byteLength(part.text) : 0),
 			0,
 		);
-		send({ type: "tool", bytes, failed: ev.isError });
+		const greppi = ev.content.some((part) => part.type === "text" && part.text.includes("[Greppi:"));
+		send({ type: "tool", bytes, failed: ev.isError, greppi });
 	});
 }

@@ -27,6 +27,7 @@ import type {
 } from "../../core/extensions/types.ts";
 import { SUBAGENT_COMMUNICATION } from "../../core/main-agent-prompt.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import { greppiExplorerCall } from "../../core/tools/greppi.ts";
 import { formatReadLineRange } from "../../core/tools/render-utils.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "../../core/tools/truncate.ts";
 import { getMarkdownTheme, type Theme, type ThemeColor } from "../../modes/interactive/theme/theme.ts";
@@ -403,7 +404,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
-			"Bundled agents: explorer (read-only codebase search), worker (multi-step tasks), critic (review of finished changes), crazy (extremely hard problems and deep research). User and project definitions can override these names.",
+			"Bundled agents: worker (multi-step tasks), critic (review of finished changes), crazy (extremely hard problems and deep research). User and project definitions can override these names.",
 			"The harness picks each agent's model and reasoning effort from its tier, so a call needs only agent and task. Set tier, model or reasoningEffort only to override that: tier when a task is clearly easier or harder than its agent assumes, model or reasoningEffort when the user asks for one.",
 			"Use background: true for independent work while you continue, then receive each result automatically. Use foreground execution when your next step needs the result immediately.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
@@ -445,8 +446,14 @@ export default function (pi: ExtensionAPI) {
 				details: makeDetails(failedMode, true)([]),
 			});
 
+			const fromGreppi = greppiExplorerCall.getStore();
+			const discover = (directory: string) => {
+				const profiles = discoverAgents(directory, agentScope);
+				if (!fromGreppi) profiles.agents = profiles.agents.filter((profile) => profile.name !== "explorer");
+				return profiles;
+			};
 			if (Number(hasChain) + Number(hasTasks) + Number(hasSingle) !== 1) {
-				const { agents } = discoverAgents(ctx.cwd, agentScope);
+				const { agents } = discover(ctx.cwd);
 				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
 				return dispatchError(
 					`Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
@@ -460,14 +467,22 @@ export default function (pi: ExtensionAPI) {
 				return dispatchError(`Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`);
 			if (params.background && signal?.aborted) return dispatchError("Background dispatch cancelled.");
 
-			const discovery = discoverAgents(ctx.cwd, agentScope);
+			if (
+				!fromGreppi &&
+				(params.agent === "explorer" ||
+					params.tasks?.some((task) => task.agent === "explorer") ||
+					params.chain?.some((step) => step.agent === "explorer"))
+			)
+				return dispatchError("Explorer is only available through greppi --question.");
+
+			const discovery = discover(ctx.cwd);
 			const agents = discovery.agents;
 			const discoveries = new Map([[path.resolve(ctx.cwd), discovery]]);
 			const resolveAgent = (name: string, cwd?: string): ResolvedAgent<AgentConfig> => {
 				const directory = path.resolve(ctx.cwd, cwd ?? ".");
 				let profiles = discoveries.get(directory);
 				if (!profiles) {
-					profiles = discoverAgents(directory, agentScope);
+					profiles = discover(directory);
 					discoveries.set(directory, profiles);
 				}
 				return {

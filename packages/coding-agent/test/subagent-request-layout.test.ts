@@ -243,9 +243,6 @@ describe("subagent request layout", () => {
 			const requests = capture(harness);
 			await harness.session.prompt("Inspect the change.");
 			const head = getInitialSystemMessage(requests[0].messages)!;
-			const prompt = getSystemMessageText(head);
-			expect(prompt).toContain("greppi --question");
-			expect(prompt).toContain("Greppi never calls Explorer");
 			return head.toolsAdded!;
 		};
 		const implementation = await declarations("worker");

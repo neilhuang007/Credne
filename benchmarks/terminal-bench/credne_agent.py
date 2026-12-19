@@ -4,13 +4,20 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from shlex import quote
+from xml.etree import ElementTree
 
+import yaml
 from harbor.agents.base import BaseAgent
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 
 class Credne(BaseAgent):
+    capabilities = AgentCapabilities(skills=True)
+    variant = "baseline"
+
     @staticmethod
     def name() -> str:
         return "credne"
@@ -24,22 +31,56 @@ class Credne(BaseAgent):
         if result.return_code or not self.cwd.startswith("/"):
             raise RuntimeError("Could not determine the task working directory")
 
+    async def task_skills(self, environment: BaseEnvironment) -> list[dict[str, str]]:
+        if not self.skills_dir or not await environment.is_dir(self.skills_dir):
+            return []
+        files = await environment.exec(
+            f'for skill in {quote(self.skills_dir)}/*/SKILL.md; do '
+            'if [ -f "$skill" ]; then printf "%s\\n" "$skill"; fi; done', timeout_sec=10
+        )
+        if files.return_code:
+            raise RuntimeError("Could not list task skills")
+        skills = []
+        for path in sorted((files.stdout or "").splitlines()):
+            result = await environment.exec(f"cat -- {quote(path)}", timeout_sec=10)
+            lines = (result.stdout or "").splitlines()
+            if result.return_code or not lines or lines[0] != "---":
+                continue
+            try:
+                fields = yaml.safe_load("\n".join(lines[1:lines.index("---", 1)]))
+            except (ValueError, yaml.YAMLError):
+                continue
+            if isinstance(fields, dict) and all(isinstance(fields.get(key), str) for key in ("name", "description")):
+                skills.append(dict(name=fields["name"], description=fields["description"], location=path))
+        return skills
+
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         if self.model_name != "openai/gpt-6.3-astra":
-            raise ValueError("The Credne baseline uses openai/gpt-6.3-astra")
+            raise ValueError("The Credne benchmark uses openai/gpt-6.3-astra")
+        skills = await self.task_skills(environment)
+        if skills:
+            available = ElementTree.Element("available_skills")
+            for fields in skills:
+                skill = ElementTree.SubElement(available, "skill")
+                for key, value in fields.items():
+                    ElementTree.SubElement(skill, key).text = value
+            instruction += "\n" + ElementTree.tostring(available, encoding="unicode")
         config = {
             "instruction": instruction,
             "model": self.model_name.split("/")[1],
             "cwd": self.cwd,
             "build": os.environ["TB_BUILD"],
             "provider": os.environ["TB_PROVIDER"],
+            "variant": self.variant,
         }
         context.metadata = {
-            "variant": "original",
+            "variant": config["variant"],
             "build": config["build"],
             "effort": "max",
             "provider": "subscription",
         }
+        if self.skills_dir:
+            context.metadata["skills"] = [skill["location"] for skill in skills]
         context.n_input_tokens = context.n_output_tokens = context.n_cache_tokens = 0
         stop = None
         requests = 0
@@ -74,8 +115,11 @@ class Credne(BaseAgent):
                                 "stdout": result.stdout or "",
                                 "stderr": result.stderr or "",
                             }
-                        except TimeoutError:
-                            reply = {"id": event["id"], "error": f"timeout:{event.get('timeout')}"}
+                        except (TimeoutError, RuntimeError) as error:
+                            timeout = event.get("timeout")
+                            if isinstance(error, RuntimeError) and str(error) != f"Command timed out after {timeout} seconds":
+                                raise
+                            reply = {"id": event["id"], "error": f"timeout:{timeout}"}
                         proc.stdin.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
                         await proc.stdin.drain()
                         continue
@@ -105,3 +149,11 @@ class Credne(BaseAgent):
                     except TimeoutError:
                         proc.kill()
                         await proc.wait()
+
+
+class Greppi(Credne):
+    variant = "greppi"
+
+    @staticmethod
+    def name() -> str:
+        return "credne-greppi"

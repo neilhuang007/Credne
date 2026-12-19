@@ -442,7 +442,7 @@ export class WorkerTeam {
 	/** Queues an assignment notification for an existing worker without replacing its conversation. */
 	assign(id: string, assignment: AssignmentInput): { id: string; result: Promise<SingleResult> } {
 		this.assertActive();
-		const worker = this.getWorker(id);
+		const worker = this.getDelegate(id);
 		if (worker.status === "cancelled") throw new Error(`Worker ${id} is cancelled`);
 		if (!worker.session) throw new Error(worker.unavailableReason);
 		const input = {
@@ -461,11 +461,12 @@ export class WorkerTeam {
 	}
 
 	/** Lists running, queued, then settled workers, newest spawn first within each group. */
-	list(): WorkerSummary[] {
+	list(scope: "all" | "delegates" = "all"): WorkerSummary[] {
 		const running: WorkerSummary[] = [];
 		const queued: WorkerSummary[] = [];
 		const settled: WorkerSummary[] = [];
 		for (const worker of this.workers.values()) {
+			if (scope === "delegates" && worker.input.name === "explorer") continue;
 			const group = worker.status === "running" ? running : worker.status === "queued" ? queued : settled;
 			group.push({
 				id: worker.id,
@@ -651,7 +652,7 @@ export class WorkerTeam {
 	async continue(id: string, prompt: string): Promise<string> {
 		this.assertActive();
 		if (!prompt.trim()) throw new Error("A continuation prompt is required");
-		const worker = this.getWorker(id);
+		const worker = this.getDelegate(id);
 		if (worker.status === "cancelled") return "cancelled";
 		if (worker.run) return "already_active";
 		if (!worker.session) throw new Error(worker.unavailableReason);
@@ -711,7 +712,7 @@ export class WorkerTeam {
 	async steer(id: string, prompt: string): Promise<string> {
 		this.assertActive();
 		if (!prompt.trim()) throw new Error("A steering prompt is required");
-		const worker = this.getWorker(id);
+		const worker = this.getDelegate(id);
 		if (worker.status !== "running" || !worker.session) return "not_running";
 		return (await worker.session.send(`Message from main:\n${prompt}`, "steer")) ? "delivered" : "not_running";
 	}
@@ -733,22 +734,21 @@ export class WorkerTeam {
 			);
 			return "queued";
 		}
-		return this.deliverToWorker(to, `Message from ${sender}:\n${message}`);
+		return this.deliverToWorker(this.getDelegate(to), `Message from ${sender}:\n${message}`);
 	}
 
 	/** Sends editor input to the worker as the user, outside the parent agent's conversation. */
-	sendUserMessage(to: string, message: string): Promise<string> {
-		return this.deliverToWorker(to, message);
+	async sendUserMessage(to: string, message: string): Promise<string> {
+		return this.deliverToWorker(this.getWorker(to), message);
 	}
 
-	private async deliverToWorker(to: string, content: string): Promise<string> {
+	private async deliverToWorker(worker: Worker, content: string): Promise<string> {
 		this.assertActive();
-		const worker = this.getWorker(to);
 		if (worker.status === "cancelled") return "cancelled";
 		if (!worker.session) throw new Error(worker.unavailableReason);
 		if (worker.status === "running" && (await worker.session.send(content, "steer"))) return "delivered";
 		this.assertActive();
-		if (this.getWorker(to).status === "cancelled") return "cancelled";
+		if (this.getWorker(worker.id).status === "cancelled") return "cancelled";
 		worker.inbox.push(content);
 		this.save(worker);
 		this.notify();
@@ -984,9 +984,16 @@ export class WorkerTeam {
 	private request(from: string, request: WorkerRequest): Promise<unknown> {
 		this.assertActive();
 		if (request.type === "list")
-			return Promise.resolve([{ id: "main", name: "main", status: "parent" }, ...this.list()]);
+			return Promise.resolve([{ id: "main", name: "main", status: "parent" }, ...this.list("delegates")]);
 		if (request.type !== "send") throw new Error("Cache coordination belongs to the worker process");
 		return this.send(request.to, request.message, from);
+	}
+
+	private getDelegate(id: string): Worker {
+		const worker = this.getWorker(id);
+		if (worker.input.resolved.agent?.name === "explorer")
+			throw new Error("Explorer is only available through greppi --question.");
+		return worker;
 	}
 
 	private getWorker(id: string): Worker {
@@ -1082,7 +1089,9 @@ export function registerTeamTools(
 			"List the workers of the current parent session with their IDs, states, current models, and reasoning efforts. Called by a worker, the list also names main.",
 		parameters: Type.Object({}),
 		async execute(_id, _params, signal, _update, ctx) {
-			const agents = requestParent ? await requestParent({ type: "list" }, signal) : getWorkerTeam(pi, ctx).list();
+			const agents = requestParent
+				? await requestParent({ type: "list" }, signal)
+				: getWorkerTeam(pi, ctx).list("delegates");
 			return { content: [{ type: "text", text: JSON.stringify(agents) }], details: { agents } };
 		},
 	});

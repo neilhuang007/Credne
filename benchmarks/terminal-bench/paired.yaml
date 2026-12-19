@@ -1,0 +1,5 @@
+agents:
+  - name: credne_agent:Credne
+    model_name: openai/gpt-6.3-astra
+  - name: credne_agent:Greppi
+    model_name: openai/gpt-6.3-astra

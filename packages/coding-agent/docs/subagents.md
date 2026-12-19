@@ -1,6 +1,8 @@
 # Subagents
 
-The built in `subagent` tool delegates work to isolated child processes. It includes four agent definitions: `explorer`, `worker`, `critic`, and `crazy`. An installed extension that registers `subagent` replaces the built in extension.
+The built-in `subagent` tool delegates work to isolated child processes. The main agent can request the bundled `worker`, `critic`, and `crazy` profiles. The bundled `explorer` profile is internal to Greppi: the main agent cannot request it directly, whether as a single task, a parallel job in `tasks`, or a step in `chain`. An installed extension that registers `subagent` replaces the built-in extension.
+
+To ask a codebase question, run a standalone Bash command such as `greppi --question 'How does a malformed header reach the UI?' -- -rn 'read_magic' src/`. Only Greppi can start Explorer via its internal nested call, and only if Jev determines that answering the question requires multiple rounds of search and delegation is available. Otherwise Greppi runs the lookup. In a worker, or when the search is part of a shell chain or pipeline, the question guides ranking without delegating. See [Lookup and Explorer](tool-designs.md#lookup-and-explorer).
 
 Bundled definitions have the lowest priority. User definitions in the agent configuration directory override matching bundled names. With `agentScope: "both"`, project definitions override user definitions too. `agentScope: "project"` loads bundled and project definitions; the default `"user"` loads bundled and user definitions.
 
@@ -10,7 +12,7 @@ Each bundled profile carries a default capability tier, `light`, `medium`, or `h
 
 | Profile | Default | Meant for |
 | :--- | :--- | :--- |
-| `explorer` | `light` | Searching and returning information, not reasoning about solutions. |
+| `explorer` | `light` | Greppi only: searching and returning information, not reasoning about solutions. |
 | `worker` | `claude-opus-5-5` at `xhigh` | Implementation within the assigned scope. |
 | `critic` | `heavy` | Reviewing the current diff. |
 | `crazy` | `heavy` | Extremely hard tasks and deep research. Supply the relevant context, references, constraints, and a focused question. |
@@ -260,8 +262,8 @@ Set `background: true` when the main agent can continue without the result. Set 
 
 ```json
 {
-  "agent": "explorer",
-  "task": "Find the routing module and describe its contracts",
+  "agent": "worker",
+  "task": "Document the routing module's public contracts in docs/routing.md",
   "background": true
 }
 ```
@@ -271,7 +273,7 @@ For parallel tasks:
 ```json
 {
   "tasks": [
-    {"agent": "explorer", "task": "Inspect the routing module"},
+    {"agent": "worker", "task": "Document the routing module's public contracts in docs/routing.md"},
     {"agent": "critic", "task": "Review the database changes"}
   ],
   "background": true
@@ -296,6 +298,8 @@ Only the main agent has these controls:
 * `continue_agent({agentId, prompt})` queues another run of that worker with the supplied instruction and its retained context.
 * `steer_agent({agentId, prompt})` sends an instruction to a running worker at Pi's next steering boundary. It does not immediately stop a shell command.
 
+The main agent cannot use an existing Explorer ID to send a follow-up with `send_agent_message`, `continue_agent`, or `steer_agent`, or to queue a planning task with `assign_task`. Use a new standalone `greppi --question` command for a follow-up search.
+
 When the main agent prompts an existing worker that has less than 25% of its context window left, the result of that call ends with a notice, for example `Worker 7f3a... is low on context (18% left). Consider spawning a new worker for isolated tasks, and continue this one only to correct or extend its recent work.` The call still goes through: the notice is advice, because a worker that corrects or extends its recent work needs the context it holds, while an isolated task is better started in a new worker with a full window. The results of `send_agent_message` from the main agent, `continue_agent`, `steer_agent` and `assign_task` carry it. The share is counted from the size of the worker's most recent request against its model's context window, so there is no notice before a worker's first reply or when its model is not among the available ones. A worker compacts on its own once 15% of its window is left (see [Subagent Workers](compaction.md#subagent-workers)); its next request is then small again and the notice stops.
 
 For example, the API worker can send the UI worker `"The endpoint returns {items, nextCursor}; use nextCursor for pagination"`. The main agent can interrupt either worker, inspect the partial changes, and continue it with a correction. Messages do not grant permission to edit another worker's files. Planning workers must still satisfy the planner's execution order and worker limit when continued. Continuing completed work reopens affected results and is rejected if affected work is running.
@@ -310,11 +314,11 @@ With an empty prompt and no autocomplete open, press **Down Arrow** to focus the
 
 While a worker is shown, the chat area uses the same user-message, assistant, thinking, and tool formatting as the main chat, with live assistant output while it runs. The prompt takes the worker's color, its top border ends in an `@name` badge, and the empty prompt reads `Message @name…`. Text submitted from the prompt goes directly to that worker as user input. While the worker runs, pending input appears as `Steering:` and is read before its next model request, without waiting for a report to main. Sending to an interrupted worker explicitly resumes it. Slash commands still run in the main session. **Escape** in the prompt switches back to the main session. The transcript updates as worker messages arrive, and the main session keeps running and recording output while a worker is shown. When the inline list has focus, its selection arrow replaces the row's status icon; it does not add a column. Normal prompt cursor movement is unchanged when the editor contains text. Remap the shortcut with `app.subagents.select` in `keybindings.json`. Run `/subagents` when you want the explicit session picker.
 
-A `subagent` call shows `auto model` or `explicit model` beside each agent name, including for background jobs. For example, `explorer [auto model · decision: jev-latest · tier: light · gpt-6-luna · effort: medium]` means `jev-latest` rated the task and `gpt-6-luna` ran it. If the rating was not used, the badge says why, such as `low confidence`. A call that supplied a tier but not a model shows `auto model · explicit tier`; a model named in the call shows `explicit model`. An explicitly supplied reasoning effort is marked separately. Expand a parallel call or chain to see all its choices.
+A `subagent` call shows `auto model` or `explicit model` beside each agent name, including for background jobs. For example, `critic [auto model · decision: jev-latest · tier: light · gpt-6-luna · effort: medium]` means `jev-latest` rated the task and `gpt-6-luna` ran it. If the rating was not used, the badge says why, such as `low confidence`. A call that supplied a tier but not a model shows `auto model · explicit tier`; a model named in the call shows `explicit model`. An explicitly supplied reasoning effort is marked separately. Expand a parallel call or chain to see all its choices.
 
 Ordinary tool calls remain in the conversation. Foreground subagents retain their expandable results, and background completions and messages appear as labeled conversation messages.
 
-Each worker result records `editedFiles`: the files its run changed with successful `edit` and `write` calls, each with the lines its edits changed, for example `{"path": "/work/app/src/app.ts", "ranges": ["111:112"]}`, or `(written)` for a write. Each path is absolute: a relative one is resolved against the worker's working directory, which may differ from the main session's, and the files its own workers' results list are kept as they list them. Results stored by earlier versions may hold relative paths. The list is set when a run ends, whether it completed, failed or was aborted, since the changes stay on disk. It is stored with the result in the `results` of a `subagent` tool result's details and in the `result` of a `subagent-result` or `planning-result` message's details. Workers in saved sessions also record each distinct file path after a successful `edit` or `write`, so the `/diff` panel’s **Session edits** list can recover it even when a run stopped before its final report. The result text the main agent reads leaves it out; [compaction](compaction.md#blocks-strategy) lists the files after the worker's report.
+Each worker result records `editedFiles`: the files its run changed with successful `edit` and `write` calls, each with the lines its edits changed, for example `{"path": "/work/app/src/app.ts", "ranges": ["111:112"]}`, or `(written)` for a write. Each path is absolute: a relative one is resolved against the worker's working directory, which may differ from the main session's, and the files its own workers' results list are kept as they list them. Results stored by earlier versions may hold relative paths. The list is set when a run ends, whether it completed, failed or was aborted, since the changes stay on disk. It is stored with the result in the `results` of a `subagent` tool result's details and in the `result` of a `subagent-result` or `planning-result` message's details. Workers in saved sessions also record each distinct file path after a successful `edit` or `write`, so `/diff` can list it even if the worker stops before its final report. The file appears once alongside other changes. Its live Git diff takes precedence. If you revert the change, the row remains marked `history`; the worker’s path record alone can’t supply a patch. The result text the main agent reads leaves it out; [compaction](compaction.md#blocks-strategy) lists the files after the worker's report.
 
 Workers in saved sessions release their subprocess after 30 idle seconds. A follow-up starts a new process only if needed and opens the existing session. Continuations preserve the worker's model, reasoning effort, account, and conversation. Each worker receives a distinct session identity so provider continuation state cannot collide with its parent or peers. [Prompt caching](#prompt-caching) describes how matching workers share cached prefixes.
 
