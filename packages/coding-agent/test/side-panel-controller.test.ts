@@ -1,6 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
 import {
 	type Component,
 	Container,
@@ -636,7 +638,7 @@ describe("SidePanelController persistence", () => {
 		}
 	});
 
-	it("shows recorded paths separately from live Git status and drops them when switching sessions", async () => {
+	it("shows path-only edits in the file index without Git and drops them when switching sessions", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		const { ui } = createFakeUi();
 		const { host, session, settings } = createFakeHost(ui, plainDirectory);
@@ -650,7 +652,10 @@ describe("SidePanelController persistence", () => {
 		await settle();
 		const panel = vi.mocked(ui.showOverlay).mock.calls[0]![0] as SidePanel;
 		const content = () => panel.render(50).join("\n");
-		expect(content()).toContain("Session edits (1)");
+		expect(content()).not.toContain("Session edits");
+		expect(content()).toContain("1 recorded");
+		expect(content()).toContain("No diff saved for this edit");
+		expect(panel.getSelectedFile()?.path).toBe("earlier.txt");
 		expect(content()).toContain("earlier.txt");
 		expect(content()).toContain("Not a git repository");
 		expect(content()).not.toContain("Loading diff");
@@ -662,7 +667,9 @@ describe("SidePanelController persistence", () => {
 		controller.scheduleRefresh();
 		await vi.advanceTimersByTimeAsync(300);
 		await settle();
-		expect(content()).toContain("Session edits (2)");
+		expect(content()).toContain("2 recorded");
+		controller.selectFile(1);
+		expect(panel.getSelectedFile()?.path).toBe("later.txt");
 		expect(content()).toContain("later.txt");
 
 		controller.endSession();
@@ -671,7 +678,59 @@ describe("SidePanelController persistence", () => {
 		controller.beginSession();
 		await settle();
 		const replacement = vi.mocked(ui.showOverlay).mock.calls[1]![0] as SidePanel;
-		expect(replacement.render(50).join("\n")).not.toContain("Session edits");
+		expect(replacement.render(50).join("\n")).not.toContain("earlier.txt");
+		expect(replacement.getSelectedFile()).toBeUndefined();
+		controller.stop();
+	});
+
+	it("merges saved hunks with live files, preferring Git and retaining selection across refreshes", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { ui } = createFakeUi();
+		const { host, session, reservation } = createFakeHost(ui);
+		reservation.getRows = () => 26;
+		const { run } = createRepositoryRunner();
+		const controller = new SidePanelController(host, run);
+		for (const path of ["a.ts", "ab.ts", "ab.ts"]) {
+			const tool = fauxToolCall("edit", { path });
+			session.appendMessage(fauxAssistantMessage(tool));
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: tool.id,
+				toolName: tool.name,
+				content: [],
+				isError: false,
+				timestamp: 0,
+				details: { patch: "@@ -3 +3,2 @@\n-before\n+after\n+saved\n" },
+			});
+		}
+		controller.open();
+		await settle();
+		const panel = vi.mocked(ui.showOverlay).mock.calls[0]![0] as SidePanel;
+		const rows = () => panel.render(80).map(stripVTControlCharacters);
+		expect(rows()[0]).toContain("3 files changed +3 -3");
+		expect(rows()[0]).toContain("1 recorded");
+		expect(
+			rows()
+				.slice(2, 6)
+				.map((row) => row.match(/\w+\.ts/)?.[0]),
+		).toEqual(["a.ts", "ab.ts", "b.ts", "c.ts"]);
+		expect(rows()[3]).toContain("history +2 -1");
+		expect(run.mock.calls.filter(([args]) => args.includes("-U3"))).toHaveLength(3);
+		controller.selectFile(1);
+		expect(panel.getSelectedFile()?.path).toBe("ab.ts");
+		expect(rows().join("\n")).toContain("4 + saved");
+		const original = run.getMockImplementation()!;
+		run.mockImplementation(async (...args) =>
+			args[0].includes("--numstat")
+				? { status: "ok", stdout: "1\t1\tab.ts\0", isTruncated: false }
+				: original(...args),
+		);
+		controller.scheduleRefresh();
+		await vi.advanceTimersByTimeAsync(300);
+		await settle();
+		expect(panel.getSelectedFile()?.path).toBe("ab.ts");
+		expect(rows().join("\n")).not.toContain("4 + saved");
+		expect(rows().join("\n")).toContain("2 + new");
 		controller.stop();
 	});
 
@@ -743,7 +802,10 @@ describe("SidePanelController persistence", () => {
 		await settle();
 		expect(oldChanges).not.toHaveBeenCalled();
 		expect(oldDiff).not.toHaveBeenCalled();
-		expect(newChanges).toHaveBeenCalledWith(expect.objectContaining({ status: "ready" }));
+		expect(newChanges).toHaveBeenCalledWith(expect.objectContaining({ status: "ready" }), {
+			files: [],
+			hasMore: false,
+		});
 		controller.stop();
 	});
 });

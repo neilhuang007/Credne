@@ -9,7 +9,7 @@ import type { SettingsManager } from "../../core/settings-manager.ts";
 import { type ChangedFile, type ChangesSnapshot, loadChanges, loadFileDiff } from "./components/git-changes.ts";
 import { type GitRunner, runGit } from "./components/git-runner.ts";
 import type { SessionBaseline } from "./components/session-baseline.ts";
-import { SessionEditsSection, SidePanel, type SidePanelSection } from "./components/side-panel.ts";
+import { SidePanel, type SidePanelSection } from "./components/side-panel.ts";
 import {
 	sidePanelMinColumns,
 	sidePanelPercentFor,
@@ -48,7 +48,6 @@ export class SidePanelController {
 	private readonly runGit: GitRunner;
 	private readonly sections = new Map<string, SidePanelSection & { component: SidePanelSectionComponent }>();
 	private panel: SidePanel | undefined;
-	private sessionEdits: SessionEditsSection | undefined;
 	private editHistory = new SessionEditHistory();
 	private handle: OverlayHandle | undefined;
 	private reservation: TranscriptReservation | undefined;
@@ -131,13 +130,13 @@ export class SidePanelController {
 		});
 		this.reservation = reservation;
 		this.panel = panel;
-		this.sessionEdits = new SessionEditsSection();
 		this.handle = ui.showOverlay(panel, createOverlayOptions(getWidth, reservation));
 		this.refreshSections();
 		this.requestChanges();
 	}
 
 	close(): void {
+		if (!this.panel) return;
 		this.host.getSettingsManager().setSidePanelEnabled(false);
 		this.stop();
 	}
@@ -151,7 +150,6 @@ export class SidePanelController {
 		this.isDiffRequested = false;
 		this.pendingDiffs = [];
 		this.panel = undefined;
-		this.sessionEdits = undefined;
 		this.snapshot = undefined;
 		this.handle?.hide();
 		this.handle = undefined;
@@ -233,9 +231,7 @@ export class SidePanelController {
 	/** A closed panel renders nothing, so a section change only needs a render while it is open. */
 	private refreshSections(): void {
 		if (!this.panel) return;
-		const sections = [...this.sections.values()];
-		if (this.sessionEdits) sections.push({ key: "\0session-edits", order: 0, component: this.sessionEdits });
-		this.panel.setSections(sections);
+		this.panel.setSections([...this.sections.values()]);
 		this.host.ui.requestRender();
 	}
 
@@ -281,8 +277,7 @@ export class SidePanelController {
 		if (this.step?.abort === load) this.step = undefined;
 		// close() aborted this load, or the panel was closed and opened again: drop the result.
 		if (!snapshot || !edits || load.signal.aborted || this.panel !== panel) return;
-		this.sessionEdits?.setEdits(edits);
-		panel.setChanges(snapshot);
+		panel.setChanges(snapshot, edits);
 		this.snapshot = snapshot;
 		this.pendingDiffs = snapshot.status === "ready" ? [...snapshot.files] : [];
 		this.host.ui.requestRender();

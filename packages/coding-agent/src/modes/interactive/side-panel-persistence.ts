@@ -1,6 +1,6 @@
 // Restores session edit history and the retained Git baseline from the saved transcript.
 import { createHash } from "node:crypto";
-import { isAbsolute, join, normalize } from "node:path";
+import { isAbsolute, join, normalize, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
 	editToolPath,
@@ -13,7 +13,14 @@ import { findGitPaths } from "../../core/footer-data-provider.ts";
 import type { SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { resolveToCwd } from "../../core/tools/path-utils.ts";
 import { getCwdRelativePath, getPathComparisonKey, pathsEqual } from "../../utils/paths.ts";
-import { type ChangesSnapshot, sanitizeDisplayText } from "./components/git-changes.ts";
+import {
+	type ChangesSnapshot,
+	type DiffRow,
+	maxDiffBytes,
+	maxDiffRows,
+	parseUnifiedDiff,
+	sanitizeDisplayText,
+} from "./components/git-changes.ts";
 import { type GitRunner, runGit } from "./components/git-runner.ts";
 import { captureBaseline, emptyTreeId, type SessionBaseline } from "./components/session-baseline.ts";
 
@@ -28,8 +35,17 @@ export type SidePanelSession = Pick<
 	| "appendCustomEntry"
 >;
 
+export interface RecordedEdit {
+	content: "history";
+	path: string;
+	label: string;
+	added: number;
+	removed: number;
+	rows: DiffRow[];
+}
+
 export interface RecordedSessionEdits {
-	paths: readonly string[];
+	files: readonly RecordedEdit[];
 	hasMore: boolean;
 }
 
@@ -41,7 +57,7 @@ const scanChunkSize = 1024;
 export class SessionEditHistory {
 	private readEntry?: () => SessionEntry | undefined;
 	private remainingInherited?: number;
-	private readonly paths = new Map<string, string>();
+	private readonly edits = new Map<string, Omit<RecordedEdit, "label" | "content">>();
 	private hasMore = false;
 
 	async update(
@@ -50,15 +66,22 @@ export class SessionEditHistory {
 		changes?: ChangesSnapshot,
 	): Promise<RecordedSessionEdits> {
 		if (!this.hasMore) await this.scan(session, signal);
-		if (changes?.status !== "ready" || changes.files.length === 0) {
-			return { paths: [...this.paths.values()], hasMore: this.hasMore };
+		if (!this.edits.size) return { files: [], hasMore: false };
+		const root = changes?.status === "ready" ? changes.root : session.getCwd();
+		const listed = new Set(
+			changes?.status === "ready" ? changes.files.map((file) => getPathComparisonKey(join(root, file.path))) : [],
+		);
+		const files: RecordedEdit[] = [];
+		for (const edit of this.edits.values()) {
+			const absolute = isAbsolute(edit.path);
+			const key = getPathComparisonKey(absolute ? edit.path : join(root, edit.path));
+			if (listed.has(key) || (!absolute && this.edits.has(key))) continue;
+			listed.add(key);
+			const relative = absolute ? getCwdRelativePath(edit.path, root) : undefined;
+			const path = (relative ?? edit.path).split(sep).join("/");
+			files.push({ ...edit, content: "history", path, label: sanitizeDisplayText(path) });
 		}
-		const listed = new Set(changes.files.map((file) => getPathComparisonKey(join(changes.root, file.path))));
-		const paths: string[] = [];
-		for (const [key, label] of this.paths) {
-			if (!listed.has(key)) paths.push(label);
-		}
-		return { paths, hasMore: this.hasMore };
+		return { files, hasMore: this.hasMore };
 	}
 
 	private async scan(session: SidePanelSession, signal: AbortSignal): Promise<void> {
@@ -98,14 +121,14 @@ export class SessionEditHistory {
 					typeof data.path === "string" &&
 					isAbsolute(data.path)
 				)
-					this.add(data.path, cwd);
+					this.add(data.path);
 			} else if (report) {
 				for (const file of recordedWorkerEditedFiles({
 					kind: "report",
 					name: report.customType,
 					details: report.details,
 				})) {
-					this.add(file.path, cwd);
+					this.add(file.path);
 				}
 			} else if (message?.role === "toolResult") {
 				const result = message;
@@ -113,7 +136,7 @@ export class SessionEditHistory {
 					const path = findEditPath(session, entry.parentId, result.toolCallId, result.toolName);
 					if (path && path.length <= maxRecordedPathLength) {
 						try {
-							this.add(resolveToCwd(path, cwd), cwd);
+							this.add(resolveToCwd(path, cwd), result.toolName === "edit" ? result.details : undefined);
 						} catch {
 							// A saved path can contain an invalid file URL.
 						}
@@ -124,26 +147,67 @@ export class SessionEditHistory {
 						name: result.toolName,
 						details: result.details,
 					})) {
-						this.add(file.path, cwd);
+						this.add(file.path);
 					}
 				}
 			}
 		}
 	}
 
-	private add(path: string, cwd: string): void {
+	private add(path: string, details?: unknown): void {
 		if (this.hasMore || !path || path.length > maxRecordedPathLength || path.includes("\0")) return;
 		// Older workers could list relative paths. Leave those as reported rather than guessing the worker's CWD.
-		const absolute = isAbsolute(path);
-		const key = absolute ? getPathComparisonKey(path) : path;
-		if (this.paths.has(key)) return;
-		if (this.paths.size === maxSessionEditPaths) {
+		const key = isAbsolute(path) ? getPathComparisonKey(path) : normalize(path);
+		if (this.edits.size === maxSessionEditPaths && !this.edits.has(key)) {
 			this.hasMore = true;
 			return;
 		}
-		const label = absolute ? (getCwdRelativePath(path, cwd) ?? normalize(path)) : path;
-		this.paths.set(key, sanitizeDisplayText(label));
+		const rows = recordedDiffRows(details);
+		let added = 0;
+		let removed = 0;
+		if (rows.length <= maxDiffRows) {
+			for (const row of rows) {
+				if (row.kind === "added") added++;
+				if (row.kind === "removed") removed++;
+			}
+		}
+		this.edits.set(key, { path: normalize(path), rows, added, removed });
 	}
+}
+
+function recordedDiffRows(details: unknown): DiffRow[] {
+	if (!details || typeof details !== "object") return [];
+	if ("patch" in details && typeof details.patch === "string" && Buffer.byteLength(details.patch) <= maxDiffBytes) {
+		const rows = parseUnifiedDiff(details.patch);
+		if (rows.some((row) => row.kind === "added" || row.kind === "removed")) return rows;
+	}
+	if (!("diff" in details) || typeof details.diff !== "string" || Buffer.byteLength(details.diff) > maxDiffBytes)
+		return [];
+	const rows: DiffRow[] = [];
+	let delta = 0;
+	for (const line of details.diff.split("\n")) {
+		if (rows.length >= maxDiffRows) {
+			rows.push({ kind: "note", text: "Diff truncated" });
+			break;
+		}
+		if (/^ +\.\.\.$/.test(line)) {
+			rows.push({ kind: "hunk", text: "…" });
+			continue;
+		}
+		const match = /^([+ -]) *(\d+) (.*)$/.exec(line);
+		if (!match) return [];
+		const number = Number(match[2]);
+		if (!Number.isSafeInteger(number) || number < 1) return [];
+		const kind = match[1] === "+" ? "added" : match[1] === "-" ? "removed" : "context";
+		rows.push({
+			kind,
+			oldNumber: kind === "added" ? undefined : number,
+			newNumber: kind === "removed" ? undefined : kind === "context" ? number + delta : number,
+			text: sanitizeDisplayText(match[3]!),
+		});
+		delta += kind === "added" ? 1 : kind === "removed" ? -1 : 0;
+	}
+	return rows.some((row) => row.kind === "added" || row.kind === "removed") ? rows : [];
 }
 
 function findEditPath(

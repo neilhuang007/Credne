@@ -7,10 +7,10 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import type { RecordedSessionEdits } from "../side-panel-persistence.ts";
+import type { RecordedEdit, RecordedSessionEdits } from "../side-panel-persistence.ts";
 import { getLanguageFromPath, highlightCode, theme } from "../theme/theme.ts";
 import type { ThemeBg } from "../theme/theme-tokens.ts";
-import type { ChangedFile, ChangesSnapshot, ChangesTotals, DiffCodeRow, DiffRow, FileDiff } from "./git-changes.ts";
+import type { ChangedFile, ChangesSnapshot, DiffCodeRow, DiffRow, FileDiff } from "./git-changes.ts";
 import type { BaselineScope } from "./session-baseline.ts";
 
 export interface SidePanelSection {
@@ -23,36 +23,7 @@ export interface SidePanelSection {
 	};
 }
 
-/** Renders saved path names only; these records have no stored patch or live file contents. */
-export class SessionEditsSection implements Component {
-	readonly stickyHeader = true;
-	private edits?: RecordedSessionEdits;
-	private cache?: { width: number; lines: string[] };
-
-	setEdits(edits: RecordedSessionEdits): void {
-		this.edits = edits;
-		this.cache = undefined;
-	}
-
-	invalidate(): void {
-		this.cache = undefined;
-	}
-
-	render(width: number): string[] {
-		const edits = this.edits;
-		if (!edits || (!edits.paths.length && !edits.hasMore)) return noLines;
-		const count = edits.paths.length;
-		if (this.cache?.width === width) return this.cache.lines;
-		const lines = [
-			theme.bold(
-				count === 0 ? "Additional session edits not listed" : `Session edits (${count}${edits.hasMore ? "+" : ""})`,
-			),
-			...edits.paths.map((path) => muted(truncatePathStart(path, width))),
-		];
-		this.cache = { width, lines };
-		return lines;
-	}
-}
+type PanelFile = ChangedFile | RecordedEdit;
 
 interface SectionViewport extends SidePanelSection {
 	offset: number;
@@ -84,7 +55,7 @@ const maxHighlightLength = 400;
 const noLines: string[] = [];
 
 interface DiffBlock {
-	file: ChangedFile;
+	file: PanelFile;
 	diff: PanelDiff;
 	start: number;
 	length: number;
@@ -103,6 +74,8 @@ export class SidePanel implements Component {
 	private readonly options: SidePanelOptions;
 	private sections: SectionViewport[] = [];
 	private changes: ChangesSnapshot | undefined;
+	private files: readonly PanelFile[] = [];
+	private moreHistory = false;
 	private selectedIndex = 0;
 	private fileOffset = 0;
 	private diffBlocks: DiffBlock[] = [];
@@ -144,28 +117,42 @@ export class SidePanel implements Component {
 	}
 
 	/** Show a new snapshot, keeping the selection on the same file when it is still changed. */
-	setChanges(changes: ChangesSnapshot): void {
+	setChanges(changes: ChangesSnapshot, edits?: RecordedSessionEdits): void {
 		const previousPath = this.getSelectedFile()?.path;
 		const previousBlock = this.diffBlocks.find((block) => this.diffOffset < block.start + block.length);
 		const previousOffset = previousBlock ? this.diffOffset - previousBlock.start : 0;
 		this.changes = changes;
-		const files = this.files();
+		const live = changes.status === "ready" ? changes.files : [];
+		const files = edits?.files.length
+			? [...live, ...edits.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+			: live;
+		this.files = files;
+		this.moreHistory = edits?.hasMore ?? false;
 		const sameIndex = files.findIndex((file) => file.path === previousPath);
 		this.selectedIndex = sameIndex !== -1 ? sameIndex : Math.max(0, Math.min(this.selectedIndex, files.length - 1));
 		const previousBlocks = new Map(this.diffBlocks.map((block) => [block.file.path, block]));
 		this.diffBlocks = files.map((file) => {
 			const previous = previousBlocks.get(file.path);
-			previous?.lines.delete(1);
-			return previous
-				? { ...previous, file }
-				: {
-						file,
-						diff: { status: "loading" },
-						start: 0,
-						length: 5,
-						gutterWidth: 1,
-						lines: new Map<number, string>(),
-					};
+			if (
+				previous &&
+				(previous.file.content === "history"
+					? file.content === "history" && previous.file.rows === file.rows
+					: file.content !== "history")
+			) {
+				previous.lines.delete(1);
+				return { ...previous, file };
+			}
+			const diff: PanelDiff =
+				file.content === "history"
+					? {
+							status: "ready",
+							rows: [
+								{ kind: "note", text: file.rows.length ? "Last recorded edit" : "No diff saved for this edit" },
+								...file.rows,
+							],
+						}
+					: { status: "loading" };
+			return { file, ...diffContent(diff), start: 0 };
 		});
 		this.updateDiffPositions();
 		const anchor = this.diffBlocks.find((block) => block.file.path === previousBlock?.file.path);
@@ -178,25 +165,22 @@ export class SidePanel implements Component {
 	/** Replace a file's diff without moving the visible file when earlier sections grow. */
 	setDiff(path: string, diff: PanelDiff): void {
 		const block = this.diffBlocks.find((candidate) => candidate.file.path === path);
-		if (!block) return;
+		if (!block || block.file.content === "history") return;
 		const anchor = this.diffBlocks.find((candidate) => this.diffOffset < candidate.start + candidate.length);
 		const anchorOffset = anchor ? this.diffOffset - anchor.start : 0;
-		block.diff = diff;
-		block.lines.clear();
-		block.gutterWidth = diff.status === "ready" ? gutterWidthFor(diff.rows) : 1;
-		block.length = 4 + (diff.status === "ready" ? Math.max(1, diff.rows.length) : 1);
+		Object.assign(block, diffContent(diff));
 		this.updateDiffPositions();
 		if (anchor) this.diffOffset = anchor.start + Math.min(anchorOffset, anchor.length - 1);
 		this.revision++;
 	}
 
-	getSelectedFile(): ChangedFile | undefined {
-		return this.files()[this.selectedIndex];
+	getSelectedFile(): PanelFile | undefined {
+		return this.files[this.selectedIndex];
 	}
 
 	/** Move the selection by `delta` files, without wrapping. Returns whether it moved. */
 	selectFile(delta: number): boolean {
-		const files = this.files();
+		const files = this.files;
 		const next = Math.max(0, Math.min(this.selectedIndex + delta, files.length - 1));
 		if (files.length === 0 || next === this.selectedIndex) return false;
 		this.selectedIndex = next;
@@ -280,7 +264,7 @@ export class SidePanel implements Component {
 		} else if (event.y >= this.fileRegionStart && event.y < this.fileRegionEnd) {
 			this.fileOffset = Math.max(
 				0,
-				Math.min(this.fileOffset + event.wheelDelta, this.files().length - this.fileViewRows),
+				Math.min(this.fileOffset + event.wheelDelta, this.files.length - this.fileViewRows),
 			);
 			this.followSelection = false;
 			this.revision++;
@@ -344,10 +328,6 @@ export class SidePanel implements Component {
 		this.isSeparatorHovered = separatorHovered;
 		if (fileChanged) this.revision++;
 		return changed;
-	}
-
-	private files(): readonly ChangedFile[] {
-		return this.changes?.status === "ready" ? this.changes.files : [];
 	}
 
 	private updateDiffPositions(): void {
@@ -440,19 +420,18 @@ export class SidePanel implements Component {
 		this.fileRegionStart = this.sectionRows + (compact ? 1 : 2);
 		this.fileRegionEnd = this.fileRegionStart;
 		if (changes === undefined) return [headerRow([muted("Loading changes…")], hint, bodyWidth)];
-		if (changes.status === "no-repo") return [headerRow([muted("Not a git repository")], hint, bodyWidth)];
-		if (changes.status === "error") return [headerRow([muted(`git: ${changes.message}`)], hint, bodyWidth)];
-		if (changes.totals.files === 0) {
-			return [headerRow([muted(`No changes ${scopeLabel(changes.scope)}`), muted("No changes")], hint, bodyWidth)];
-		}
+		const historyCount = this.files.length - (changes.status === "ready" ? changes.files.length : 0);
+		const historyLabel = historyCount ? muted(`${historyCount}${this.moreHistory ? "+" : ""} recorded`) : "";
+		const header = headerRow(summaryTexts(changes, historyLabel), hint, bodyWidth);
+		if (!this.files.length) return [header];
 
 		const listRows = compact
-			? Math.min(changes.files.length, available >= 3 ? 1 : 0)
-			: Math.min(maxFileRows, changes.files.length, available - framingRows - overflowRows - minDiffRows);
-		const omitted = changes.totals.files - changes.files.length;
-		const fileLines = listRows > 0 ? this.buildFileList(changes.files, listRows, omitted, bodyWidth, compact) : [];
+			? Math.min(this.files.length, available >= 3 ? 1 : 0)
+			: Math.min(maxFileRows, this.files.length, available - framingRows - overflowRows - minDiffRows);
+		const omitted = changes.status === "ready" ? changes.totals.files - changes.files.length : 0;
+		const fileLines = listRows > 0 ? this.buildFileList(this.files, listRows, omitted, bodyWidth, compact) : [];
 		this.fileRegionEnd = this.fileRegionStart + fileLines.length;
-		const lines = [headerRow(summaryTexts(changes.totals, changes.scope), hint, bodyWidth)];
+		const lines = [header];
 		if (!compact) lines.push(exactWidth("", bodyWidth));
 		lines.push(...fileLines);
 		if (!compact) lines.push(exactWidth("", bodyWidth));
@@ -461,7 +440,7 @@ export class SidePanel implements Component {
 	}
 
 	private buildFileList(
-		files: readonly ChangedFile[],
+		files: readonly PanelFile[],
 		listRows: number,
 		omitted: number,
 		bodyWidth: number,
@@ -485,10 +464,11 @@ export class SidePanel implements Component {
 			const state = this.hoveredFileRow === row ? "hovered" : index === this.selectedIndex ? "selected" : "normal";
 			lines.push(fileRow(files[index]!, state, bodyWidth));
 		}
-		if (!compact && (overflows || omitted > 0)) {
+		if (!compact && (overflows || omitted > 0 || this.moreHistory)) {
 			const notes = [
 				below > 0 ? `↓ ${below} more below` : "",
 				omitted > 0 ? `+${omitted} more not listed` : "",
+				this.moreHistory ? "More history not listed" : "",
 			].filter(Boolean);
 			lines.push(padded(muted(notes.join(" · ")), bodyWidth));
 		}
@@ -556,6 +536,15 @@ export class SidePanel implements Component {
 	}
 }
 
+function diffContent(diff: PanelDiff): Omit<DiffBlock, "file" | "start"> {
+	return {
+		diff,
+		lines: new Map(),
+		gutterWidth: diff.status === "ready" ? gutterWidthFor(diff.rows) : 1,
+		length: 4 + (diff.status === "ready" ? Math.max(1, diff.rows.length) : 1),
+	};
+}
+
 function sameLines(a: readonly string[], b: readonly string[]): boolean {
 	return a.length === b.length && a.every((line, index) => line === b[index]);
 }
@@ -574,14 +563,23 @@ function scopeLabel(scope: BaselineScope): string {
 }
 
 /** The header's counts with the scope after them, and the counts alone for when there is no room for the scope. */
-function summaryTexts(totals: ChangesTotals, scope: BaselineScope): string[] {
+function summaryTexts(changes: ChangesSnapshot, history: string): string[] {
+	if (changes.status !== "ready") {
+		const status = muted(changes.status === "error" ? `git: ${changes.message}` : "Not a git repository");
+		return [history ? `${history} · ${status}` : status];
+	}
+	const { totals, scope } = changes;
+	if (!totals.files) {
+		return history ? [history] : [muted(`No changes ${scopeLabel(scope)}`), muted("No changes")];
+	}
 	const label = totals.files === 1 ? " file changed" : " files changed";
 	const counts = [
 		theme.bold(String(totals.files)) + muted(label),
 		theme.fg("toolDiffAdded", `+${totals.added}`),
 		theme.fg("toolDiffRemoved", `-${totals.removed}`),
 	].join(" ");
-	return [`${counts} ${muted(scopeLabel(scope))}`, counts];
+	const suffix = history ? ` · ${history}` : "";
+	return [`${counts} ${muted(scopeLabel(scope))}${suffix}`, counts + suffix];
 }
 
 /**
@@ -595,7 +593,7 @@ function headerRow(lefts: readonly string[], closeHint: string, bodyWidth: numbe
 	return padded(left === undefined ? lefts[lefts.length - 1]! : joinSides(left, hint, room), bodyWidth);
 }
 
-function fileRow(file: ChangedFile, state: "normal" | "selected" | "hovered", bodyWidth: number): string {
+function fileRow(file: PanelFile, state: "normal" | "selected" | "hovered", bodyWidth: number): string {
 	const counts = fileCounts(file);
 	const pathWidth = Math.max(1, bodyWidth - 2 - visibleWidth(counts) - 2);
 	const path = truncatePathStart(file.label, pathWidth);
@@ -638,10 +636,11 @@ function joinSides(left: string, right: string, width: number): string {
 }
 
 /** The right side of a file row: green and red line counts, or a label for files without counts. */
-function fileCounts(file: ChangedFile): string {
+function fileCounts(file: PanelFile): string {
 	if (file.content === "binary") return theme.fg("muted", "binary");
 	if (file.content === "large") return theme.fg("muted", "large");
 	const parts: string[] = [];
+	if (file.content === "history") parts.push(muted("history"));
 	if (file.added > 0) parts.push(theme.fg("toolDiffAdded", `+${file.added}`));
 	if (file.removed > 0) parts.push(theme.fg("toolDiffRemoved", `-${file.removed}`));
 	return parts.join(" ");

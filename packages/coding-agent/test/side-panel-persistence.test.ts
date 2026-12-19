@@ -243,12 +243,17 @@ describe("saved session edit paths", () => {
 		const history = new SessionEditHistory();
 		const signal = new AbortController().signal;
 		const getEntries = vi.spyOn(reopened, "getEntries");
-		expect(await history.update(reopened, signal)).toEqual({
-			paths: ["first-branch.txt", "interrupted.txt", "worker-report.txt", "worker-failed.txt"],
-			hasMore: false,
-		});
+		const edits = await history.update(reopened, signal);
+		expect(edits.files.map((file) => file.path)).toEqual([
+			"first-branch.txt",
+			"interrupted.txt",
+			"worker-report.txt",
+			"worker-failed.txt",
+		]);
+		expect(edits.hasMore).toBe(false);
+		expect(edits.files.every((file) => file.rows.length === 0)).toBe(true);
 		reopened.appendCustomEntry(WORKER_FILE_CHANGE_ENTRY, { workerId: "worker-4", path: join(root, "continued.txt") });
-		expect((await history.update(reopened, signal)).paths).toEqual([
+		expect((await history.update(reopened, signal)).files.map((file) => file.path)).toEqual([
 			"first-branch.txt",
 			"interrupted.txt",
 			"worker-report.txt",
@@ -256,6 +261,44 @@ describe("saved session edit paths", () => {
 			"continued.txt",
 		]);
 		expect(getEntries).not.toHaveBeenCalled();
+	});
+
+	it("uses only the last successful edit's saved lines and sanitizes display-only diffs", async () => {
+		const root = directory();
+		const session = SessionManager.create(root, directory());
+		addConversation(session);
+		const path = "nested/example.ts";
+		for (const diff of ["+1 stale", "- 4 old\n+ 4 new\u001b[31m\n+ 5 more", "+1 failed"]) {
+			const tool = fauxToolCall("edit", { path });
+			session.appendMessage(fauxAssistantMessage(tool));
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: tool.id,
+				toolName: tool.name,
+				content: [],
+				isError: diff.includes("failed"),
+				timestamp: 0,
+				details: { diff },
+			});
+		}
+		const history = new SessionEditHistory();
+		const signal = new AbortController().signal;
+		const resumed = SessionManager.open(session.getSessionFile()!);
+		const { files } = await history.update(resumed, signal);
+		expect(files).toMatchObject([
+			{
+				path,
+				added: 2,
+				removed: 1,
+				rows: [
+					{ kind: "removed", oldNumber: 4, text: "old" },
+					{ kind: "added", newNumber: 4, text: "new [31m" },
+					{ kind: "added", newNumber: 5, text: "more" },
+				],
+			},
+		]);
+		addRecordedWrite(resumed, path);
+		expect((await history.update(resumed, signal)).files).toMatchObject([{ path, rows: [] }]);
 	});
 
 	it("does not attribute copied writes to a fork in another working directory", async () => {
@@ -270,7 +313,9 @@ describe("saved session edit paths", () => {
 		const reopened = SessionManager.open(fork.getSessionFile()!);
 		expect(reopened.getCwd()).toBe(target);
 		const history = new SessionEditHistory();
-		expect((await history.update(reopened, new AbortController().signal)).paths).toEqual(["local.txt"]);
+		expect((await history.update(reopened, new AbortController().signal)).files.map((file) => file.path)).toEqual([
+			"local.txt",
+		]);
 	});
 
 	it("starts attributing a legacy fork at a local marker rather than consulting its parent", async () => {
@@ -289,7 +334,9 @@ describe("saved session edit paths", () => {
 		const resumed = SessionManager.open(file);
 		await loadSessionBaseline(resumed, () => true);
 		const history = new SessionEditHistory();
-		expect((await history.update(resumed, new AbortController().signal)).paths).toEqual(["new.txt"]);
+		expect((await history.update(resumed, new AbortController().signal)).files.map((file) => file.path)).toEqual([
+			"new.txt",
+		]);
 		expect(
 			resumed
 				.getEntries()

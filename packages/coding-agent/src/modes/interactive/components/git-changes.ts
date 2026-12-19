@@ -59,9 +59,9 @@ const maxUntrackedBytes = 1024 * 1024;
 /** Once this many bytes of untracked files were read, later ones are labelled large and not read. */
 const untrackedByteBudget = 8 * 1024 * 1024;
 /** A diff longer than this many rows is cut, with a note row at the end. */
-const maxDiffRows = 2000;
+export const maxDiffRows = 2000;
 /** A diff larger than this is cut, with a note row at the end. */
-const maxDiffBytes = 256 * 1024;
+export const maxDiffBytes = 256 * 1024;
 /** The cap on the output of the commands that list changed files. */
 const maxListBytes = 8 * 1024 * 1024;
 /** git treats a file as binary when its first 8000 bytes contain a NUL byte. */
