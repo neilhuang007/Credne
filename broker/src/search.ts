@@ -51,11 +51,11 @@ export function searchPrompt(query: string, context?: string): string {
 	return [
 		`You are a search agent that gathers sources on the internet based on the intended key words "${query}".`,
 		...(context ? [`Here is a little context from the last turn of the agent: "${context}"`] : []),
-		"You are to return a list of evidence with a concise and straightforward annotation on what each piece of evidence is and how it contributes to the search prompt. Include a small exact quote from the source if necessary.",
-		"Respond in the format of:",
+		"You are to return a list of evidence with a concise and straightforward annotation on what each piece of evidence is and how it contributes to the search prompt. Include a small exact quote from the source if necessary. Use minimal formatting, no headings needed",
+		"Respond with the following format:",
 		"link",
-		"exact quote",
-		"annotation of what this source is",
+		"exact quote(if necessary)",
+		"short annotation to identify the purpose of this source",
 	].join("\n");
 }
 
