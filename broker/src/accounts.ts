@@ -35,12 +35,15 @@ export interface AccountRecord {
 	headers?: Record<string, string>;
 	plan?: string;
 }
+export interface AccountModel extends Model<Api> {
+	reasoningEfforts?: readonly string[];
+}
 export interface Account {
 	record: AccountRecord;
 	storage: AuthStorage;
 	provider: string;
 	family: string;
-	models: Model<Api>[];
+	models: AccountModel[];
 	/** What System One may ask this account: TypeSafe's Jev models, or OpenAI's GPT-6 Luna Decisions judge. */
 	judges: Model<Api>[];
 	cooldown: number;
@@ -54,6 +57,8 @@ export interface Account {
 	discovering?: Promise<void>;
 	/** A final provider 401 after OMP has had a chance to refresh the subscription. */
 	loginRejected?: boolean;
+	/** Only the most recent preview can authorize one redemption, on this account and this grant. */
+	resetOffer?: { confirmation: string; credentialId: number; creditId: string; expiresAt?: number };
 }
 
 /** How long the discovered list stands before the next model request reads it again. */
@@ -179,6 +184,113 @@ export function recordFailure(account: Account, status: number, retryAfter?: str
 	if (status === 429) account.cooldown = Math.max(account.cooldown, Date.now() + RATE_LIMIT_RETRY_MIN_MS);
 }
 
+function clearCooldown(account: Account): void {
+	account.cooldown = 0;
+	account.lastStatus = undefined;
+	account.subscriptionLimit = false;
+}
+
+function requireResetSubscription(account: Account): void {
+	if (!isChatSubscription(account)) throw new HttpError(400, "Saved resets require a Claude or ChatGPT subscription.");
+	if (account.record.disabled) throw new HttpError(409, "Enable this account before using a saved reset.");
+}
+
+/** Preview saved balances without exposing provider ids, account details or the underlying usage report. */
+export async function previewSubscriptionReset(account: Account, signal: AbortSignal) {
+	requireResetSubscription(account);
+	const { storage, provider } = account;
+	const [status] = await storage.resets
+		.list({
+			provider,
+			baseUrlResolver: () => account.models[0]?.baseUrl,
+			signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+		})
+		.catch(() => {
+			signal.throwIfAborted();
+			throw new HttpError(502, "Could not load saved usage resets from the provider.");
+		});
+	if (!status) throw new HttpError(409, "Sign in again with /accounts login before using a saved reset.");
+	if (status.error) throw new HttpError(502, "Could not load saved usage resets from the provider.");
+	const now = Date.now();
+	const grants = status.credits.flatMap((credit) => {
+		const count = credit.remainingCount ?? 1;
+		const expiry = Date.parse(credit.expiresAt ?? "");
+		if (count < 1 || expiry <= now || credit.status === "redeemed" || credit.status === "expired") return [];
+		if (provider === "openai-codex" && (credit.status ?? "available") !== "available") return [];
+		return [{ credit, count, expiry: Number.isFinite(expiry) ? expiry : undefined }];
+	});
+	grants.sort((a, b) => (a.expiry ?? Infinity) - (b.expiry ?? Infinity));
+	// Claude selects the grant. Codex lets the caller choose, so spend the first one due to expire.
+	const next =
+		status.availableCount > 0 && status.eligible !== false
+			? provider === "anthropic"
+				? grants.find(({ credit }) => credit.id === status.nextCreditId && credit.usable)
+				: grants[0]
+			: undefined;
+	account.resetOffer = next && {
+		confirmation: randomUUID(),
+		credentialId: status.credentialId,
+		creditId: next.credit.id,
+		expiresAt: next.expiry,
+	};
+	return {
+		availableCount: status.availableCount,
+		cooldownUntil: status.cooldownUntil,
+		grants: grants.map((grant) => ({
+			count: grant.count,
+			expiresAt: grant.expiry === undefined ? undefined : new Date(grant.expiry).toISOString(),
+			next: grant === next,
+		})),
+		confirmation: account.resetOffer?.confirmation,
+	};
+}
+
+export async function resetSubscriptionUsage(
+	account: Account,
+	confirmation: unknown,
+	signal: AbortSignal,
+): Promise<void> {
+	requireResetSubscription(account);
+	const { storage, provider, resetOffer } = account;
+	if (!resetOffer || resetOffer.confirmation !== confirmation || (resetOffer.expiresAt ?? Infinity) <= Date.now())
+		throw new HttpError(409, "Run /reset to review and confirm the current saved reset.");
+	// Consume confirmation before the first await so a duplicate POST cannot spend another reset.
+	account.resetOffer = undefined;
+	const result = await storage.resets
+		.redeem({
+			target: { provider, credentialId: resetOffer.credentialId, creditId: resetOffer.creditId },
+			baseUrlResolver: () => account.models[0]?.baseUrl,
+			signal,
+		})
+		.catch(() => {
+			signal.throwIfAborted();
+			throw new HttpError(502, "Could not confirm the reset. Check usage in /accounts before trying again.");
+		});
+	if (!result.ok) {
+		switch (result.code) {
+			case "no_credit":
+				throw new HttpError(409, "No saved usage resets are available.");
+			case "ineligible":
+			case "cooldown":
+				throw new HttpError(409, "This account is not eligible to use a saved reset right now.");
+			case "nothing_to_reset":
+				throw new HttpError(409, "The provider reports no usage limit to reset.");
+			case "already_redeemed":
+				throw new HttpError(409, "The saved usage reset has already been used.");
+			case "offer_changed":
+				throw new HttpError(409, "The saved reset changed. Run /reset to review it again.");
+			case "account_unavailable":
+			case "no_account":
+				throw new HttpError(409, "Sign in again with /accounts login before using a saved reset.");
+			case "credit_list_failed":
+				throw new HttpError(502, "Could not load saved usage resets from the provider.");
+			default:
+				throw new HttpError(502, "Could not confirm the reset. Check usage in /accounts before trying again.");
+		}
+	}
+	clearCooldown(account);
+}
+
 export function publicModels(account: Account): Record<string, unknown>[] {
 	return account.models.map((model) => {
 		const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
@@ -192,8 +304,9 @@ export function publicModels(account: Account): Record<string, unknown>[] {
 			kind: classifierAccount(account) ? "classifier" : model.kind === "chat" || !model.kind ? "chat" : undefined,
 			contextLength: model.contextWindow,
 			maxCompletionTokens: model.maxTokens,
-			thinking: !!model.thinking,
-			thinkingLevels: model.thinking?.efforts,
+			thinking: model.reasoningEfforts?.some((effort) => effort !== "none") ?? !!model.thinking,
+			thinkingLevels: model.reasoningEfforts ?? model.thinking?.efforts,
+			...(model.reasoningEfforts && { reasoningEfforts: model.reasoningEfforts }),
 			inputModalities: model.input,
 			cost: { input, output, cacheRead, cacheWrite },
 		};
@@ -397,7 +510,7 @@ export class Accounts {
 		return account;
 	}
 	/** Points a model the account serves at the account's endpoint and routing headers, as OMP will send it. */
-	private routed(record: AccountRecord, provider: string, model: Model<Api>): Model<Api> {
+	private routed(record: AccountRecord, provider: string, model: AccountModel): AccountModel {
 		const legacy = provider === "anthropic" || provider === "openai" || provider === "openai-codex";
 		model.provider = provider;
 		model.preferWebsockets = false;
@@ -603,9 +716,7 @@ export class Accounts {
 	async mutate(account: Account, action: string): Promise<void> {
 		await this.locked(async () => {
 			if (action === "reset") {
-				account.cooldown = 0;
-				account.lastStatus = undefined;
-				account.subscriptionLimit = false;
+				clearCooldown(account);
 				for (const row of account.storage.credentials.list()) account.storage.blocks.deleteAll(row.id);
 				return;
 			}

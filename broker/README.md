@@ -32,6 +32,16 @@ Credne finds the executable through `PI_ACCOUNTS_BROKER`, its package `bin` dire
 
 Base URL overrides apply only to API-key accounts. Subscription requests, including model discovery, use OMP’s provider endpoints. For third-party Claude use, choose an Anthropic Console API key unless Anthropic has authorized your integration; using OMP for sign-in does not grant that authorization.
 
+## Outbound proxy
+
+The broker reads proxy settings at startup. Restart it from `/accounts` after changing them. The browser continues to use its own settings for sign in.
+
+* `PI_PROXY` applies to provider traffic including login, token refresh, discovery, usage, saved resets and hosted search. OMP provider overrides such as `PI_PROXY_ANTHROPIC` take precedence for inference and search.
+* The broker also accepts `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms. When only `HTTP_PROXY` is set, HTTPS requests use it too.
+* Without a general proxy in the environment, Windows uses the current user's enabled manual Internet Options proxy and host exceptions. Shared addresses and separate HTTP and HTTPS addresses are supported. For automatic configuration scripts or browser extensions, set an explicit HTTP or HTTPS proxy URL.
+
+Authenticated traffic between Credne and the broker stays on loopback. The broker keeps its existing transport for provider requests. For proxied Claude calls, OMP uses Bun's proxy support to open the connection.
+
 ## Shared daemon lifecycle
 
 The daemon binds `127.0.0.1` on an OS-selected port. It publishes owner-only discovery atomically after its health check succeeds. Each run creates a new bearer token.
@@ -162,6 +172,8 @@ Read URL, token, and PID from `<home>/broker.json`. Supply `Authorization: Beare
 | `GET /accounts` | Credential-free account descriptions and optional in-memory admission counters |
 | `GET /accounts/{key}/models` | Account model descriptions: ID, kind, limits, cost, and the OMP `provider` and `api` the account's router resolves the model to |
 | `GET /accounts/{key}/usage` | Normalized live subscription windows and credits |
+| `GET /accounts/{key}/usage/reset` | Saved reset counts and expiries for an enabled Claude or ChatGPT subscription, with a confirmation value if a reset is available now |
+| `POST /accounts/{key}/usage/reset` `{confirmation}` | Spend one reset from the selected grant after user confirmation. Only the latest preview for the account is valid, and each confirmation works once. |
 | `POST /accounts/{key}/disable`, `/enable` | Change account state |
 | `POST /accounts/{key}/reset` | Clear cooldown |
 | `DELETE /accounts/{key}` | Remove account and credential |

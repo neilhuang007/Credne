@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { object } from "../src/wire.ts";
+import { piBody, piHeaders } from "./fixtures.ts";
 
 const homes: string[] = [];
 const pids = new Set<number>();
@@ -40,6 +42,67 @@ async function discovery(home: string, oldToken?: string) {
 	}
 	throw new Error("Daemon discovery did not become healthy.");
 }
+
+test("the daemon proxies Claude HTTPS and bare discovery fetches while keeping authenticated IPC local", async () => {
+	const home = await mkdtemp(join(tmpdir(), "credne-proxy-"));
+	homes.push(home);
+	await writeFile(
+		join(home, "config.yaml"),
+		[
+			"api-keys:",
+			"  claude:",
+			"    - base-url: https://claude.invalid",
+			"      models: [{ name: claude-test }]",
+			"      keys: [{ api-key: fixture }]",
+		].join("\n"),
+	);
+	const requests: string[] = [];
+	const proxy = createServer((socket) => {
+		socket.on("error", () => {});
+		socket.once("data", (data) => {
+			requests.push(data.toString().split("\r\n")[0]);
+			socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+		});
+	});
+	await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+	try {
+		const address = proxy.address();
+		if (!address || typeof address === "string") throw new Error("Missing proxy address");
+		const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/proxy/i.test(key)));
+		env.HTTP_PROXY = `http://127.0.0.1:${address.port}`;
+		const child = Bun.spawn(
+			[process.execPath, cli, "--home", home, "--anthropic-base-url", "http://discovery.invalid"],
+			{
+				env,
+				stdout: "ignore",
+				stderr: "pipe",
+			},
+		);
+		pids.add(child.pid);
+		const state = await discovery(home);
+		const post = (path: string, body: string) =>
+			fetch(`${state.url}/credne/v1${path}`, {
+				method: "POST",
+				headers: piHeaders(state.token),
+				body,
+				signal: AbortSignal.timeout(5000),
+			});
+		const response = await post("/route/p.claude/pi/stream", piBody("anthropic/claude-test", "proxy"));
+		for (let i = 0; i < 100 && !requests.length; i++) await Bun.sleep(20);
+		await response.body?.cancel();
+		await (
+			await post("/api-keys", JSON.stringify({ provider: "claude", name: "test", key: "sk-ant-fixture" }))
+		).text();
+		expect(requests).toContain("CONNECT claude.invalid:443 HTTP/1.1");
+		expect(requests).toContain("GET http://discovery.invalid/v1/models HTTP/1.1");
+		expect(requests.some((line) => line.includes("127.0.0.1"))).toBe(false);
+		await post("/shutdown", "{}");
+		expect(await child.exited).toBe(0);
+		pids.delete(child.pid);
+	} finally {
+		proxy.close();
+	}
+}, 30000);
 
 test("concurrent processes share one pid/token/port, attach, and recover a crashed lock", async () => {
 	const home = await mkdtemp(join(tmpdir(), "credne-processes-"));

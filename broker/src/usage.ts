@@ -5,7 +5,7 @@ import type { Account } from "./accounts.ts";
 export type Usage = {
 	status: "available" | "unavailable" | "unsupported";
 	reason?: string;
-	windows: { label: string; usedPercent: number; resetAt?: string }[];
+	windows: { label: string; usedPercent: number; resetAt?: string; durationMs?: number; fetchedAt?: number }[];
 	credits: { label: string; amount?: number; unit: string; unlimited?: boolean }[];
 };
 
@@ -41,11 +41,13 @@ export async function accountUsage(account: Account, signal: AbortSignal): Promi
 /** Percent limits become quota windows; every other unit becomes the credits it spent and may spend. */
 export function usageFromReports(reports: readonly UsageReport[]): Usage {
 	const usage: Usage = { status: "available", windows: [], credits: [] };
-	for (const limit of reports.flatMap((report) => report.limits)) addLimit(usage, limit);
+	for (const report of reports) {
+		for (const limit of report.limits) addLimit(usage, limit, report.fetchedAt);
+	}
 	return usage.windows.length || usage.credits.length ? usage : unavailable(NO_QUOTA);
 }
 
-function addLimit(usage: Usage, limit: UsageLimit): void {
+function addLimit(usage: Usage, limit: UsageLimit, fetchedAt: number): void {
 	const { amount } = limit;
 	if (amount.unit === "percent") {
 		const used = resolveUsedFraction(limit);
@@ -56,6 +58,11 @@ function addLimit(usage: Usage, limit: UsageLimit): void {
 		};
 		const resetAt = limit.window?.resetsAt === undefined ? undefined : new Date(limit.window.resetsAt);
 		if (resetAt && !Number.isNaN(resetAt.getTime())) window.resetAt = resetAt.toISOString();
+		const durationMs = limit.window?.durationMs;
+		if (window.resetAt && !limit.window?.resetLabel && durationMs && durationMs > 0 && Number.isFinite(durationMs)) {
+			window.durationMs = durationMs;
+			window.fetchedAt = fetchedAt;
+		}
 		usage.windows.push(window);
 		return;
 	}

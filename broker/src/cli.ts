@@ -2,6 +2,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { BrokerConfigError } from "./config.ts";
+import { configureBrokerProxy } from "./proxy.ts";
 import { type BrokerOptions, startBroker } from "./service.ts";
 
 function duration(value: string): number {
@@ -71,6 +72,7 @@ async function main(): Promise<void> {
 				throw new Error("Unknown broker flag.");
 		}
 	}
+	configureBrokerProxy();
 	const broker = await startBroker(options);
 	if (!broker) return;
 	const stop = () => {

@@ -4,11 +4,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { parseJsonBody } from "@oh-my-pi/pi-ai/error";
 import { coworkFetch } from "@oh-my-pi/pi-ai/providers/cowork-fetch";
+import { getProxyForProvider, withProxyInit } from "@oh-my-pi/pi-ai/utils/proxy";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { MAX_RETRY_TIMER_MS, RATE_LIMIT_RETRY_MIN_MS } from "../../packages/ai/src/utils/retry.ts";
 import { isSubscriptionUsageLimit } from "../../packages/ai/src/utils/usage-limit.ts";
-import { type Account, boundedText, isChatSubscription } from "./accounts.ts";
+import { type Account, type AccountModel, boundedText, isChatSubscription } from "./accounts.ts";
 import { CHATGPT_RESPONSES_ENDPOINT, OPENAI_RESPONSES_ENDPOINT } from "./chatgpt-reasoning.ts";
 import { AdmissionError } from "./fair-gate.ts";
 import type { ToolTimelineDiagnostic } from "./tool-timeline.ts";
@@ -18,8 +19,9 @@ import { object, text } from "./wire.ts";
 export interface Attempt {
 	account: Account;
 	/** The model OMP serves for this attempt; the gateway picked it together with the account. */
-	model: Model<Api>;
+	model: AccountModel;
 	codexCacheAffinity?: string;
+	codexReasoningEffort?: string;
 	chatgptReasoningSource?: boolean;
 	replayingChatgptReasoning?: boolean;
 	/** Projection decision for this account only, without its request body. */
@@ -124,8 +126,7 @@ export function isFailoverStatus(status: number): boolean {
 
 /**
  * OMP's own transport choice for a model when no `fetch` is supplied (utils/transport-fetch.ts): Claude Code's TLS
- * profile for Anthropic Messages, plain fetch for everything else. OMP layers the User-Agent, extra CA and proxy
- * handling above whatever it is given, so the broker only has to name the same base.
+ * profile for Anthropic Messages, plain fetch for everything else.
  */
 export function defaultTransport(model: Model<Api>): FetchImpl {
 	return model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : globalThis.fetch;
@@ -189,6 +190,9 @@ export function observingFetch(transport = defaultTransport): FetchImpl {
 				init = { ...init, signal };
 			}
 			const send = transport(attempt.model);
+			// OMP only supplies standard proxy variables to its own default transport. Our observer
+			// replaces that default, and Cowork's HTTPS path needs an explicit proxy to tunnel.
+			init = withProxyInit(input, init, getProxyForProvider(attempt.model.provider), "standard");
 			preparing = true;
 			if (attempt.codexCacheAffinity) {
 				const headers = new Headers(init?.headers ?? request?.headers);
@@ -198,6 +202,11 @@ export function observingFetch(transport = defaultTransport): FetchImpl {
 				}
 			}
 			const url = request?.url ?? String(input);
+			if (attempt.codexReasoningEffort !== undefined) {
+				if (url !== CHATGPT_RESPONSES_ENDPOINT || init?.method !== "POST")
+					throw new Error("Discovered reasoning effort requires a ChatGPT Responses request.");
+				init = await withCodexEffort(init, attempt.codexReasoningEffort);
+			}
 			if (attempt.replayingChatgptReasoning) {
 				if (url !== OPENAI_RESPONSES_ENDPOINT)
 					throw new Error("Encrypted reasoning requires the official OpenAI Responses endpoint.");
@@ -244,6 +253,24 @@ export function observingFetch(transport = defaultTransport): FetchImpl {
 		if (observeResponse) await observe(attempt, response);
 		return response;
 	};
+}
+
+async function withCodexEffort(init: RequestInit, effort: string): Promise<RequestInit> {
+	const headers = new Headers(init.headers);
+	const compressed = headers.get("content-encoding") === "zstd";
+	const body = init.body;
+	let json: string;
+	if (compressed && body instanceof Uint8Array) json = new TextDecoder().decode(await Bun.zstdDecompress(body));
+	else if (!compressed && typeof body === "string") json = body;
+	else throw new Error("Unsupported Codex request encoding.");
+	const payload = object(JSON.parse(json));
+	const reasoning = object(payload.reasoning);
+	if (reasoning.effort === effort) return init;
+	payload.reasoning = { ...reasoning, effort };
+	const encoded = JSON.stringify(payload);
+	headers.delete("content-length");
+	const updated = compressed ? new Uint8Array(await Bun.zstdCompress(encoded, { level: 3 })) : encoded;
+	return { ...init, headers, body: updated };
 }
 
 function failAttempt(attempt: Attempt, failure: string): void {

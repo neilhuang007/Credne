@@ -104,7 +104,13 @@ describe("reading usage through OMP", () => {
 			const usage = await accountUsage(account, new AbortController().signal);
 			expect(usage.status).toBe("available");
 			expect(usage.windows).toEqual([
-				{ label: "Claude 5 Hour", usedPercent: 25, resetAt: "2026-11-22T03:00:00.000Z" },
+				{
+					label: "Claude 5 Hour",
+					usedPercent: 25,
+					resetAt: "2026-11-22T03:00:00.000Z",
+					durationMs: 18_000_000,
+					fetchedAt: expect.any(Number),
+				},
 				{ label: "Claude 7 Day", usedPercent: 0 },
 				{ label: "Claude 7 Day (Sonnet)", usedPercent: 100 },
 			]);

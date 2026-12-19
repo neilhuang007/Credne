@@ -2,12 +2,16 @@ import type { Api, AuthCredential, Model } from "@oh-my-pi/pi-ai";
 import { normalizeClientSessionKey } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { type AuthGatewayRouter, createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway/server";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
+import { mapOpenAIReasoningEffort } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { resolveCacheRetention } from "@oh-my-pi/pi-ai/utils";
+import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { setTransports } from "@oh-my-pi/pi-utils/logger";
 import { AccountAdmission, AccountUnavailable } from "./account-admission.ts";
 import {
 	type Account,
+	type AccountModel,
 	type Accounts,
 	accountKey,
 	classifierAccount,
@@ -57,11 +61,18 @@ const brokerHeaders = [
 	"upgrade",
 ];
 
+interface ReasoningRequest {
+	body: Record<string, unknown>;
+	effort: string;
+	ompOption: boolean;
+}
+
 /** A pi-native request with original bytes for every account that cannot apply the optional projection. */
 interface PiNativeRequest {
 	bytes: ArrayBuffer;
 	toolTimelineBody?: Record<string, unknown>;
 	chatgptReasoningBody?: Record<string, unknown>;
+	reasoning?: ReasoningRequest;
 	modelId: string;
 	/** The id OMP resolves the request's credentials under and keys its provider state by. */
 	sessionId: string;
@@ -198,12 +209,13 @@ export class Gateway {
 				let retryAfterMs: number | undefined;
 				let sawLimit = false;
 				try {
+					const send = wrapFetchForProxy(fetch, model.provider);
 					const result = await searchOnModel(account, model, search, request.signal, async (input, init) => {
 						const response = admission
 							? await admission.send(init?.signal ?? request.signal, () =>
-									sendPacedHttp(fetch, input, init, admission.limited),
+									sendPacedHttp(send, input, init, admission.limited),
 								)
-							: await fetch(input, init);
+							: await send(input, init);
 						if (response.status === 429) {
 							sawLimit = true;
 							retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
@@ -313,12 +325,20 @@ export class Gateway {
 		}
 		if (!candidates.length)
 			return protocolError(404, "No enabled account serves this model.", pin ? target.slice(2) : undefined);
+		const { reasoning } = call.wire;
+		const routes = candidates.flatMap((account) => {
+			const model = findModel(account, modelId)!;
+			if (reasoning && !acceptsReasoning(model, reasoning)) return [];
+			return [{ account, model }];
+		});
+		if (!routes.length)
+			return protocolError(400, "Unsupported reasoning effort for this model.", pin ? target.slice(2) : undefined);
 		let last: Response | undefined;
 		// A selection round visits every sibling; request-retry adds rounds, not accounts.
 		const rounds = pin ? 1 : this.accounts.routing.retries + 1;
 		for (let round = 0; round < rounds; round++) {
 			let attempted = false;
-			for (const [index, account] of candidates.entries()) {
+			for (const [index, { account, model }] of routes.entries()) {
 				const key = accountKey(account.record.id);
 				if (account.cooldown > Date.now()) {
 					last ??= cooldownError(account);
@@ -334,12 +354,10 @@ export class Gateway {
 				}
 				// A cut attempt hands over to a sibling. Without an available one, or in the last slot of the last round,
 				// OMP's own retries and recovery run to the end instead.
-				const sibling = candidates.some((other) => other !== account && other.cooldown <= Date.now());
-				const failover = !pin && sibling && !(round === rounds - 1 && index === candidates.length - 1);
+				const sibling = routes.some((route) => route.account !== account && route.account.cooldown <= Date.now());
+				const failover = !pin && sibling && !(round === rounds - 1 && index === routes.length - 1);
 				const eligiblePrefix =
-					!pin &&
-					prefixKey &&
-					(cacheAffinity?.kind === "openai" || findModel(account, modelId)?.api === "anthropic-messages")
+					!pin && prefixKey && (cacheAffinity?.kind === "openai" || model.api === "anthropic-messages")
 						? prefixKey
 						: undefined;
 				const hint =
@@ -350,7 +368,7 @@ export class Gateway {
 						: undefined;
 				let outcome: Outcome;
 				try {
-					outcome = await this.tryAccount(account, credential, call, failover, eligiblePrefix);
+					outcome = await this.tryAccount(account, model, credential, call, failover, eligiblePrefix);
 				} finally {
 					if (hint && eligiblePrefix && --hint.users === 0 && this.pendingPrefixes.get(eligiblePrefix) === hint)
 						this.pendingPrefixes.delete(eligiblePrefix);
@@ -386,12 +404,12 @@ export class Gateway {
 
 	private async tryAccount(
 		account: Account,
+		model: AccountModel,
 		credential: AuthCredential,
 		call: PiStreamCall,
 		failover: boolean,
 		prefixKey?: string,
 	): Promise<Outcome> {
-		const model = findModel(account, call.wire.modelId)!;
 		const cacheRefresh = call.wire.mode === "cache-refresh";
 		if (cacheRefresh && (model.provider !== "anthropic" || model.api !== "anthropic-messages")) {
 			return { kind: "served", response: protocolError(400, "Cache refresh requires Claude."), accepted: false };
@@ -462,7 +480,7 @@ export class Gateway {
 
 	private async drive(attempt: Attempt, call: PiStreamCall, close: () => void): Promise<Outcome> {
 		const { account, model } = attempt;
-		const { bytes, toolTimelineBody, chatgptReasoningBody } = call.wire;
+		const { bytes, toolTimelineBody, chatgptReasoningBody, reasoning } = call.wire;
 		const projection = toolTimelineBody && projectToolTimeline(toolTimelineBody, model);
 		attempt.toolTimelineDiagnostic = projection?.diagnostic;
 		const reasoningBody =
@@ -474,7 +492,9 @@ export class Gateway {
 				? projectChatgptReasoning(projection?.body ?? chatgptReasoningBody, model.id)
 				: undefined;
 		attempt.replayingChatgptReasoning = reasoningBody !== undefined;
-		const projected = reasoningBody ?? projection?.body;
+		let projected = reasoningBody ?? projection?.body;
+		if (reasoning && (model.reasoningEfforts || !reasoning.ompOption))
+			projected = projectReasoning(attempt, reasoning, projected);
 		const routed = runAttempt(attempt, () =>
 			this.router(account).route(
 				new Request(piStreamUrl, {
@@ -633,6 +653,18 @@ async function readPiStream(request: Request, mode: PiNativeRequest["mode"]): Pr
 			"Cache refresh requires a stateless, non-thinking one-token stream with caching enabled.",
 		);
 	}
+	const requested = text(options.reasoning);
+	if (requested === undefined && options.reasoning !== undefined)
+		throw new HttpError(400, "Invalid reasoning effort.");
+	const effort = options.disableReasoning === true || options.forceReasoningOff === true ? "none" : requested;
+	const reasoning =
+		effort === undefined
+			? undefined
+			: {
+					body,
+					effort,
+					ompOption: requested === undefined || THINKING_EFFORTS.some((level) => level === requested),
+				};
 	const headers = new Headers(request.headers);
 	for (const name of brokerHeaders) headers.delete(name);
 	const cacheAffinity = readCacheAffinity(body, options);
@@ -645,7 +677,57 @@ async function readPiStream(request: Request, mode: PiNativeRequest["mode"]): Pr
 	return {
 		request,
 		headers,
-		wire: { bytes, modelId, sessionId, cacheAffinity, mode, streaming, toolTimelineBody, chatgptReasoningBody },
+		wire: {
+			bytes,
+			modelId,
+			sessionId,
+			cacheAffinity,
+			mode,
+			streaming,
+			toolTimelineBody,
+			chatgptReasoningBody,
+			reasoning,
+		},
+	};
+}
+
+function acceptsReasoning(model: AccountModel, { effort, ompOption }: ReasoningRequest): boolean {
+	if (model.reasoningEfforts) return model.reasoningEfforts.includes(effort);
+	if (ompOption) return true;
+	return (
+		effort === "none" &&
+		(model.api === "openai-responses" || model.api === "openai-codex-responses") &&
+		model.reasoning &&
+		!!model.compat &&
+		"reasoningDisableMode" in model.compat &&
+		model.compat.reasoningDisableMode === "none-effort"
+	);
+}
+
+function projectReasoning(
+	attempt: Attempt,
+	request: ReasoningRequest,
+	projected: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	const { model } = attempt;
+	const { effort } = request;
+	const native = model.thinking?.efforts.find((level) => level === effort);
+	const compat = model.compat && "reasoningEffortMap" in model.compat ? model.compat : undefined;
+	if (native && model.reasoning && mapOpenAIReasoningEffort(model, compat, native) === effort) return projected;
+	if (model.reasoningEfforts) {
+		attempt.codexReasoningEffort = effort;
+		if (compat && "supportsConfigurationUpdate" in compat && compat.supportsConfigurationUpdate)
+			attempt.model = { ...model, compat: { ...compat, supportsConfigurationUpdate: false } };
+	}
+	const body = projected ?? request.body;
+	const off = effort === "none";
+	return {
+		...body,
+		options: {
+			...object(body.options),
+			reasoning: off ? undefined : model.thinking?.efforts[0],
+			forceReasoningOff: off,
+		},
 	};
 }
 
@@ -680,7 +762,7 @@ function modelRequest(bytes: ArrayBuffer): { body: Record<string, unknown>; mode
 }
 
 /** The account's model for a bare or `provider/id` model ID, as OMP's pi-native client names it. */
-function findModel(account: Account, modelId: string): Model<Api> | undefined {
+function findModel(account: Account, modelId: string): AccountModel | undefined {
 	return account.models.find((model) => model.id === modelId || `${model.provider}/${model.id}` === modelId);
 }
 
