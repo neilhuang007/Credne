@@ -4,12 +4,22 @@ import { join, resolve } from "node:path";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery/typesafe";
 import { lock } from "proper-lockfile";
 import manifest from "../package.json" with { type: "json" };
-import { Accounts, atomicJson, boundedText, HttpError, publicAccount, publicModels } from "./accounts.ts";
+import {
+	Accounts,
+	atomicJson,
+	boundedText,
+	HttpError,
+	previewSubscriptionReset,
+	publicAccount,
+	publicModels,
+	resetSubscriptionUsage,
+} from "./accounts.ts";
 import { Gateway, protocolError } from "./gateway.ts";
 import { keyRouteError } from "./key-route.ts";
 import { Logins } from "./logins.ts";
 import { publicProviders } from "./providers.ts";
 import { accountUsage } from "./usage.ts";
+import { fetchPage } from "./web-fetch.ts";
 import { object, text } from "./wire.ts";
 
 export interface BrokerOptions {
@@ -256,6 +266,7 @@ export async function startBroker(options: BrokerOptions): Promise<BrokerHandle 
 						response = Response.json({ ok: true });
 					} else if (request.method === "GET" && path === "/providers")
 						response = Response.json({ providers: publicProviders() });
+					else if (request.method === "POST" && path === "/fetch") response = await fetchPage(request);
 					else if (request.method === "GET" && path === "/accounts")
 						response = Response.json({
 							accounts: [...store.accounts.values()]
@@ -269,9 +280,8 @@ export async function startBroker(options: BrokerOptions): Promise<BrokerHandle 
 					else if (request.method === "POST" && path === "/logins")
 						response = Response.json(await loginApi.start(await managementBody(request), request.signal));
 					else {
-						const accountMatch = /^\/accounts\/([A-Za-z0-9_-]+)(?:\/(models|usage|disable|enable|reset))?$/.exec(
-							path,
-						);
+						const accountMatch =
+							/^\/accounts\/([A-Za-z0-9_-]+)(?:\/(models|usage|usage\/reset|disable|enable|reset))?$/.exec(path);
 						const loginMatch = /^\/logins\/([A-Za-z0-9_-]+)(?:\/(callback|acknowledge))?$/.exec(path);
 						const routeMatch =
 							/^\/route\/([^/]+)(\/pi\/(?:stream|cache-refresh)|\/systemone|\/search|\/prewarm)$/.exec(path);
@@ -283,7 +293,17 @@ export async function startBroker(options: BrokerOptions): Promise<BrokerHandle 
 								response = Response.json({ models: publicModels(account) });
 							} else if (request.method === "GET" && action === "usage")
 								response = Response.json(await accountUsage(account, request.signal));
-							else if (request.method === "POST" && action && ["disable", "enable", "reset"].includes(action)) {
+							else if (request.method === "GET" && action === "usage/reset")
+								response = Response.json(await previewSubscriptionReset(account, request.signal));
+							else if (request.method === "POST" && action === "usage/reset") {
+								const { confirmation } = await managementBody(request);
+								await resetSubscriptionUsage(account, confirmation, request.signal);
+								response = Response.json({ ok: true });
+							} else if (
+								request.method === "POST" &&
+								action &&
+								["disable", "enable", "reset"].includes(action)
+							) {
 								await store.mutate(account, action);
 								response = Response.json({ account: publicAccount(account) });
 							} else if (request.method === "DELETE" && !action) {
