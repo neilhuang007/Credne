@@ -1,6 +1,7 @@
 import { isAbsolute, join, relative } from "node:path";
 import { type AutocompleteItem, visibleWidth } from "@earendil-works/pi-tui";
 import { getAgentDir, getPackageDir, getRuntimePackageDir } from "../../config.ts";
+import { classifierMode, GEMINI_DECISION_ID } from "../../core/classifier-selection.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { isToolCallEventType } from "../../core/extensions/types.ts";
 import { resolveToCwd } from "../../core/tools/path-utils.ts";
@@ -173,12 +174,28 @@ export default function accountsExtension(
 		}
 	};
 
-	// Jev rates delegated tasks, but a harness without it still works, so this only warns, once per process.
-	let hasWarnedAboutJev = false;
-	const warnIfNoJevAccount = (ctx: ExtensionContext): void => {
-		if (hasWarnedAboutJev || !ctx.hasUI || registry.hasEnabledAccount(TYPESAFE_PROVIDER)) return;
-		hasWarnedAboutJev = true;
-		ctx.ui.notify(NO_JEV_ACCOUNT_WARNING, "warning");
+	let hasWarnedAboutClassifier = false;
+	const warnIfNoClassifier = (ctx: ExtensionContext): void => {
+		if (hasWarnedAboutClassifier || !ctx.hasUI) return;
+		const mode = classifierMode(ctx.modelRegistry.classifierMode);
+		if (
+			mode !== "jev" &&
+			registry.provider("pool:google")?.classifiers?.some((model) => model.id === GEMINI_DECISION_ID)
+		)
+			return;
+		if (mode === "gemini") {
+			ctx.ui.notify(
+				"Gemini Decisions unavailable. Add a Google key with /accounts add google or update the broker.",
+				"warning",
+			);
+		} else {
+			if (registry.hasEnabledAccount(TYPESAFE_PROVIDER)) return;
+			ctx.ui.notify(
+				mode === "jev" ? "Jev unavailable. Add a TypeSafe key with /accounts add jev." : NO_JEV_ACCOUNT_WARNING,
+				"warning",
+			);
+		}
+		hasWarnedAboutClassifier = true;
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -195,7 +212,7 @@ export default function accountsExtension(
 			// The user may have selected another model or left the session while the catalog was loading.
 			if (generation !== sessionGeneration || !statusContext) return;
 			showCurrentAccount(statusContext);
-			warnIfNoJevAccount(statusContext);
+			warnIfNoClassifier(statusContext);
 			await recoverRetiredModel(statusContext);
 			if (generation !== sessionGeneration || !statusContext) return;
 			await offerLogin(statusContext, accounts);

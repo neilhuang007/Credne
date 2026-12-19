@@ -1,7 +1,7 @@
 // Select workflow details for the opening system prompt and deliver deferred details once per visible branch.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type ClassifierBoolQuestion, type ClassifierResult, getCurrentSystemMessage } from "@earendil-works/pi-ai";
-import { type ClassifierModels, selectJev } from "./classifier-selection.ts";
+import { type ClassifierModels, selectClassifier } from "./classifier-selection.ts";
 import { MAIN_AGENT_PROMPT, WORKFLOW_GUIDANCE } from "./main-agent-prompt.ts";
 import type { CustomMessage } from "./messages.ts";
 import {
@@ -69,7 +69,7 @@ export async function selectWorkflowGuidance(
 		}
 	}
 	if (missing.length && request?.trim()) {
-		const omitted = await deferredByJev(request, missing, models, onResult, parentSignal);
+		const omitted = await classifyDeferrals(request, missing, models, onResult, parentSignal);
 		for (const name of missing) {
 			if (deferred.includes(name)) {
 				if (!omitted.includes(name)) reminders.push(name);
@@ -79,7 +79,7 @@ export async function selectWorkflowGuidance(
 	return { deferred, reminders };
 }
 
-async function deferredByJev(
+async function classifyDeferrals(
 	request: string,
 	missing: Workflow[],
 	models: ClassifierModels,
@@ -89,10 +89,10 @@ async function deferredByJev(
 	// One short request at a user boundary, never one per tool call. Only the user's text leaves the session.
 	const timeout = AbortSignal.timeout(1_000);
 	const signal = parentSignal ? AbortSignal.any([parentSignal, timeout]) : timeout;
-	const jev = await selectJev(models, signal);
-	if (!jev) return [];
+	const classifier = await selectClassifier(models, signal, "workflow");
+	if (!classifier) return [];
 	const result = await models.classify(
-		jev,
+		classifier,
 		{
 			// A long paste can end with the actual request or a correction.
 			state: {

@@ -89,7 +89,7 @@ export interface CachedAccount {
 	models: Model<Api>[];
 	/** oh-my-pi's provider and API for each model ID the broker reported them for. */
 	upstream?: Record<string, OmpIdentity>;
-	/** Classifier models the broker serves for this account: gpt-6-luna of an OpenAI API key, the Jev models of a TypeSafe key. */
+	/** Classifier models the broker serves for this account. */
 	classifiers?: ClassifierModel<ClassifierApi>[];
 }
 
@@ -105,7 +105,7 @@ export interface CachedPool {
 	 * has none: the pool does not know which one answers.
 	 */
 	upstream?: Record<string, OmpIdentity>;
-	/** Classifier models the broker serves for this pool: `pool:openai` offers gpt-6-luna, `pool:typesafe` the Jev models. */
+	/** Classifier models the broker serves for this family pool. */
 	classifiers?: ClassifierModel<ClassifierApi>[];
 }
 
@@ -430,10 +430,8 @@ function chatModels(
 }
 
 /**
- * The classifiers of a pinned API-key account: gpt-6-luna of an OpenAI key that lists it, or the Jev
- * models of a TypeSafe key. Only API keys qualify; OpenAI's Decisions API, which serves luna, rejects
- * ChatGPT sign-in credentials. Each model uses the built-in entry's cost, limits and input, and the
- * System One API of the broker route.
+ * Only API keys qualify. Gemini's cost, limits and inputs come from OMP's judge catalog through
+ * the broker. Jev and Luna use Pi's built-in entries. All three use the broker's System One wire.
  */
 function accountClassifiers(
 	providerId: string,
@@ -441,11 +439,32 @@ function accountClassifiers(
 	accountModels: ReadonlyMap<string, readonly BrokerModel[]>,
 	lookupClassifier: ClassifierLookup | undefined,
 ): ClassifierModel<ClassifierApi>[] | undefined {
+	if (account.kind !== "api-key") return undefined;
+	const models = accountModels.get(account.key) ?? [];
+	if (account.provider === "google") {
+		const classifiers: ClassifierModel<ClassifierApi>[] = [];
+		for (const model of models) {
+			if (model.kind !== "classifier" || model.api !== "google-decisions" || !model.contextLength || !model.cost)
+				continue;
+			classifiers.push({
+				type: "classifier",
+				id: model.id,
+				name: model.displayName ?? model.id,
+				api: SYSTEM_ONE_API,
+				provider: providerId,
+				baseUrl: BROKER_PLACEHOLDER_URL,
+				input: model.inputModalities?.includes("image") ? ["text", "image"] : ["text"],
+				contextWindow: model.contextLength,
+				cost: model.cost,
+			});
+		}
+		return classifiers.length ? classifiers : undefined;
+	}
 	const source = CLASSIFIER_SOURCES.get(account.provider);
-	if (!source || account.kind !== "api-key") return undefined;
+	if (!source) return undefined;
 	const known = lookupClassifier?.(source.catalogProvider, source.catalogModelId);
 	if (known?.api !== source.catalogApi) return undefined;
-	const served = (accountModels.get(account.key) ?? []).filter(source.serves);
+	const served = models.filter(source.serves);
 	if (served.length === 0) return undefined;
 	return served.map((model) => ({
 		...known,

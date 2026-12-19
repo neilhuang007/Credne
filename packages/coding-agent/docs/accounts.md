@@ -146,11 +146,27 @@ Requests use the same loopback connection and per-run token as chat, and the sam
 
 The classifier is registered with the other models of the account from the catalog (`catalog.json`), so it is there at startup. The catalog refreshes when the broker is running at session start and after `/accounts` actions. Rebuild and restart the broker after updating (see Setup): a broker from before this change answers the route with HTTP 404, and a catalog written by an earlier version, which named Decisions as the API, is rebuilt.
 
+## Gemini Decisions
+
+Rebuild and restart the broker after updating (see [Setup](#setup)). Add a Google AI Studio key with `/accounts add google` or refresh the catalog in `/accounts` for an existing key. The key stays with the broker. Google API keys offer `gemini-decision-1` through `pool:google` and their pinned `acct:<id>` routes. This classifier does not appear in the chat picker or `pool:all`.
+
+## Classifier model
+
+Open `/settings` → **Classifier model**. The global `classifierMode` setting applies to the next decision and is saved for future sessions.
+
+| Choice | Value | Routing |
+| --- | --- | --- |
+| Intelligent (default) | `intelligent` | Prefer Gemini for Explorer routing and [context file relevance](configuration.md#relevance-gate). Prefer Jev for Greppi filtering and line ranking, `web_fetch` keyword ranking, [subagent tiers](subagents.md#tier-classifier) and optional [workflow guidance](configuration.md#optional-workflow-instructions). If only one is available, use it for all these decisions. |
+| Full Jev | `jev` | Use only Jev for classifier requests. |
+| Full Gemini | `gemini` | Use only Gemini Decision 1 for classifier requests. |
+
+`CREDNE_CLASSIFIER` accepts the same values and overrides the saved setting for that process. A failed call is not retried with another provider. The default `"workflowGuidance": "full"` sends no workflow request. Classifier requests can include recent conversation, source lines, page text, task descriptions and instruction files.
+
+Under a Greppi command the terminal shows which models ran, for example `(Gemini routing · Jev ranking)`. `(returned original grep)` means Greppi passed the output through. `(local ranking)` means it selected matches without a model.
+
 ## Jev (TypeSafe) accounts
 
-Jev is TypeSafe's classifier model. Credne prefers it for the [subagent tier classifier](subagents.md#tier-classifier) and the [relevance gate](configuration.md#relevance-gate). Setting [workflowGuidance](configuration.md#optional-workflow-instructions) to `"jev"` also sends current request text to Jev to select planning and delegation details. The default is `"full"`.
-
-[Greppi](tool-designs.md#what-jev-sees) can send a search question, source lines from matching files and recent visible conversation to TypeSafe. This includes searches by workers. When Jev is unavailable, Greppi ranks grep matches locally with BM25F.
+Jev is TypeSafe's classifier model. [Greppi](tool-designs.md#what-jev-sees) sends up to 32 lines per Jev request so the broker does not repeat the full document for each group of 32 questions. Gemini batches can contain up to 192 lines. This applies to worker searches and `web_fetch` keyword ranking too.
 
 Add a TypeSafe API key with `/accounts add jev` or `/accounts add typesafe`. Name the account, then paste the key. The broker checks it against TypeSafe's model list before storing the account.
 
@@ -163,7 +179,7 @@ A TypeSafe account has no chat models, so it never adds models to a model list o
 
 Requests use the same loopback connection and per-run token as chat. Pi posts to `/credne/v1/route/<target>/systemone`, and the broker's oh-my-pi runtime forwards the System One request to TypeSafe with the account's key, including the `TypeSafe-Danger-Zone-Images` header that image input needs. Credne uses the provider's reported cost when supplied, including an explicit zero. Otherwise it estimates Jev usage at the [published rate](https://typesafe.ai/pricing) of $0.042 per million input tokens. Output is free. These charges are separate from a chat subscription.
 
-Jev is part of the intended setup, but Credne works without it. At session start in interactive mode, once Credne has refreshed the account list from the running broker, it shows one warning if no enabled TypeSafe account exists: `No Jev account. Add one with /accounts add jev; decisions fall back to gpt-6-luna or the session model.` The warning is shown once per Credne process. It never prompts or blocks. Without a Jev account, an OpenAI API key that lists `gpt-6-luna` rates tasks; with neither, the session's chat model does.
+In Intelligent mode, startup warns only when neither Jev nor Gemini is configured. Without either, Greppi can rank matches locally or return the original grep output. In this mode, context relevance and tier selection can still use `gpt-6-luna` or another classifier. If no classifier is available, Credne retains context files and can use a chat model for tier selection.
 
 ## Commands
 

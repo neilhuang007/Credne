@@ -12,11 +12,13 @@ import {
 	Text,
 	type WheelScrollLines,
 } from "@earendil-works/pi-tui";
+import { classifierOverride } from "../../../core/classifier-selection.ts";
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "../../../core/settings-defaults.ts";
 import {
 	CACHE_WARMING_MODES,
 	type CacheWarmingMode,
+	type ClassifierMode,
 	type DefaultProjectTrust,
 	type FullscreenExitOutput,
 	type MermaidRenderingMode,
@@ -49,6 +51,12 @@ const DEFAULT_PROJECT_TRUST_BY_LABEL = new Map(
 	Object.entries(DEFAULT_PROJECT_TRUST_LABELS).map(([value, label]) => [label, value as DefaultProjectTrust]),
 );
 
+const CLASSIFIER_MODE_OPTIONS = [
+	{ mode: "intelligent", label: "Intelligent", description: "Choose the classifier by task." },
+	{ mode: "jev", label: "Full Jev", description: "Use only Jev for classifier decisions." },
+	{ mode: "gemini", label: "Full Gemini", description: "Use only Gemini for classifier decisions." },
+] as const satisfies readonly (Omit<SelectItem, "value"> & { mode: ClassifierMode })[];
+
 export interface SettingsConfig {
 	autoCompact: boolean;
 	defaultModel: string;
@@ -65,6 +73,7 @@ export interface SettingsConfig {
 	sessionShareDestination: SessionShareDestination;
 	httpIdleTimeoutMs: number;
 	cacheWarmingMode: CacheWarmingMode;
+	classifierMode: ClassifierMode;
 	thinkingLevel: ThinkingLevel;
 	availableThinkingLevels: ThinkingLevel[];
 	modelThinkingLevels: Record<string, ThinkingLevel>;
@@ -107,6 +116,7 @@ export interface SettingsCallbacks {
 	onSessionShareDestinationChange: (destination: SessionShareDestination) => void;
 	onHttpIdleTimeoutMsChange: (timeoutMs: number) => void;
 	onCacheWarmingModeChange: (mode: CacheWarmingMode) => void;
+	onClassifierModeChange: (mode: ClassifierMode) => void;
 	onModelThinkingLevelChange: (provider: string, modelId: string, level: ThinkingLevel) => void;
 	onModelThinkingLevelRemove: (provider: string, modelId: string) => void;
 	onThemeChange: (theme: string) => void;
@@ -472,6 +482,7 @@ export class SettingsSelectorComponent extends Container {
 		);
 		const currentDefaultModelKey = defaultModelByValue.has(config.defaultModel) ? config.defaultModel : undefined;
 		const currentModelKey = config.currentModel ? modelSettingKey(config.currentModel) : undefined;
+		const classifierMode = config.classifierMode ?? SETTINGS_DEFAULTS.classifierMode;
 
 		const items: SettingItem[] = [
 			{
@@ -526,6 +537,30 @@ export class SettingsSelectorComponent extends Container {
 					"off; streaming while the agent runs; idle also between runs while continuation stays profitable",
 				currentValue: config.cacheWarmingMode,
 				values: [...CACHE_WARMING_MODES],
+			},
+			{
+				id: "classifier-mode",
+				label: "Classifier model",
+				description: "Choose how Credne routes classifier decisions",
+				currentValue:
+					CLASSIFIER_MODE_OPTIONS.find((option) => option.mode === classifierMode)?.label ??
+					CLASSIFIER_MODE_OPTIONS[0].label,
+				submenu: (currentValue, done) => {
+					const override = classifierOverride();
+					const overrideLabel = CLASSIFIER_MODE_OPTIONS.find((option) => option.mode === override)?.label;
+					const note = overrideLabel
+						? `\nCREDNE_CLASSIFIER overrides the saved preference: ${overrideLabel}.`
+						: "";
+					return new SelectSubmenu(
+						"Classifier model",
+						"Intelligent prefers Gemini for Explorer routing and context-file relevance, and Jev for other classifications. If only one is available, it uses that classifier." +
+							note,
+						CLASSIFIER_MODE_OPTIONS.map(({ label, description }) => ({ value: label, label, description })),
+						currentValue,
+						done,
+						() => done(),
+					);
+				},
 			},
 			{
 				id: "hide-thinking",
@@ -910,6 +945,11 @@ export class SettingsSelectorComponent extends Container {
 					case "cache-warming-mode":
 						callbacks.onCacheWarmingModeChange(newValue as CacheWarmingMode);
 						break;
+					case "classifier-mode": {
+						const option = CLASSIFIER_MODE_OPTIONS.find((option) => option.label === newValue);
+						if (option) callbacks.onClassifierModeChange(option.mode);
+						break;
+					}
 					case "hide-thinking":
 						callbacks.onHideThinkingBlockChange(newValue === "true");
 						break;

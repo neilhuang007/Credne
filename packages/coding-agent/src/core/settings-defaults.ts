@@ -66,6 +66,7 @@ export const SETTINGS_DEFAULTS = {
 	subagents: {
 		tierClassifier: "apply",
 	},
+	classifierMode: "intelligent",
 	workflowGuidance: "full",
 	contextFiles: {
 		relevanceGate: "apply",

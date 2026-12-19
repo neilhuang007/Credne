@@ -60,7 +60,7 @@ Keep context files short and limited to standing instructions: build and test co
 
 ### Relevance gate
 
-When a classifier model is available, such as [Jev](accounts.md#jev-typesafe-accounts), Pi holds the context files back at the start of a run and asks the classifier after the run's first turn whether each file is related to the task. It then sends every file the classifier is not confident is unrelated. Without a classifier model every file is sent with your first prompt, as described above.
+When a [classifier model](accounts.md#classifier-model) is available, Pi holds the context files back at the start of a run and asks the classifier after the run's first turn whether each file is related to the task. It then sends every file the classifier is not confident is unrelated. Without a classifier model every file is sent with your first prompt, as described above.
 
 The decision waits for the first turn because a prompt such as "do it" names no task by itself; what the model does first does. The first turn is the model's first response in the run that calls a tool, together with those tool calls and their results. It ends when all of its tools have returned, so three explorers started in parallel are one turn.
 
@@ -86,15 +86,15 @@ The [`contextFiles.relevanceGate`](settings.md#sessions-and-context) setting tur
 
 ### Optional workflow instructions
 
-By default, `"workflowGuidance": "full"` includes complete planning and delegation instructions for visible tools. This mode makes no workflow requests to Jev. To try shorter instructions, set `"workflowGuidance": "jev"` in `settings.json` and start a fresh session.
+By default, `"workflowGuidance": "full"` includes complete planning and delegation instructions for visible tools. This mode makes no workflow classification requests. To try shorter instructions, set `"workflowGuidance": "jev"` in `settings.json` and start a fresh session.
 
 In `jev` mode, the main agent still sees when to use each tool, who owns the work and how to check results. For example, a request to find a definition rarely needs the rules for updating plan task IDs. If the next request asks for a plan, Credne can add those rules before the next response without rewriting the opening prompt.
 
-When details are missing, Credne asks Jev once per new text request, combining both decisions. Only the first and last parts of a long request are sent, up to 2,048 characters total. A probability below 0.3 defers the corresponding detail. An uncertain answer, failure or timeout after one second includes it.
+When details are missing, Credne asks the [selected classifier](accounts.md#classifier-model) once per new text request, combining both decisions. Only the first and last parts of a long request are sent, up to 2,048 characters total. A probability below 0.3 defers the corresponding detail. An uncertain answer, failure or timeout after one second includes it.
 
 The first request puts selected details directly in the system prompt. If a later request needs a deferred section, Credne adds it as a `<system-reminder>` before that request. The account broker sends later reminders as user messages. Changing the system prompt at that point would rewrite the start of the conversation and risk losing cached input. A visible reminder is never repeated and can be restored after compaction. The session records the classifier cost as `workflow_guidance`.
 
-New sessions without Jev keep the full instructions. Workers, prompt replacements and hidden tools skip this decision. The context file gate and the subagent tier classifier have independent settings.
+New sessions without an available workflow classifier keep the full instructions. Workers, prompt replacements and hidden tools skip this decision. The context file gate and the subagent tier classifier have independent settings.
 
 ### Upkeep
 

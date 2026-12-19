@@ -4,7 +4,7 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionToolContext } from "../../core/extensions/types.ts";
-import { GreppiJev, jevFallbackNotice, recentContext } from "../../core/tools/greppi.ts";
+import { GreppiClassifier, recentContext } from "../../core/tools/greppi.ts";
 import { contextAnchors, GreppiSource, type SourceLine } from "../../core/tools/greppi-command.ts";
 import { fitExcerpts, shortlist } from "../../core/tools/greppi-rank.ts";
 import { DEFAULT_MAX_BYTES, formatSize, sliceHead, truncateHead } from "../../core/tools/truncate.ts";
@@ -18,7 +18,7 @@ export interface WebFetchDetails {
 	url: string;
 	/** The saved full text, or the saved binary content. */
 	path: string;
-	/** Greppi's account of the keyword selection, such as falling back to lexical matches without Jev. */
+	/** Greppi's account of the keyword selection, such as falling back to lexical matches without a classifier. */
 	notice?: string;
 }
 
@@ -165,7 +165,7 @@ function pageHead(markdown: string, path: string): string {
 
 /**
  * Greppi's pipeline over the saved text: every line containing a key word (case-insensitive) is a hit, the hits are
- * ranked, and Jev scores them with the five lines around each against the key words. Without Jev the ranked hits are
+ * ranked, and the classifier scores them with the five lines around each. Without a classifier the ranked hits are
  * shown with their five lines on each side.
  */
 async function keywordLines(
@@ -190,7 +190,7 @@ async function keywordLines(
 	const matches = shortlist(source, keywords, keywords);
 	const { request, recent } = recentContext(ctx.sessionManager.buildSessionProjection().messages);
 	const state = { ...(request && { request }), ...(recent && { recent }), question: sliceHead(keywords, 2048) };
-	const jev = new GreppiJev(ctx, signal);
+	const classifier = new GreppiClassifier(ctx, signal);
 	const line = (number: number, match: boolean): SourceLine => ({
 		path: url,
 		number,
@@ -198,7 +198,7 @@ async function keywordLines(
 		match,
 	});
 	const shortlisted = new Set(matches.lines.map(({ number }) => number));
-	const selection = await jev.select(
+	const selection = await classifier.select(
 		{ lines: matches.lines, partial: source.partial || matches.partial },
 		"question",
 		state,
@@ -208,10 +208,9 @@ async function keywordLines(
 				.map((number) => line(number, false)),
 	);
 	// Greppi's fallback skips context because reading it costs a process; the page is already in memory here.
-	const candidates =
-		selection.notice === jevFallbackNotice
-			? around(selection.lines, lines.length).map((number) => line(number, hits.has(number)))
-			: selection.lines;
+	const candidates = selection.local
+		? around(selection.lines, lines.length).map((number) => line(number, hits.has(number)))
+		: selection.lines;
 	const reserve = Math.max(256, Buffer.byteLength(keywords) + Buffer.byteLength(path) + 64);
 	const shown = fitExcerpts(candidates, reserve).flat();
 	const rows: string[] = [];
@@ -221,7 +220,7 @@ async function keywordLines(
 	}
 	const kept = shown.filter((line) => line.match).length;
 	rows.push(`[Showing ${kept} of ${hits.size} lines matching "${keywords}". Full text: ${path}]`);
-	return { text: rows.join("\n"), notice: selection.notice, usage: jev.usage };
+	return { text: rows.join("\n"), notice: selection.notice, usage: classifier.usage };
 }
 
 /**

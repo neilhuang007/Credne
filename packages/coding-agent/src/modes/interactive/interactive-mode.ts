@@ -6063,6 +6063,7 @@ export class InteractiveMode {
 					sessionShareDestination: this.settingsManager.getSessionShareDestination(),
 					httpIdleTimeoutMs: this.settingsManager.getHttpIdleTimeoutMs(),
 					cacheWarmingMode: this.settingsManager.getCacheWarmingMode(),
+					classifierMode: this.settingsManager.getClassifierMode(),
 					thinkingLevel: this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
 					availableThinkingLevels: [...THINKING_LEVEL_OPTIONS],
 					modelThinkingLevels: this.settingsManager.getAllModelThinkingLevels(),
@@ -6144,6 +6145,7 @@ export class InteractiveMode {
 						this.session.setCacheWarmingMode(mode);
 						this.showStatus(`Cache warming: ${mode}`);
 					},
+					onClassifierModeChange: (mode) => this.settingsManager.setClassifierMode(mode),
 					onModelThinkingLevelChange: (provider, modelId, level) => {
 						this.session.setModelThinkingLevel(provider, modelId, level);
 					},

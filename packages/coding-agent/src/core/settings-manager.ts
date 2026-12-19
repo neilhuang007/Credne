@@ -12,6 +12,7 @@ import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dis
 import { SETTINGS_DEFAULTS, SIDE_PANEL_WIDTH_PERCENT_PATTERN } from "./settings-defaults.ts";
 import type {
 	CacheWarmingMode,
+	ClassifierMode,
 	CompactionModelOverride,
 	CompactionStrategy,
 	ContextFilesGateMode,
@@ -31,6 +32,7 @@ import type {
 export type {
 	BranchSummarySettings,
 	CacheWarmingMode,
+	ClassifierMode,
 	CodemodeMode,
 	CodemodeSettings,
 	CompactionModelOverride,
@@ -979,6 +981,17 @@ export class SettingsManager {
 	getCacheWarmingMode(): CacheWarmingMode {
 		const mode = this.globalSettings.cacheWarming;
 		return mode !== undefined && CACHE_WARMING_MODES.includes(mode) ? mode : SETTINGS_DEFAULTS.cacheWarming;
+	}
+
+	getClassifierMode(): ClassifierMode {
+		const mode = this.globalSettings.classifierMode;
+		return mode === "intelligent" || mode === "jev" || mode === "gemini" ? mode : SETTINGS_DEFAULTS.classifierMode;
+	}
+
+	setClassifierMode(mode: ClassifierMode): void {
+		this.globalSettings.classifierMode = mode;
+		this.markModified("classifierMode");
+		this.save();
 	}
 
 	/** Only an explicit opt in sends the request to Jev for workflow selection. */

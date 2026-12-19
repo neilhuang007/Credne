@@ -65,6 +65,7 @@ const bashOutputSchema = Type.Object({
 export type BashToolOutput = Static<typeof bashOutputSchema>;
 
 export interface BashToolDetails {
+	greppi?: string;
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
 }
@@ -314,7 +315,7 @@ export function createShellToolDefinition(
 						exit_code: report.isError ? 1 : 0,
 						wall_time_seconds: Math.round((performance.now() - startedAt) / 100) / 10,
 					};
-					return { ...report, structuredContent };
+					return { ...report, details: { greppi: greppi.status("explorer") }, structuredContent };
 				}
 			}
 			const prepare = (cmd: string) =>
@@ -461,18 +462,9 @@ export function createShellToolDefinition(
 					exit_code: exitCode,
 					wall_time_seconds: wallTimeSeconds,
 				};
-				if (exitCode !== 0) {
-					return {
-						content: [{ type: "text", text: appendStatus(outputText, `Command exited with code ${exitCode}`) }],
-						details,
-						structuredContent,
-						usage: greppi?.usage,
-						isError: true,
-					};
-				}
-				let text = outputText;
-				if (greppi && reader) {
-					const excerpts = await greppi.excerpts(async (read, onData, readSignal) => {
+				let excerpts: string | undefined;
+				if (exitCode === 0 && greppi && reader) {
+					excerpts = await greppi.excerpts(async (read, onData, readSignal) => {
 						const context = prepare(read);
 						await ops.exec(context.command, context.cwd, {
 							onData,
@@ -481,11 +473,19 @@ export function createShellToolDefinition(
 							env: context.env,
 						});
 					}, snapshot.fullOutputPath);
-					if (excerpts !== undefined) {
-						text = excerpts;
-					}
 				}
-				return { content: [{ type: "text", text }], details, structuredContent, usage: greppi?.usage };
+				const status = greppi?.status(excerpts === undefined ? "original" : "excerpts");
+				const text =
+					exitCode === 0
+						? (excerpts ?? outputText)
+						: appendStatus(outputText, `Command exited with code ${exitCode}`);
+				return {
+					content: [{ type: "text", text }],
+					details: status ? { ...details, greppi: status } : details,
+					structuredContent,
+					usage: greppi?.usage,
+					...(exitCode !== 0 && { isError: true }),
+				};
 			} finally {
 				clearUpdateTimer();
 			}

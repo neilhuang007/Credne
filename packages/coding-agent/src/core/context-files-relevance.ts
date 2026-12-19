@@ -40,7 +40,7 @@ export async function canJudgeContextFiles(prompt: string, models: ClassifierMod
 	// A run started without text, such as by an image alone, names no task. TypeSafe notes that the model reads an
 	// empty field as a signal, so it would answer no and the file would be left out.
 	if (prompt.trim() === "") return false;
-	return (await selectClassifier(models, AbortSignal.timeout(timeoutMs))) !== undefined;
+	return (await selectClassifier(models, AbortSignal.timeout(timeoutMs), "context")) !== undefined;
 }
 
 /**
@@ -58,7 +58,7 @@ export async function judgeContextFiles(
 	if (prompt.trim() === "") return undefined;
 	const startedAt = Date.now();
 	const signal = AbortSignal.timeout(timeoutMs);
-	const classifier = await selectClassifier(models, signal);
+	const classifier = await selectClassifier(models, signal, "context");
 	if (!classifier) return undefined;
 	const task = {
 		request: clip(prompt, maxRequestChars),

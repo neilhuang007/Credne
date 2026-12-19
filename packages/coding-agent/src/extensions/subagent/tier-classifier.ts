@@ -309,7 +309,7 @@ async function rateWithClassifier(
 ): Promise<(TierOverride | undefined)[] | undefined> {
 	const deadline = createDeadline(signal, classifierTimeoutMs);
 	try {
-		const classifier = await selectClassifier(setup.registry, deadline.signal);
+		const classifier = await selectClassifier(setup.registry, deadline.signal, "tier");
 		if (!classifier) return undefined;
 		const call: ClassifierCall = { ...setup, classifier, deadline };
 		return await Promise.all(eligible.map((request) => (request ? classifyRequest(request, call) : undefined)));

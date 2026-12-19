@@ -1,41 +1,49 @@
-// Picks the classifier model the harness asks its own questions: how demanding a task is, whether a context file relates to a prompt.
 import type { ClassifierApi, ClassifierModel } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "./model-runtime.ts";
+import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
+import type { ClassifierMode } from "./settings-manager.ts";
 
 /** Where classifier models are looked up and asked: a session's model runtime, or an extension's model registry. */
-export type ClassifierModels = Pick<ModelRuntime, "getAvailableOfType" | "classify">;
+export type ClassifierModels = Pick<ModelRuntime, "getAvailableOfType" | "classify"> & {
+	readonly classifierMode?: ClassifierMode;
+};
 
-const lunaClassifierId = "gpt-6-luna";
+export const GEMINI_DECISION_ID = "gemini-decision-1";
 
-/** The available classifier model to use: a Jev model, then `gpt-6-luna`, then any other; undefined when none is available. */
+export function classifierOverride(): ClassifierMode | undefined {
+	const mode = process.env.CREDNE_CLASSIFIER;
+	return mode === "gemini" || mode === "jev" || mode === "intelligent" ? mode : undefined;
+}
+
+export function classifierMode(saved?: ClassifierMode): ClassifierMode {
+	return classifierOverride() ?? saved ?? SETTINGS_DEFAULTS.classifierMode;
+}
+
 export async function selectClassifier(
-	models: Pick<ClassifierModels, "getAvailableOfType">,
+	models: Pick<ClassifierModels, "getAvailableOfType" | "classifierMode">,
 	signal: AbortSignal,
+	task: "explorer" | "context" | "greppi" | "workflow" | "tier",
 ): Promise<ClassifierModel<ClassifierApi> | undefined> {
-	const available = await availableClassifiers(models, signal);
-	return available.toSorted((a, b) => classifierRank(a) - classifierRank(b))[0];
-}
-
-/** Select Jev for tasks that should stay local when it is unavailable. */
-export async function selectJev(
-	models: Pick<ClassifierModels, "getAvailableOfType">,
-	signal: AbortSignal,
-): Promise<ClassifierModel<ClassifierApi> | undefined> {
-	const available = await availableClassifiers(models, signal);
-	return available.find((model) => model.api === "typesafe-system-one" && /(^|\/)jev($|-)/i.test(model.id));
-}
-
-async function availableClassifiers(models: Pick<ClassifierModels, "getAvailableOfType">, signal: AbortSignal) {
+	const mode = classifierMode(models.classifierMode);
 	try {
-		return await models.getAvailableOfType("classifier", undefined, { signal });
+		const available = await models.getAvailableOfType("classifier", mode === "gemini" ? "pool:google" : undefined, {
+			signal,
+		});
+		const jev = available.find((model) => model.api === "typesafe-system-one" && /(^|\/)jev($|-)/i.test(model.id));
+		if (mode === "jev") return jev;
+		const gemini = available.find(
+			(model) =>
+				model.provider === "pool:google" && model.id === GEMINI_DECISION_ID && model.api === "typesafe-system-one",
+		);
+		if (mode === "gemini") return gemini;
+		const preferred = task === "explorer" || task === "context" ? (gemini ?? jev) : (jev ?? gemini);
+		if (preferred || (task !== "context" && task !== "tier")) return preferred;
+		return (
+			available.find((model) => model.id.toLowerCase().includes("jev")) ??
+			available.find((model) => model.id.toLowerCase() === "gpt-6-luna") ??
+			available.find((model) => !model.id.startsWith("gemini-decision-"))
+		);
 	} catch {
-		// A credential lookup that fails or runs into the deadline means no classifier for this call.
-		return [];
+		return undefined;
 	}
-}
-
-function classifierRank(model: ClassifierModel<ClassifierApi>): number {
-	const id = model.id.toLowerCase();
-	if (id.includes("jev")) return 0;
-	return id === lunaClassifierId ? 1 : 2;
 }

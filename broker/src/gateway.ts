@@ -127,6 +127,7 @@ export class Gateway {
 					{ provider: "typesafe", pool: "typesafe", vendor: "TypeSafe", failover: true },
 					// The key is shared with chat, so a failed classification never cools the account.
 					{ provider: "openai-api", pool: "openai", vendor: "OpenAI", failover: false },
+					{ provider: "google", pool: "google", vendor: "Google", failover: false },
 				],
 				serve: (request, account, body, model, failover) => this.judge(request, account, body, model, failover),
 			},

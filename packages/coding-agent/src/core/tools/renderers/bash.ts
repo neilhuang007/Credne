@@ -35,6 +35,9 @@ function rebuildBashResultRenderComponent(
 	timerText: string | undefined,
 ): void {
 	component.clear();
+	if (!options.isPartial && result.details?.greppi) {
+		component.addChild(new Text(theme.fg("muted", `(${result.details.greppi})`), 0, 0));
+	}
 
 	let output = getTextOutput(result as any, showImages).trim();
 	const truncation = result.details?.truncation;

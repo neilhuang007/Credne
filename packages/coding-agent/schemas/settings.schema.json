@@ -699,6 +699,24 @@
         }
       }
     },
+    "classifierMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "intelligent"
+        },
+        {
+          "type": "string",
+          "const": "jev"
+        },
+        {
+          "type": "string",
+          "const": "gemini"
+        }
+      ],
+      "description": "Classifier model preference. \"intelligent\" uses Gemini for Explorer and context relevance and Jev for other decisions, or uses either model for all decisions if only one is available. Global setting only.",
+      "default": "intelligent"
+    },
     "workflowGuidance": {
       "anyOf": [
         {

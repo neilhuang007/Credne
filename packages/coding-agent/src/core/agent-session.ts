@@ -1117,7 +1117,8 @@ export class AgentSession {
 		const mode = this.settingsManager.getContextFilesGateMode();
 		const undelivered = mode === "off" ? [] : undeliveredContextFiles(files, this.agent.state.messages);
 		const request = startingText(trigger);
-		if (undelivered.length === 0 || !(await canJudgeContextFiles(request, this._modelRuntime))) return;
+		if (undelivered.length === 0 || !(await canJudgeContextFiles(request, this._extensionRunner.getModelRegistry())))
+			return;
 		this._contextFilesGate = { request, files: undelivered };
 		if (mode === "apply") this._withheldContextFiles = new Set(undelivered.map((file) => file.path));
 	}
@@ -1152,7 +1153,7 @@ export class AgentSession {
 						gate.request,
 						firstTurn,
 						gate.files,
-						this._modelRuntime,
+						this._extensionRunner.getModelRegistry(),
 						this._classifierReceipt("context_file_relevance"),
 					);
 		// A run that was stopped while the classifier answered may have been followed by a run with its own gate.
@@ -2407,7 +2408,7 @@ export class AgentSession {
 			request,
 			options,
 			this.agent.state.messages,
-			this._modelRuntime,
+			this._extensionRunner.getModelRegistry(),
 			this._classifierReceipt("workflow_guidance"),
 			this.agent.signal,
 		);
@@ -4413,7 +4414,7 @@ export class AgentSession {
 			extensionsResult.runtime,
 			this._cwd,
 			this.sessionManager,
-			new ModelRegistry(this._modelRuntime),
+			new ModelRegistry(this._modelRuntime, this.settingsManager),
 		);
 		if (this._extensionRunnerRef) {
 			this._extensionRunnerRef.current = this._extensionRunner;

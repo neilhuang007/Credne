@@ -1,4 +1,4 @@
-// Greppi routes traces to Explorer and scores individual source lines with Jev.
+// Greppi routes traces to Explorer and scores individual source lines.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-core";
 import {
@@ -8,7 +8,7 @@ import {
 	contentText,
 	type Usage,
 } from "@earendil-works/pi-ai";
-import { selectJev } from "../classifier-selection.ts";
+import { classifierMode, GEMINI_DECISION_ID, selectClassifier } from "../classifier-selection.ts";
 import type { ExtensionToolContext } from "../extensions/types.ts";
 import { combineUsage } from "../usage-totals.ts";
 import {
@@ -54,18 +54,17 @@ const filter: ClassifierBoolQuestion = {
 export type GreppiGoal = "question" | "request" | "command";
 const relevant = 0.3;
 const strong = 0.7;
-const concurrentBatches = 4;
+const jevBatches = { name: "Jev", lines: 32, concurrency: 16 };
+const geminiBatches = { name: "Gemini", lines: 192, concurrency: 4 };
 
 export const greppiExplorerCall = new AsyncLocalStorage<true>();
-
-/** The notice of a selection that is the lexical shortlist alone, because Jev was unavailable or scored no line. */
-export const jevFallbackNotice = "Jev unavailable, showing lexical matches";
 
 /** The lines Greppi shows from a shortlist, whether some were left out, and how they were chosen. */
 export interface GreppiSelection {
 	lines: SourceLine[];
 	partial: boolean;
 	notice: string;
+	local?: boolean;
 }
 
 export class GreppiSearch {
@@ -73,7 +72,7 @@ export class GreppiSearch {
 	private readonly worker: boolean;
 	private readonly ctx?: ExtensionToolContext;
 	private readonly signal?: AbortSignal;
-	private readonly jev: GreppiJev;
+	private readonly classifier: GreppiClassifier;
 
 	constructor(
 		command: string,
@@ -86,12 +85,20 @@ export class GreppiSearch {
 		this.worker = worker;
 		this.ctx = ctx;
 		this.signal = signal;
-		this.jev = new GreppiJev(ctx, signal, onResult);
+		this.classifier = new GreppiClassifier(ctx, signal, onResult);
 	}
 
 	/** Classifier usage of this search when no receipt callback records each call. */
 	get usage(): Usage | undefined {
-		return this.jev.usage;
+		return this.classifier.usage;
+	}
+
+	status(output: "original" | "excerpts" | "explorer"): string | undefined {
+		if (!this.request.invoked) return;
+		const steps = [...this.classifier.steps];
+		if (output === "original") steps.push("returned original grep");
+		if (output === "explorer") steps.push("sent to Explorer");
+		return steps.join(" · ");
 	}
 
 	async prepare(command: string, toolCallId: string): Promise<void> {
@@ -105,8 +112,8 @@ export class GreppiSearch {
 			if (source?.verbatim) this.request.source = undefined;
 			return;
 		}
-		const result = await this.jev
-			.ask({
+		const result = await this.classifier
+			.ask("filter", {
 				state: { ...(previousTurn && { previousTurn }), command },
 				questions: { filter },
 			})
@@ -130,14 +137,14 @@ export class GreppiSearch {
 		const ctx = this.ctx;
 		// Worker questions guide evidence selection only, even if a custom tool set exposes delegation.
 		if (this.worker || !question || !ctx?.tools.some((tool) => tool.name === "subagent")) return;
-		const result = await this.jev.ask({
+		const result = await this.classifier.ask("routing", {
 			state: { question: sliceHead(question, 2048), command: sliceHead(lookup ?? "", 2048) },
 			questions: { trace },
 		});
 		const answer = result?.trace;
 		if (answer?.type !== "bool" || !(answer.probability >= 0.7)) return;
 		// The profile's explicit light tier skips the ordinary subagent tier classifier. The nested
-		// runner records its own usage and permissions, so only the Jev receipt belongs here.
+		// runner records its own usage and permissions, so only the classifier receipt belongs here.
 		const outcome = await greppiExplorerCall.run(true, () =>
 			ctx.executeTool(
 				"subagent",
@@ -196,26 +203,28 @@ export class GreppiSearch {
 			source.diagnostic || source.stdin || source.verbatim
 				? undefined
 				: (signal: AbortSignal) => surroundingLines(matches.lines, read, signal, source.directory);
-		const selection = await this.jev.select(
+		const selection = await this.classifier.select(
 			{ lines: matches.lines, partial: source.partial || matches.partial },
 			goal,
 			state,
 			surrounding,
 		);
+		if (selection.local) this.classifier.steps.add("local ranking");
 		return renderExcerpts(selection.lines, selection.partial, selection.notice, path, source.diagnostic);
 	}
 }
 
 /**
- * Jev's line selection, shared by Greppi and `web_fetch`: one classifier per search, a three second deadline per
+ * Line selection, shared by Greppi and `web_fetch`: one classifier per search, a three second deadline per
  * step, and one usage total when no receipt callback records each call.
  */
-export class GreppiJev {
+export class GreppiClassifier {
+	readonly steps = new Set<string>();
 	usage?: Usage;
 	private readonly ctx?: ExtensionToolContext;
 	private readonly signal?: AbortSignal;
 	private readonly onResult?: (result: ClassifierResult) => void;
-	private model?: ReturnType<typeof selectJev>;
+	private model?: ReturnType<typeof selectClassifier>;
 
 	constructor(ctx?: ExtensionToolContext, signal?: AbortSignal, onResult?: (result: ClassifierResult) => void) {
 		this.ctx = ctx;
@@ -225,7 +234,7 @@ export class GreppiJev {
 
 	/**
 	 * Score the shortlist and the lines `surrounding` reads around it against `goal`, then keep the best evidence.
-	 * Without Jev the shortlist stands in its lexical order.
+	 * Without a classifier the shortlist stands in its lexical order.
 	 */
 	async select(
 		matches: GreppiShortlist,
@@ -233,8 +242,13 @@ export class GreppiJev {
 		state: ClassifierContext["state"],
 		surrounding?: (signal: AbortSignal) => Promise<SourceLine[]>,
 	): Promise<GreppiSelection> {
-		if (!(await this.selectModel()))
-			return { lines: matches.lines, partial: matches.partial, notice: jevFallbackNotice };
+		const model = await this.selectModel();
+		const gemini = model
+			? model.id === GEMINI_DECISION_ID
+			: classifierMode(this.ctx?.modelRegistry.classifierMode) === "gemini";
+		const limits = gemini ? geminiBatches : jevBatches;
+		const fallbackNotice = `${limits.name} unavailable, showing lexical matches`;
+		if (!model) return { ...matches, local: true, notice: fallbackNotice };
 		let context: SourceLine[] = [];
 		try {
 			if (surrounding) context = await surrounding(this.deadline());
@@ -242,27 +256,44 @@ export class GreppiJev {
 			// Timed out or the remote host lacks awk. The original matches are still evidence.
 			this.signal?.throwIfAborted();
 		}
-		const batches = lineBatches(matches.lines, context);
-		if (!batches.length) return { lines: matches.lines, partial: matches.partial, notice: "only blank matches" };
-		const { evidence, unscored } = await this.scoreLines(batches, goal, state);
+		const batches = lineBatches(matches.lines, context, limits.lines);
+		if (!batches.length) return { ...matches, local: true, notice: "only blank matches" };
+		const { evidence, unscored } = await this.scoreLines(batches, goal, state, limits.concurrency);
 		const selected = rankedEvidence(evidence);
 		const lexical = matches.lines.filter((line) => unscored.has(line));
-		let partial = matches.partial;
+		const local = !evidence.length && lexical.length > 0;
+		const failed = unscored.size > 0 && unscored.size === batches.reduce((count, batch) => count + batch.length, 0);
+		this.steps.add(`${limits.name} ranking${failed ? " failed" : unscored.size ? " incomplete" : ""}`);
 		let notice = "no relevant evidence in the shortlist";
 		if (unscored.size) {
-			partial = true;
-			notice = evidence.length || !lexical.length ? "Jev partial evidence, some lines unscored" : jevFallbackNotice;
+			notice = local ? fallbackNotice : `${limits.name} partial evidence, some lines unscored`;
 		} else if (evidence.length) {
-			notice = evidence.some(({ probability }) => probability >= strong) ? "Jev selection" : "Jev partial evidence";
+			notice = evidence.some(({ probability }) => probability >= strong)
+				? `${limits.name} selection`
+				: `${limits.name} partial evidence`;
 		}
-		return { lines: [...selected.lines, ...lexical], partial: partial || selected.partial, notice };
+		return {
+			lines: [...selected.lines, ...lexical],
+			partial: matches.partial || selected.partial || unscored.size > 0,
+			notice,
+			local,
+		};
 	}
 
-	/** Ask Jev one classifier request. Undefined without Jev or when the call did not finish. */
-	async ask(context: ClassifierContext, signal = this.deadline()) {
-		const model = await this.selectModel();
-		if (!model || !this.ctx) return;
+	/** Undefined without a classifier or when the call did not finish. */
+	async ask(stage: "filter" | "routing" | "ranking", context: ClassifierContext, signal = this.deadline()) {
+		if (!this.ctx) return;
+		const model =
+			stage === "routing"
+				? await selectClassifier(this.ctx.modelRegistry, signal, "explorer")
+				: await this.selectModel();
+		this.signal?.throwIfAborted();
+		if (!model) return;
 		const result = await this.ctx.modelRegistry.classify(model, context, { signal });
+		if (stage !== "ranking") {
+			const name = model.id === GEMINI_DECISION_ID ? "Gemini" : "Jev";
+			this.steps.add(`${name} ${stage}${result.stopReason === "stop" ? "" : " failed"}`);
+		}
 		// A later shell failure or cancellation cannot erase a completed provider call.
 		if (this.onResult) this.onResult(result);
 		else if (result.usage) this.usage = this.usage ? combineUsage(this.usage, result.usage) : result.usage;
@@ -270,7 +301,12 @@ export class GreppiJev {
 		return result.stopReason === "stop" ? result.answers : undefined;
 	}
 
-	private async scoreLines(batches: SourceLine[][], goal: GreppiGoal, state: ClassifierContext["state"]) {
+	private async scoreLines(
+		batches: SourceLine[][],
+		goal: GreppiGoal,
+		state: ClassifierContext["state"],
+		concurrency: number,
+	) {
 		// Bound latency even when a provider is unavailable. Preserve batch order for tied scores.
 		const deadline = this.deadline();
 		const pending = batches.entries();
@@ -279,7 +315,9 @@ export class GreppiJev {
 		const run = async () => {
 			for (const [index, lines] of pending) {
 				this.signal?.throwIfAborted();
-				const answers = deadline.aborted ? undefined : await this.ask(lineRequest(lines, goal, state), deadline);
+				const answers = deadline.aborted
+					? undefined
+					: await this.ask("ranking", lineRequest(lines, goal, state), deadline);
 				const scored: ScoredLine[] = [];
 				for (const [i, line] of lines.entries()) {
 					const answer = answers?.[lineId(i)];
@@ -292,7 +330,7 @@ export class GreppiJev {
 				results[index] = scored;
 			}
 		};
-		await Promise.all(Array.from({ length: Math.min(batches.length, concurrentBatches) }, run));
+		await Promise.all(Array.from({ length: Math.min(batches.length, concurrency) }, run));
 		return { evidence: results.flat(), unscored };
 	}
 
@@ -303,7 +341,7 @@ export class GreppiJev {
 
 	private async selectModel() {
 		if (!this.ctx) return;
-		this.model ??= selectJev(this.ctx.modelRegistry, this.deadline());
+		this.model ??= selectClassifier(this.ctx.modelRegistry, this.deadline(), "greppi");
 		const model = await this.model;
 		this.signal?.throwIfAborted();
 		return model;
@@ -313,9 +351,8 @@ export class GreppiJev {
 // TypeSafe evaluates all questions against a shared state. Leave room for the conversation,
 // line labels and the repeated criteria within both the request and individual question budgets.
 const maxBatchBytes = 16_000;
-const maxBatchLines = 192;
 
-function lineBatches(matches: SourceLine[], context: SourceLine[]): SourceLine[][] {
+function lineBatches(matches: SourceLine[], context: SourceLine[], maxBatchLines: number): SourceLine[][] {
 	const files = Map.groupBy(
 		[...matches, ...context].filter((line) => line.text.trim()),
 		(line) => line.path,
@@ -400,7 +437,7 @@ function previousAgentTurn(messages: AgentMessage[], toolCallId: string): string
 	return "";
 }
 
-/** The conversation Jev reads beside the candidate lines: recent user requests, recent visible text, the request's first line. */
+/** The conversation the classifier reads beside the candidate lines: recent user requests, recent visible text, the request's first line. */
 // Projection follows the caller's branch, compactions and context edits. Keep user corrections in
 // order, separate from assistant text and tool output. Never copy thinking, images or tool metadata.
 export function recentContext(messages: AgentMessage[]): { request: string; recent: string; title: string } {

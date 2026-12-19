@@ -187,12 +187,17 @@ function session(
 		result: { content: [{ type: "text", text: "The call ends at rejectHeader." }], usage: receipt },
 	}));
 	const modelRegistry = {
-		getAvailableOfType: async () => available.map((id) => ({ id, api: "typesafe-system-one" })),
-		classify: async (_model: unknown, request: ClassifierContext) => {
+		getAvailableOfType: async () =>
+			available.map((id) => ({
+				id,
+				api: "typesafe-system-one",
+				provider: id === "gemini-decision-1" ? "pool:google" : "pool:typesafe",
+			})),
+		classify: async (model: { id: string; provider: string }, request: ClassifierContext) => {
 			requests.push(request);
 			return {
-				provider: "pool:typesafe",
-				model: "jev-latest",
+				provider: model.provider,
+				model: model.id,
 				answers: {},
 				usage: receipt,
 				stopReason: "stop",
@@ -289,43 +294,58 @@ describe("greppi selection", () => {
 		expect(result.usage?.totalTokens).toBe(7 * fake.requests.length);
 	});
 
-	it("scores more than 255 lines once each, with bounded concurrency and stable ties", async () => {
-		const rows = Array.from({ length: 1000 }, (_, i) => `needle ${i + 1}`);
-		writeFileSync(join(cwd, "large.ts"), rows.join("\n"));
-		let active = 0;
-		let peak = 0;
-		const fake = session(async (request) => {
-			peak = Math.max(peak, ++active);
-			await new Promise((resolve) => setTimeout(resolve, candidateLines(request)[0].includes("match 1:") ? 20 : 1));
-			active--;
-			return scoreLines(request, (row) => (/needle (?:[1-9]|1[01]|999|1000)$/.test(row) ? 0.93 : 0.01));
-		});
-		const result = await fake.run("greppi -n needle large.ts");
-		expect(peak).toBe(4);
-		const seen = fake.requests.flatMap(candidateLines).map((line) => line.split(":", 2)[1]);
-		expect(seen).toEqual(rows);
-		for (const request of fake.requests) {
-			expect(request.state.windows).toBeUndefined();
-			expect(Object.keys(request.questions)).toHaveLength(candidateLines(request).length);
-			expect(Object.values(request.questions).every(({ type }) => type === "bool")).toBe(true);
-		}
-		expect(getMessageText(result)).toContain("large.ts:1:needle 1\n");
-		expect(getMessageText(result)).toContain("large.ts:999:needle 999");
-		expect(getMessageText(result)).not.toContain("large.ts:1000:needle 1000");
-		expect(result.usage?.totalTokens).toBe(7 * fake.requests.length);
-	});
+	it.each([
+		{ model: "jev-latest", maxLines: 32, concurrency: 16 },
+		{ model: "gemini-decision-1", maxLines: 192, concurrency: 4 },
+	])(
+		"scores each line once with bounded concurrency and stable ties for $model",
+		async ({ model, maxLines, concurrency }) => {
+			const rows = Array.from({ length: 1000 }, (_, i) => `needle ${i + 1}`);
+			writeFileSync(join(cwd, "large.ts"), rows.join("\n"));
+			let active = 0;
+			let peak = 0;
+			const fake = session(
+				async (request) => {
+					peak = Math.max(peak, ++active);
+					await new Promise((resolve) =>
+						setTimeout(resolve, candidateLines(request)[0].includes("match 1:") ? 20 : 1),
+					);
+					active--;
+					return scoreLines(request, (row) => (/needle (?:[1-9]|1[01]|999|1000)$/.test(row) ? 0.93 : 0.01));
+				},
+				[],
+				[model],
+			);
+			const result = await fake.run("greppi -n needle large.ts");
+			expect(peak).toBe(concurrency);
+			expect(fake.requests).toHaveLength(Math.ceil(rows.length / maxLines));
+			const seen = fake.requests.flatMap(candidateLines).map((line) => line.split(":", 2)[1]);
+			expect(seen).toEqual(rows);
+			for (const request of fake.requests) {
+				expect(request.state.windows).toBeUndefined();
+				expect(Object.keys(request.questions).length).toBeLessThanOrEqual(maxLines);
+				expect(Object.keys(request.questions)).toHaveLength(candidateLines(request).length);
+				expect(Object.values(request.questions).every(({ type }) => type === "bool")).toBe(true);
+			}
+			expect(getMessageText(result)).toContain("large.ts:1:needle 1\n");
+			expect(getMessageText(result)).toContain("large.ts:999:needle 999");
+			expect(getMessageText(result)).not.toContain("large.ts:1000:needle 1000");
+			expect(result.usage?.totalTokens).toBe(7 * fake.requests.length);
+		},
+	);
 
-	it("retains only unscored literal hits on a batch error and charges both calls", async () => {
+	it("retains only unscored literal hits on a batch error and charges every call", async () => {
 		writeFileSync(join(cwd, "large.ts"), "needle\n".repeat(256));
 		const fake = session((request) => {
 			if (candidateLines(request).some((line) => line.includes("match 256:"))) return { stopReason: "error" };
 			return relevantLines(request, "match 7:");
 		});
 		const result = await fake.run("greppi -n needle large.ts");
-		expect(fake.requests).toHaveLength(2);
-		expect(result.usage?.totalTokens).toBe(14);
+		expect(fake.requests).toHaveLength(8);
+		expect(result.usage?.totalTokens).toBe(56);
 		expect(getMessageText(result)).toContain("large.ts:7:needle");
-		expect(getMessageText(result)).toContain("large.ts:193:needle");
+		expect(getMessageText(result)).not.toContain("large.ts:224:needle");
+		expect(getMessageText(result)).toContain("large.ts:225:needle");
 		expect(getMessageText(result)).not.toContain("large.ts:1:needle");
 		expect(getMessageText(result)).toContain("partial");
 	});
@@ -500,16 +520,24 @@ describe("greppi selection", () => {
 		rows[60] = rows[64] = "needle";
 		rows[10] = rows[114] = "selected";
 		writeFileSync(join(cwd, "source"), rows.join("\n"));
-		const fake = session((request) => relevantLines(request, "selected"));
-		const result = await fake.run("greppi -n needle source");
-		const excerpts = candidateLines(fake.requests[0]);
+		const fake = session(
+			(request) =>
+				request.questions.trace
+					? { answers: { trace: { type: "bool", probability: 0.1 } } }
+					: relevantLines(request, "selected"),
+			[],
+			["jev-latest", "gemini-decision-1"],
+		);
+		const result = await fake.run("greppi --question 'Find the selected lines' -- -n needle source");
+		expect(result.details?.greppi).toBe("Gemini routing · Jev ranking");
+		const excerpts = fake.requests.slice(1).flatMap(candidateLines);
 		expect(excerpts).toHaveLength(105);
 		expect(excerpts[0]).toBe("L000| 11:selected");
 		expect(excerpts.filter((line) => line.includes("| match "))).toEqual([
-			"L050| match 61:needle",
-			"L054| match 65:needle",
+			"L018| match 61:needle",
+			"L022| match 65:needle",
 		]);
-		expect(excerpts.at(-1)).toBe("L104| 115:selected");
+		expect(excerpts.at(-1)).toBe("L008| 115:selected");
 		expect(getMessageText(result)).toContain("source-11-selected\n--\nsource-115-selected");
 	});
 

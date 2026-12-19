@@ -4,6 +4,7 @@ import { DEFAULT_MAX_BYTES, sliceHead } from "./truncate.ts";
 
 export interface GreppiCommand {
 	command: string;
+	invoked: boolean;
 	/** The original invocation without the routing question, also valid inside Explorer. */
 	lookup?: string;
 	question?: string;
@@ -29,7 +30,12 @@ export function greppiCommand(command: string): GreppiCommand {
 	const parts = commandWords(direct);
 	const check = `[ "$#" -ge 4 ] && [ "$3" = -- ] && case "$2" in *[![:space:]]*) shift 3;; *) false;; esac || { echo 'greppi: expected --question QUESTION -- GREP_ARGS' >&2; return 2; }`;
 	const wrapper = `greppi() { if [ "\${1-}" = --e ]; then shift; elif [ "\${1-}" = --question ]; then ${check}; fi; command grep "$@"; }\n`;
-	const raw = { command: wrapper + command };
+	const raw = {
+		command: wrapper + command,
+		invoked: parts
+			? parts.some(({ words }) => words[0].value === "greppi")
+			: /(?:^|[;&|\n(])\s*greppi(?:\s|$)/.test(direct),
+	};
 	if (!parts) return raw;
 	const searches: GreppiCommand[] = [];
 	let cursor = 0;
@@ -57,6 +63,7 @@ export function greppiCommand(command: string): GreppiCommand {
 					expanded,
 				);
 		const search = {
+			invoked: true,
 			command: `command grep ${source && !source.verbatim ? "-n --null " : ""}${args}`,
 			lookup: `greppi ${args}`,
 			question,

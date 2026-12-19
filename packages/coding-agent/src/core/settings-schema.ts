@@ -451,6 +451,13 @@ export const SettingsSchema = Type.Object(
 		warnings: Type.Optional(WarningSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		subagents: Type.Optional(SubagentSettingsSchema),
+		classifierMode: Type.Optional(
+			Type.Union([Type.Literal("intelligent"), Type.Literal("jev"), Type.Literal("gemini")], {
+				description:
+					'Classifier model preference. "intelligent" uses Gemini for Explorer and context relevance and Jev for other decisions, or uses either model for all decisions if only one is available. Global setting only.',
+				default: SETTINGS_DEFAULTS.classifierMode,
+			}),
+		),
 		workflowGuidance: Type.Optional(
 			Type.Union([Type.Literal("full"), Type.Literal("jev")], {
 				description:
@@ -571,6 +578,7 @@ export interface MarkdownSettings extends Static<typeof MarkdownSettingsSchema> 
 export interface WarningSettings extends Static<typeof WarningSettingsSchema> {}
 export type CodemodeMode = Static<typeof CodemodeModeSchema>;
 export interface CodemodeSettings extends Static<typeof CodemodeSettingsSchema> {}
+export type ClassifierMode = NonNullable<SettingsInput["classifierMode"]>;
 export type TierClassifierMode = Static<typeof TierClassifierModeSchema>;
 export type ContextFilesGateMode = Static<typeof ContextFilesGateModeSchema>;
 export type DefaultProjectTrust = NonNullable<SettingsInput["defaultProjectTrust"]>;

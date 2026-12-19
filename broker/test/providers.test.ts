@@ -150,6 +150,7 @@ test("OMP key enrollment validates via its own declared probe and keeps catalog 
 test("Google model discovery and inference use different OMP-owned auth placement", async () => {
 	const key = "google-fixture-key";
 	const id = "gemini-2.5-flash";
+	const judge = "gemini-decision-1";
 	let sent = 0;
 	const f = await fixture(async (request) => {
 		const url = new URL(request.url);
@@ -165,10 +166,31 @@ test("Google model discovery and inference use different OMP-owned auth placemen
 			});
 		}
 		sent++;
-		expect(url.pathname).toBe(`/v1beta/models/${id}:streamGenerateContent`);
 		expect(request.headers.get("x-goog-api-key")).toBe(key);
 		expect(request.headers.get("authorization")).toBeNull();
 		expect(request.headers.get("cookie")).toBeNull();
+		if (url.pathname === "/v1beta/decisions") {
+			expect(await request.json()).toEqual({
+				model: judge,
+				input: JSON.stringify({ task: "fix a typo" }),
+				questions: {
+					q0: {
+						type: "noul",
+						instructions: "Trivial?",
+						criteria: { true_description: "Yes", false_description: "No" },
+					},
+					q1: { type: "score", instructions: "Difficulty?", criteria: ["light", "medium", "heavy"] },
+				},
+			});
+			return Response.json({
+				answers: {
+					q0: { type: "noul", noul: 0.9 },
+					q1: { type: "score", score: 0.1, confidence: 0.9, probabilities: { 0: 0.9, 1: 0.1, 2: 0 } },
+				},
+				usage: { total_input_tokens: 12, total_output_tokens: 0 },
+			});
+		}
+		expect(url.pathname).toBe(`/v1beta/models/${id}:streamGenerateContent`);
 		expect(await request.text()).toContain("hello Google");
 		return new Response(
 			`data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "Hello from OMP." }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4, totalTokenCount: 9 } })}\n\n`,
@@ -180,7 +202,31 @@ test("Google model discovery and inference use different OMP-owned auth placemen
 		expect(enrolled.status).toBe(200);
 		const account = object(object(await enrolled.json()).account);
 		const models = array(object(await (await f.request(`/accounts/${account.key}/models`)).json()).models);
-		expect(models.map((model) => object(model).id)).toEqual([id]);
+		expect(models).toMatchObject([
+			{ id, kind: "chat" },
+			{ id: judge, kind: "classifier", api: "google-decisions", contextLength: 262144, cost: { input: 0.1 } },
+		]);
+		for (const target of ["p.google", `a.${account.key}`]) {
+			const decision = await f.request(`/route/${target}/systemone`, {
+				model: judge,
+				state: { task: "fix a typo" },
+				questions: {
+					easy: { type: "noul", instructions: "Trivial?", criteria: { true: "Yes", false: "No" } },
+					tier: { type: "score", instructions: "Difficulty?", criteria: ["light", "medium", "heavy"] },
+				},
+			});
+			expect(await decision.json()).toMatchObject({
+				model: judge,
+				answers: {
+					easy: { type: "noul", noul: 0.9 },
+					tier: { type: "score", probabilities: { 0: 0.9, 1: 0.1, 2: 0 } },
+				},
+				usage: { input_tokens: 12, output_tokens: 0 },
+			});
+			const chat = await f.request(`/route/${target}/pi/stream`, JSON.parse(piBody(judge, "google-session")));
+			expect(chat.status).toBe(404);
+			await chat.body?.cancel();
+		}
 		const reply = await f.request(
 			"/route/p.google/pi/stream",
 			JSON.parse(
@@ -194,7 +240,7 @@ test("Google model discovery and inference use different OMP-owned auth placemen
 		expect(reply.status).toBe(200);
 		expect(reply.headers.get("x-credne-account")).toBe(String(account.key));
 		expect(piText(await piEvents(reply))).toBe("Hello from OMP.");
-		expect(sent).toBe(1);
+		expect(sent).toBe(3);
 	} finally {
 		await f.close();
 	}

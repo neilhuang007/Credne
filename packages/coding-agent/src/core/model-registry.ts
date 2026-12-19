@@ -29,6 +29,7 @@ import { USES_BROKER_AUTH } from "../config.ts";
 import { BROKER_AUTH_GUIDANCE } from "./auth-guidance.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import type { AuthStatus, ProviderConfigInput } from "./provider-composer.ts";
+import type { ClassifierMode, SettingsManager } from "./settings-manager.ts";
 import type { VirtualModelDefinition } from "./virtual-models.ts";
 
 export type { ProviderConfigInput } from "./provider-composer.ts";
@@ -49,9 +50,15 @@ export { clearApiKeyCache } from "./provider-composer.ts";
  */
 export class ModelRegistry {
 	private readonly runtime: ModelRuntime;
+	private readonly settings?: Pick<SettingsManager, "getClassifierMode">;
 
-	constructor(runtime: ModelRuntime) {
+	constructor(runtime: ModelRuntime, settings?: Pick<SettingsManager, "getClassifierMode">) {
 		this.runtime = runtime;
+		this.settings = settings;
+	}
+
+	get classifierMode(): ClassifierMode | undefined {
+		return this.settings?.getClassifierMode();
 	}
 
 	/** Reload models.json asynchronously. Await before making synchronous registry reads. */

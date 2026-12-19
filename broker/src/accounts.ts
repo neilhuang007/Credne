@@ -44,7 +44,7 @@ export interface Account {
 	provider: string;
 	family: string;
 	models: AccountModel[];
-	/** What System One may ask this account: TypeSafe's Jev models, or OpenAI's GPT-6 Luna Decisions judge. */
+	/** Models available through the account's System One route. */
 	judges: Model<Api>[];
 	cooldown: number;
 	lastStatus?: number;
@@ -154,7 +154,7 @@ export function publicAccount(account: Account): Record<string, unknown> {
 			: account.lastStatus
 				? { message: `Provider returned HTTP ${account.lastStatus}.`, httpStatus: account.lastStatus }
 				: undefined,
-		modelCount: account.models.length,
+		modelCount: listedModels(account).length,
 		admission: admission && { ...admission, waitMs: Math.round(admission.waitMs) },
 	};
 }
@@ -291,8 +291,12 @@ export async function resetSubscriptionUsage(
 	clearCooldown(account);
 }
 
+function listedModels(account: Account): AccountModel[] {
+	return account.provider === "google" ? [...account.models, ...account.judges] : account.models;
+}
+
 export function publicModels(account: Account): Record<string, unknown>[] {
-	return account.models.map((model) => {
+	return listedModels(account).map((model) => {
 		const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
 		return {
 			id: model.id,
@@ -301,7 +305,12 @@ export function publicModels(account: Account): Record<string, unknown>[] {
 			provider: model.provider,
 			api: model.api,
 			displayName: model.name,
-			kind: classifierAccount(account) ? "classifier" : model.kind === "chat" || !model.kind ? "chat" : undefined,
+			kind:
+				classifierAccount(account) || model.api === "google-decisions"
+					? "classifier"
+					: model.kind === "chat" || !model.kind
+						? "chat"
+						: undefined,
 			contextLength: model.contextWindow,
 			maxCompletionTokens: model.maxTokens,
 			thinking: model.reasoningEfforts?.some((effort) => effort !== "none") ?? !!model.thinking,
@@ -334,14 +343,19 @@ function typeSafeModel(id: string, baseUrl: string): Model<Api> {
 const lunaId = "gpt-6-luna";
 
 /**
- * OpenAI's Decisions API answers System One questions for GPT-6 Luna. OMP's catalog defines that judge as its own
- * row (`gpt-6-luna-decisions`, wire id `gpt-6-luna`); an OpenAI key that lists the chat model serves it under the
- * wire id, which is what System One callers name.
+ * Google chat discovery omits the bundled Decisions judges. OpenAI's judge shares the wire ID of
+ * the chat model, so expose it only on keys listing that model and use the chat model's route.
  */
-function openaiJudges(record: AccountRecord, models: Model<Api>[]): Model<Api>[] {
+function accountJudges(record: AccountRecord, models: Model<Api>[]): Model<Api>[] {
+	if (record.kind !== "api-key") return [];
+	if (record.provider === "typesafe") return models;
+	if (record.provider === "google") {
+		return getBundledModels("google").filter((model) => model.kind === "judge" && model.api === "google-decisions");
+	}
+	if (record.provider !== "openai-api") return [];
 	const chat = models.find((model) => model.id === lunaId);
 	const judge = getBundledModels("openai").find((model) => model.id === `${lunaId}-decisions`);
-	if (record.provider !== "openai-api" || !chat || !judge) return [];
+	if (!chat || !judge) return [];
 	return [{ ...judge, id: lunaId, baseUrl: chat.baseUrl, headers: chat.headers }];
 }
 
@@ -502,7 +516,7 @@ export class Accounts {
 					});
 			return [this.routed(record, provider, model)];
 		});
-		const judges = provider === "typesafe" ? models : openaiJudges(record, models);
+		const judges = accountJudges(record, models);
 		const account: Account = { record, storage, provider, family, models, judges, cooldown: 0, nextDiscovery: 0 };
 		this.accounts.get(record.id)?.storage.close();
 		this.accounts.set(record.id, account);
@@ -545,7 +559,7 @@ export class Accounts {
 				account.nextDiscovery = Date.now() + (models?.length ? DISCOVERY_INTERVAL_MS : DISCOVERY_RETRY_MS);
 				if (!models?.length || this.accounts.get(record.id) !== account || record.disabled) return;
 				account.models = models.map((model) => this.routed(record, provider, model));
-				account.judges = classifierAccount(account) ? account.models : openaiJudges(record, account.models);
+				account.judges = accountJudges(record, account.models);
 				if (record.kind !== "api-key" || record.source === "config") return;
 				const ids = account.models.map((model) => model.id);
 				if (ids.length === record.models?.length && ids.every((id, index) => id === record.models?.[index])) return;
@@ -706,7 +720,7 @@ export class Accounts {
 			const account = await this.register(record, { type: "api_key", key });
 			if (discovered) {
 				account.models = discovered.map((model) => this.routed(record, native, model));
-				account.judges = openaiJudges(record, account.models);
+				account.judges = accountJudges(record, account.models);
 			}
 			account.nextDiscovery = Date.now() + DISCOVERY_INTERVAL_MS;
 			await this.save();
